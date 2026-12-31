@@ -1,11 +1,18 @@
+#[cfg(target_os = "windows")]
 use std::fs;
+#[cfg(target_os = "windows")]
 use std::io;
+#[cfg(target_os = "windows")]
 use std::path::{Path, PathBuf};
 
+#[cfg(target_os = "windows")]
 const VST3_BUNDLE_NAME: &str = "granos.vst3";
+#[cfg(target_os = "windows")]
 const LEGACY_VST3_BUNDLES: &[&str] = &["ofv_grain.vst3", "grano.vst3"];
+#[cfg(target_os = "windows")]
 const WINDOWS_VST3_DIR: &str = r"C:\Program Files\Common Files\VST3";
 
+#[cfg(target_os = "windows")]
 fn copy_dir_recursive(src: &Path, dst: &Path) -> io::Result<()> {
     fs::create_dir_all(dst)?;
     for entry in fs::read_dir(src)? {
@@ -22,6 +29,7 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> io::Result<()> {
     Ok(())
 }
 
+#[cfg(target_os = "windows")]
 fn find_workspace_root() -> Option<PathBuf> {
     let mut cur = std::env::current_dir().ok()?;
     loop {
@@ -40,6 +48,7 @@ fn find_workspace_root() -> Option<PathBuf> {
     None
 }
 
+#[cfg(target_os = "windows")]
 fn install_vst3_windows() {
     let Some(root) = find_workspace_root() else {
         eprintln!("[deploy] No se pudo detectar la raíz del workspace para instalar el VST3.");
@@ -101,6 +110,7 @@ fn install_vst3_windows() {
 
 fn main() -> nih_plug_xtask::Result<()> {
     let raw_args: Vec<String> = std::env::args().skip(1).collect();
+    #[cfg(target_os = "windows")]
     let no_install = raw_args.iter().any(|a| a == "--no-install");
     let filtered: Vec<String> = raw_args
         .into_iter()
@@ -126,6 +136,8 @@ fn main() -> nih_plug_xtask::Result<()> {
     if is_bundle && !no_install {
         install_vst3_windows();
     }
+    #[cfg(not(target_os = "windows"))]
+    let _ = is_bundle;
 
     Ok(())
 }

@@ -2237,7 +2237,15 @@ pub fn ofv_capture_bar(
 
         let dir_b = ofv_pill_button(ui, dither_surface, "DIR", false, accent, palette, 26.0, scale, true);
         if dir_b.hovered() {
-            set_hover_hint(ui.ctx(), "DIR", "Open the captured WAV files folder in Explorer");
+            set_hover_hint(
+                ui.ctx(),
+                "DIR",
+                tr_ctx(
+                    ui.ctx(),
+                    "Open the captured WAV files folder",
+                    "Abrir la carpeta de archivos WAV capturados",
+                ),
+            );
         }
         if dir_b.clicked() {
             drag_drop::open_folder(&captures_dir());

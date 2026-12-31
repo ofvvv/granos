@@ -847,7 +847,33 @@ mod imp {
     }
 }
 
-#[cfg(not(target_os = "windows"))]
+#[cfg(target_os = "macos")]
+mod imp {
+    use std::path::Path;
+
+    pub fn is_drag_in_progress() -> bool {
+        false
+    }
+
+    pub fn start_wav_file_drag(path: &Path) -> Result<(), String> {
+        if !path.exists() {
+            return Err("WAV file not found".to_string());
+        }
+        std::process::Command::new("open")
+            .arg("-R")
+            .arg(path)
+            .spawn()
+            .map_err(|e| format!("Could not reveal WAV in Finder: {e}"))?;
+        Ok(())
+    }
+
+    pub fn open_folder(dir: &Path) {
+        let _ = std::fs::create_dir_all(dir);
+        let _ = std::process::Command::new("open").arg(dir).spawn();
+    }
+}
+
+#[cfg(not(any(target_os = "windows", target_os = "macos")))]
 mod imp {
     use std::path::Path;
 
@@ -856,7 +882,7 @@ mod imp {
     }
 
     pub fn start_wav_file_drag(_path: &Path) -> Result<(), String> {
-        Err("Drag-and-drop supported on Windows".to_string())
+        Err("Drag-and-drop supported on Windows and Finder reveal on macOS".to_string())
     }
 
     pub fn open_folder(_dir: &Path) {}

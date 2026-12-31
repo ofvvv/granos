@@ -236,7 +236,7 @@ where
                     let locked = snap_to_aspect_size(new_size.0, new_size.1);
                     window_state.size.store(locked);
                     if context.request_resize() {
-                        let sf = scaling_factor.unwrap_or(1.0);
+                        let sf = scaling_factor.unwrap_or_else(|| egui_ctx.pixels_per_point());
                         queue.resize(PhySize::new(
                             (locked.0 as f32 * sf).round() as u32,
                             (locked.1 as f32 * sf).round() as u32,
@@ -311,11 +311,19 @@ where
     }
 
     fn set_scale_factor(&self, factor: f32) -> bool {
-        if self.window_state.is_open() {
-            return false;
+        #[cfg(target_os = "macos")]
+        {
+            let _ = factor;
+            false
         }
-        self.scaling_factor.store(Some(factor));
-        true
+        #[cfg(not(target_os = "macos"))]
+        {
+            if self.window_state.is_open() {
+                return false;
+            }
+            self.scaling_factor.store(Some(factor));
+            true
+        }
     }
 
     fn param_value_changed(&self, _id: &str, _normalized_value: f32) {}
