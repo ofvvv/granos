@@ -982,7 +982,7 @@ pub fn draw_fx_card_rack(
                     pk_ui.spacing_mut().item_spacing.y = 5.0 * scale;
                     pk_ui.horizontal(|ui| {
                         ui.label(
-                            egui::RichText::new(tr_ctx(ui.ctx(), "ADD EFFECT", "AÑADIR EFECTO"))
+                            egui::RichText::new(tr_ctx(ui.ctx(), "ADD EFFECT", "AÑADIR FX"))
                                 .font(font_section(scale))
                                 .color(palette.text_primary),
                         );

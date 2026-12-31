@@ -968,8 +968,8 @@ pub fn draw_ui(
             mk_ui.horizontal(|ui| {
                 let kgap = ((mk_inner.width() - 3.0 * KNOB_SLOT_W * s) / 2.0).max(4.0 * s);
                 ui.spacing_mut().item_spacing.x = kgap;
-                ofv_knob(ui, &mut state.dither_surface, &params.grain_mix, setter, tr(lang, "Grain Mix", "Mezcla Gr"), tr(lang, "Independent dry/wet balance for the active granular engine", "Balance dry/wet independiente del motor granular"), accent, &palette, s);
-                ofv_knob(ui, &mut state.dither_surface, &params.post_mix, setter, tr(lang, "FX Mix", "Mezcla FX"), tr(lang, "Master dry/wet blend across the entire FX card chain", "Mezcla dry/wet general de toda la cadena FX"), accent, &palette, s);
+                ofv_knob(ui, &mut state.dither_surface, &params.grain_mix, setter, tr(lang, "Grain Mix", "Mix Gr"), tr(lang, "Independent dry/wet balance for the active granular engine", "Balance dry/wet independiente del motor granular"), accent, &palette, s);
+                ofv_knob(ui, &mut state.dither_surface, &params.post_mix, setter, tr(lang, "FX Mix", "Mix FX"), tr(lang, "Master dry/wet blend across the entire FX card chain", "Mezcla dry/wet general de toda la cadena FX"), accent, &palette, s);
                 ofv_knob(ui, &mut state.dither_surface, &params.output_db, setter, tr(lang, "Output", "Salida"), tr(lang, "Transparent final output gain in dB (no limiter/clipper)", "Ganancia final transparente en dB (sin limitador)"), accent, &palette, s);
             });
 
@@ -1099,11 +1099,11 @@ fn draw_cloud_deck(
     ofv_knob(&mut kui, dither_surface, &params.cloud_size_ms, setter, tr(lang, "Size", "Tamaño"), tr(lang, "Length of each grain in ms (when Sync is Free)", "Duración de cada grano en ms (si Sync es Free)"), accent, palette, s);
     ofv_knob(&mut kui, dither_surface, &params.cloud_position, setter, tr(lang, "Position", "Posición"), tr(lang, "Cloud read position inside the 12s buffer", "Posición de lectura en el buffer de 12s"), accent, palette, s);
     ofv_knob(&mut kui, dither_surface, &params.cloud_spray, setter, tr(lang, "Spray", "Dispers."), tr(lang, "Randomize grain start positions around Playhead", "Dispersa el inicio de los granos alrededor del cabezal"), accent, palette, s);
-    ofv_knob(&mut kui, dither_surface, &params.cloud_pitch, setter, tr(lang, "Pitch", "Tono"), tr(lang, "Transpose Cloud grains in semitones", "Transpone los granos de Cloud en semitonos"), accent, palette, s);
-    ofv_knob(&mut kui, dither_surface, &params.cloud_pitch_spray, setter, tr(lang, "P.Spray", "Disp.T"), tr(lang, "Random pitch spread snapped to the chosen Scale", "Variación aleatoria de tono cuantizada a la escala"), accent, palette, s);
+    ofv_knob(&mut kui, dither_surface, &params.cloud_pitch, setter, "Pitch", tr(lang, "Transpose Cloud grains in semitones", "Transpone los granos de Cloud en semitonos"), accent, palette, s);
+    ofv_knob(&mut kui, dither_surface, &params.cloud_pitch_spray, setter, tr(lang, "P.Spray", "Disp.P"), tr(lang, "Random pitch spread snapped to the chosen Scale", "Variación aleatoria de tono cuantizada a la escala"), accent, palette, s);
     ofv_knob(&mut kui, dither_surface, &params.cloud_reverse, setter, tr(lang, "Reverse", "Reversa"), tr(lang, "Probability that a spawned grain plays backwards", "Probabilidad de que un grano suene al revés"), accent, palette, s);
     ofv_knob(&mut kui, dither_surface, &params.cloud_spread, setter, tr(lang, "Spread", "Amplitud"), tr(lang, "Stereo panning width across active grains", "Apertura estéreo de los granos activos"), accent, palette, s);
-    ofv_knob(&mut kui, dither_surface, &params.cloud_feedback, setter, tr(lang, "Fdbk", "Realim."), tr(lang, "Recycle Cloud output back into the live ring buffer", "Realimenta la salida al buffer circular"), accent, palette, s);
+    ofv_knob(&mut kui, dither_surface, &params.cloud_feedback, setter, "Fdbk", tr(lang, "Recycle Cloud output back into the live ring buffer", "Realimenta la salida al buffer circular"), accent, palette, s);
     ofv_knob(&mut kui, dither_surface, &params.cloud_tone, setter, tr(lang, "Tone", "Brillo"), tr(lang, "Tilt EQ darkening or brightening the grain cloud", "EQ tilt que oscurece o aclara la nube granular"), accent, palette, s);
 
     let combo_h = 74.0 * s;
@@ -1180,8 +1180,8 @@ fn draw_quantic_deck(
     ofv_knob(&mut kui, dither_surface, &params.quantic_size_ms, setter, tr(lang, "Size", "Tamaño"), tr(lang, "Duration of each Quantic grain in ms", "Duración de cada grano Quantic en ms"), accent, palette, s);
     ofv_knob(&mut kui, dither_surface, &params.quantic_density, setter, tr(lang, "Density", "Densidad"), tr(lang, "Grain spawn rate in Hz", "Frecuencia de disparo de granos en Hz"), accent, palette, s);
     ofv_knob(&mut kui, dither_surface, &params.quantic_jitter, setter, tr(lang, "Jitter", "Jitter"), tr(lang, "Spatial spread around the parked playhead", "Dispersión espacial alrededor del cabezal fijo"), accent, palette, s);
-    ofv_knob(&mut kui, dither_surface, &params.quantic_pitch, setter, tr(lang, "Pitch", "Tono"), tr(lang, "Transpose Quantic grains in semitones", "Transpone los granos Quantic en semitonos"), accent, palette, s);
-    ofv_knob(&mut kui, dither_surface, &params.quantic_pitch_jitter, setter, tr(lang, "P.Jitter", "Jit.Tono"), tr(lang, "Subtle random pitch detune per grain", "Desafinación aleatoria sutil por grano"), accent, palette, s);
+    ofv_knob(&mut kui, dither_surface, &params.quantic_pitch, setter, "Pitch", tr(lang, "Transpose Quantic grains in semitones", "Transpone los granos Quantic en semitonos"), accent, palette, s);
+    ofv_knob(&mut kui, dither_surface, &params.quantic_pitch_jitter, setter, tr(lang, "P.Jitter", "Jit.P"), tr(lang, "Subtle random pitch detune per grain", "Desafinación aleatoria sutil por grano"), accent, palette, s);
     ofv_knob(&mut kui, dither_surface, &params.quantic_reverse, setter, tr(lang, "Reverse", "Reversa"), tr(lang, "Probability of reversed Quantic grains", "Probabilidad de granos invertidos"), accent, palette, s);
     ofv_knob(&mut kui, dither_surface, &params.quantic_spread, setter, tr(lang, "Spread", "Amplitud"), tr(lang, "Stereo panning dispersion", "Dispersión panorámica estéreo"), accent, palette, s);
     ofv_knob(&mut kui, dither_surface, &params.quantic_tone, setter, tr(lang, "Tone", "Brillo"), tr(lang, "Tilt EQ shaping Quantic brightness", "EQ tilt que moldea el brillo"), accent, palette, s);
@@ -1241,9 +1241,9 @@ fn draw_stretch_deck(
     ofv_knob(&mut kui, dither_surface, &params.stretch_factor, setter, tr(lang, "Stretch", "Estirar"), tr(lang, "Spectral time-stretch factor (MAX = infinite freeze)", "Factor de estiramiento (MÁX = congelado infinito)"), accent, palette, s);
     ofv_knob(&mut kui, dither_surface, &params.stretch_position, setter, tr(lang, "Position", "Posición"), tr(lang, "Independent scrub position across 12s buffer", "Posición independiente en el buffer de 12s"), accent, palette, s);
     ofv_knob(&mut kui, dither_surface, &params.stretch_blur, setter, tr(lang, "Freq Blur", "Difumin."), tr(lang, "Smooth neighboring FFT bins for silky wash", "Suaviza los bins FFT vecinos para textura sedosa"), accent, palette, s);
-    ofv_knob(&mut kui, dither_surface, &params.stretch_shift, setter, tr(lang, "Pitch", "Tono"), tr(lang, "Spectral bin pitch shift in semitones", "Cambio de tono espectral en semitonos"), accent, palette, s);
+    ofv_knob(&mut kui, dither_surface, &params.stretch_shift, setter, "Pitch", tr(lang, "Spectral bin pitch shift in semitones", "Cambio de tono espectral en semitonos"), accent, palette, s);
     ofv_knob(&mut kui, dither_surface, &params.stretch_shimmer, setter, tr(lang, "Sub/Shim", "Sub/Bril"), tr(lang, "Blend octave-down sub (-) or octave-up shimmer (+)", "Mezcla sub-octava (-) u octava brillante (+)"), accent, palette, s);
-    ofv_knob(&mut kui, dither_surface, &params.stretch_gate, setter, tr(lang, "Gate", "Puerta"), tr(lang, "Spectral noise gate silencing quiet FFT bins", "Puerta espectral que silencia bins bajos"), accent, palette, s);
+    ofv_knob(&mut kui, dither_surface, &params.stretch_gate, setter, "Gate", tr(lang, "Spectral noise gate silencing quiet FFT bins", "Puerta espectral que silencia bins bajos"), accent, palette, s);
     ofv_knob(&mut kui, dither_surface, &params.stretch_tilt, setter, tr(lang, "Tilt", "Balance"), tr(lang, "Spectral brightness balance across frequency bins", "Balance de brillo en el espectro"), accent, palette, s);
     ofv_knob(&mut kui, dither_surface, &params.stretch_width, setter, tr(lang, "Width", "Anchura"), tr(lang, "Stereo phase decorrelation width", "Apertura estéreo por decorrelación de fase"), accent, palette, s);
 }
