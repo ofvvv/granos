@@ -1,0 +1,1757 @@
+pub mod dither_bg;
+pub mod drag_drop;
+pub mod editor;
+pub mod i18n;
+pub mod preset_browser;
+pub mod rack_ui;
+pub mod settings_modal;
+pub mod surface;
+pub mod theme;
+pub mod user_store;
+pub mod waveform;
+pub mod widgets;
+
+use crate::dsp::rack::RackBridge;
+use crate::dsp::recorder::{CaptureRecorder, CaptureState};
+use crate::params::{EngineMode, OfvGrainParams};
+use crate::presets::{apply_full_preset, ALL_PRESETS};
+use crate::telemetry::UiTelemetry;
+use crate::ui::dither_bg::DitherBackground;
+use crate::ui::editor::{AspectWindowState, BASE_HEIGHT, BASE_WIDTH};
+use crate::ui::i18n::{anim_time, set_reduce_motion, set_ui_lang, tr, UiLang};
+use crate::ui::preset_browser::{draw_preset_browser_overlay, PresetBrowserState};
+use crate::ui::rack_ui::draw_fx_card_rack;
+use crate::ui::settings_modal::draw_settings_modal;
+use crate::ui::surface::{paint_square_h_dither_fade, DitherSurfacePainter};
+use crate::ui::theme::{
+    accent_color, accent_for_theme, clear_hover_hint, configure_visuals, font_brand, font_control,
+    font_micro, font_section, get_hover_hint, set_hover_hint, ThemePalette, UiTab,
+    ENGINE_KNOB_GAP, KNOB_SLOT_H, KNOB_SLOT_W, OUTER_MARGIN,
+};
+use crate::ui::waveform::WaveformVisual;
+use crate::ui::widgets::{
+    ofv_aspect_resize_handles, ofv_capture_bar, ofv_enum_combo, ofv_freeze_button,
+    ofv_grain_envelope_editor, ofv_knob, ofv_knob_readout, ofv_pill_button,
+    ofv_theme_toggle_button, MeterVisual, MorphVisual,
+};
+use nih_plug::prelude::*;
+use nih_plug_egui::egui::{self, Color32, Frame, Rect, Sense};
+use std::path::PathBuf;
+use std::sync::atomic::Ordering;
+use std::sync::Arc;
+
+pub struct EditorState {
+    pub initialized: bool,
+    pub dither_bg: DitherBackground,
+    pub dither_surface: DitherSurfacePainter,
+    pub waveform_vis: WaveformVisual,
+    pub morph_vis: MorphVisual,
+    pub meter_vis: MeterVisual,
+    pub preset_browser: PresetBrowserState,
+    pub ui_lang: UiLang,
+    pub reduce_motion: bool,
+    pub settings_open: bool,
+    pub last_style_key: (bool, u32, [u8; 3]),
+    pub last_hover_hint: Option<(String, String)>,
+    pub active_tab: UiTab,
+    pub last_engine: EngineMode,
+    pub engine_switch_time: f64,
+    pub current_accent: [f32; 3],
+    pub current_post_accent: [f32; 3],
+    pub smooth_meter_l: f32,
+    pub smooth_meter_r: f32,
+    pub smooth_rms_l: f32,
+    pub smooth_rms_r: f32,
+    pub peak_hold_l: f32,
+    pub peak_hold_r: f32,
+    pub peak_hold_timer_l: f32,
+    pub peak_hold_timer_r: f32,
+    pub last_frame_time: f64,
+    pub cached_wav_path: Option<PathBuf>,
+    pub cached_capture_gen: u64,
+    pub drag_status: String,
+    pub last_panel_rects: Vec<Rect>,
+}
+
+impl Default for EditorState {
+    fn default() -> Self {
+        Self {
+            initialized: false,
+            dither_bg: DitherBackground::new(),
+            dither_surface: DitherSurfacePainter::new(),
+            waveform_vis: WaveformVisual::new(),
+            morph_vis: MorphVisual::new(),
+            meter_vis: MeterVisual::new(),
+            preset_browser: PresetBrowserState::default(),
+            ui_lang: crate::ui::user_store::load_saved_lang(),
+            reduce_motion: crate::ui::user_store::load_saved_reduce_motion(),
+            settings_open: false,
+            last_style_key: (false, 0, [0, 0, 0]),
+            last_hover_hint: None,
+            active_tab: UiTab::Cloud,
+            last_engine: EngineMode::Cloud,
+            engine_switch_time: -10.0,
+            current_accent: UiTab::Cloud.accent_rgb(),
+            current_post_accent: UiTab::Cloud.post_accent_rgb(),
+            smooth_meter_l: 0.0,
+            smooth_meter_r: 0.0,
+            smooth_rms_l: 0.0,
+            smooth_rms_r: 0.0,
+            peak_hold_l: 0.0,
+            peak_hold_r: 0.0,
+            peak_hold_timer_l: 0.0,
+            peak_hold_timer_r: 0.0,
+            last_frame_time: -1.0,
+            cached_wav_path: None,
+            cached_capture_gen: 0,
+            drag_status: String::new(),
+            last_panel_rects: Vec::with_capacity(8),
+        }
+    }
+}
+
+fn engine_to_tab(engine: EngineMode) -> UiTab {
+    match engine {
+        EngineMode::Cloud => UiTab::Cloud,
+        EngineMode::Quantic => UiTab::Quantic,
+        EngineMode::Stretch => UiTab::Stretch,
+    }
+}
+
+fn seed_for_tab(tab: UiTab, preset_name: &str) -> u32 {
+    let base: u32 = match tab {
+        UiTab::Cloud => 133_742,
+        UiTab::Quantic => 918_273,
+        UiTab::Stretch => 552_211,
+    };
+    let hash = preset_name
+        .bytes()
+        .fold(0u32, |acc, b| acc.wrapping_mul(31).wrapping_add(b as u32));
+    base.wrapping_add(hash)
+}
+
+fn toggle_bool(setter: &ParamSetter, p: &BoolParam) {
+    let cur = p.value();
+    setter.begin_set_parameter(p);
+    setter.set_parameter(p, !cur);
+    setter.end_set_parameter(p);
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn draw_ui(
+    ctx: &egui::Context,
+    setter: &ParamSetter,
+    params: &Arc<OfvGrainParams>,
+    telemetry: &Arc<UiTelemetry>,
+    recorder: &Arc<CaptureRecorder>,
+    rack_bridge: &Arc<RackBridge>,
+    window_state: &Arc<AspectWindowState>,
+    state: &mut EditorState,
+) {
+    if drag_drop::is_drag_in_progress() {
+        return;
+    }
+
+    clear_hover_hint(ctx);
+    let lang = state.ui_lang;
+    set_ui_lang(ctx, lang);
+    set_reduce_motion(ctx, state.reduce_motion);
+
+    let now = ctx.input(|i| i.time);
+    let dt = if state.last_frame_time < 0.0 {
+        0.032
+    } else {
+        (now - state.last_frame_time).clamp(0.004, 0.25) as f32
+    };
+    state.last_frame_time = now;
+
+    let is_dark = params
+        .ui_dark
+        .lock()
+        .map(|g| *g)
+        .unwrap_or(crate::ui::user_store::DEFAULT_UI_DARK);
+    let palette = ThemePalette::from_dark(is_dark);
+
+    let active_engine = params.engine.value();
+    if active_engine != state.last_engine {
+        state.last_engine = active_engine;
+        state.engine_switch_time = now;
+    }
+    state.active_tab = engine_to_tab(active_engine);
+
+    let active_preset_name = params
+        .active_preset_name
+        .lock()
+        .map(|g| g.clone())
+        .unwrap_or_else(|_| "00. Init Cloud".to_string());
+    let cur_global_idx = ALL_PRESETS
+        .iter()
+        .position(|p| p.name == active_preset_name)
+        .unwrap_or(0);
+
+    state
+        .dither_bg
+        .morph_to_seed(seed_for_tab(state.active_tab, &active_preset_name));
+
+    let morph_val = params.engine_morph.value().clamp(0.0, 1.0);
+    let target_rgb = accent_for_theme(state.active_tab.accent_rgb(), is_dark);
+    let target_post_rgb = accent_for_theme(state.active_tab.post_accent_rgb(), is_dark);
+    let smooth_k = if state.reduce_motion {
+        1.0
+    } else {
+        (dt * 10.0).clamp(0.05, 0.45)
+    };
+    for c in 0..3 {
+        state.current_accent[c] += (target_rgb[c] - state.current_accent[c]) * smooth_k;
+        state.current_post_accent[c] +=
+            (target_post_rgb[c] - state.current_post_accent[c]) * smooth_k;
+    }
+    let accent = state.current_accent;
+    let post_accent = state.current_post_accent;
+    let cloud_acc = accent_for_theme(UiTab::Cloud.accent_rgb(), is_dark);
+    let quantic_acc = accent_for_theme(UiTab::Quantic.accent_rgb(), is_dark);
+
+    let full_rect = ctx.screen_rect();
+    let s = (full_rect.width() / BASE_WIDTH)
+        .min(full_rect.height() / BASE_HEIGHT)
+        .clamp(0.65, 2.2);
+
+    let style_key = (
+        is_dark,
+        (s * 1000.0).round() as u32,
+        [
+            accent[0].round() as u8,
+            accent[1].round() as u8,
+            accent[2].round() as u8,
+        ],
+    );
+    if style_key != state.last_style_key {
+        state.last_style_key = style_key;
+        configure_visuals(ctx, &palette, accent, s);
+    }
+
+    // Telemetry + true dBFS peak-hold decay
+    let bass = telemetry.energy_bass.load(Ordering::Relaxed);
+    let mid = telemetry.energy_mid.load(Ordering::Relaxed);
+    let treble = telemetry.energy_treble.load(Ordering::Relaxed);
+    let raw_l = telemetry.out_peak_l.swap(0.0, Ordering::Relaxed);
+    let raw_r = telemetry.out_peak_r.swap(0.0, Ordering::Relaxed);
+    let raw_rms_l = telemetry.out_rms_l.load(Ordering::Relaxed);
+    let raw_rms_r = telemetry.out_rms_r.load(Ordering::Relaxed);
+    let lim_hit = telemetry.limiter_hit.swap(0.0, Ordering::Relaxed);
+
+    let is_interacting = ctx.input(|i| i.pointer.any_down() || i.pointer.delta().length_sq() > 0.1);
+    let has_audio = raw_l > 0.001 || raw_r > 0.001 || state.smooth_meter_l > 0.002 || state.smooth_meter_r > 0.002;
+    let animating_switch = (now - state.engine_switch_time) < 0.35;
+    ctx.request_repaint_after(std::time::Duration::from_millis(
+        if is_interacting || has_audio || animating_switch || ctx.has_requested_repaint() {
+            16
+        } else {
+            33
+        },
+    ));
+
+    let decay = (-dt * 7.5).exp();
+    state.smooth_meter_l = (state.smooth_meter_l * decay).max(raw_l);
+    state.smooth_meter_r = (state.smooth_meter_r * decay).max(raw_r);
+    state.smooth_rms_l = state.smooth_rms_l * 0.72 + raw_rms_l * 0.28;
+    state.smooth_rms_r = state.smooth_rms_r * 0.72 + raw_rms_r * 0.28;
+
+    if raw_l >= state.peak_hold_l {
+        state.peak_hold_l = raw_l;
+        state.peak_hold_timer_l = 1.4;
+    } else if state.peak_hold_timer_l > 0.0 {
+        state.peak_hold_timer_l -= dt;
+    } else {
+        state.peak_hold_l *= (-dt * 2.2).exp();
+    }
+
+    if raw_r >= state.peak_hold_r {
+        state.peak_hold_r = raw_r;
+        state.peak_hold_timer_r = 1.4;
+    } else if state.peak_hold_timer_r > 0.0 {
+        state.peak_hold_timer_r -= dt;
+    } else {
+        state.peak_hold_r *= (-dt * 2.2).exp();
+    }
+
+    let lat_samples = telemetry.latency_samples.load(Ordering::Relaxed);
+    let sr = telemetry.sample_rate.load(Ordering::Relaxed).max(8000.0);
+    let lat_ms = lat_samples as f32 * 1000.0 / sr;
+    let is_frozen = params.freeze.value();
+    let is_recording = recorder.state() == CaptureState::Recording;
+
+    let stage_size = egui::vec2(BASE_WIDTH * s, BASE_HEIGHT * s);
+    let stage_rect = Rect::from_center_size(full_rect.center(), stage_size);
+    let margin = OUTER_MARGIN * s;
+    let content_rect = stage_rect.shrink(margin);
+    let cw = content_rect.width();
+
+    let mut new_panel_rects = Vec::with_capacity(8);
+
+    egui::CentralPanel::default()
+        .frame(Frame::NONE)
+        .show(ctx, |ui| {
+            let bg_painter = ui.painter().with_clip_rect(full_rect);
+            state.dither_bg.paint(
+                ctx,
+                &bg_painter,
+                full_rect,
+                &palette,
+                accent,
+                post_accent,
+                cloud_acc,
+                quantic_acc,
+                is_recording,
+                state.preset_browser.open || state.settings_open,
+                state.reduce_motion,
+                bass,
+                mid,
+                treble,
+            );
+
+            // Exact feather-safe vertical budget inside 1076*s x 796*s:
+            // 30 + 10 + 128 + 10 + 114 + 14 + 26 + 10 + 288 + 12 + 100 + 10 + 34 = 796*s
+            let mut y = content_rect.min.y;
+            let x = content_rect.min.x;
+
+            let rect_header = Rect::from_min_size(egui::pos2(x, y), egui::vec2(cw, 30.0 * s));
+            y += (30.0 + 10.0) * s;
+
+            let rect_timeline = Rect::from_min_size(egui::pos2(x, y), egui::vec2(cw, 128.0 * s));
+            y += (128.0 + 10.0) * s;
+
+            // Dynamic animated Engine Controls width with constant 9*s knob spacing across all modes
+            let target_eng_w = match active_engine {
+                EngineMode::Cloud => cw,
+                EngineMode::Quantic => (915.0 * s).min(cw),
+                EngineMode::Stretch => (523.0 * s).min(cw),
+            };
+            let anim_eng_w = ctx
+                .animate_value_with_time(
+                    egui::Id::new("ofv_eng_panel_w"),
+                    target_eng_w,
+                    anim_time(ctx, 0.22),
+                )
+                .clamp(480.0 * s, cw);
+            let eng_x = content_rect.center().x - anim_eng_w * 0.5;
+            let rect_engine =
+                Rect::from_min_size(egui::pos2(eng_x, y), egui::vec2(anim_eng_w, 114.0 * s));
+            y += (114.0 + 14.0) * s;
+
+            let rect_morph = Rect::from_min_size(egui::pos2(x, y), egui::vec2(cw, 26.0 * s));
+            y += (26.0 + 10.0) * s;
+
+            let rect_rack = Rect::from_min_size(egui::pos2(x, y), egui::vec2(cw, 288.0 * s));
+            y += (288.0 + 12.0) * s;
+
+            let master_gap = 12.0 * s;
+            let master_left_w = 248.0 * s;
+            let rect_master_knobs =
+                Rect::from_min_size(egui::pos2(x, y), egui::vec2(master_left_w, 100.0 * s));
+            let rect_master_meter = Rect::from_min_size(
+                egui::pos2(x + master_left_w + master_gap, y),
+                egui::vec2(cw - master_left_w - master_gap, 100.0 * s),
+            );
+            y += (100.0 + 10.0) * s;
+
+            let rect_capture = Rect::from_min_size(egui::pos2(x, y), egui::vec2(cw, 34.0 * s));
+
+            new_panel_rects.extend_from_slice(&[
+                rect_header,
+                rect_timeline,
+                rect_engine,
+                rect_morph,
+                rect_rack,
+                rect_master_knobs,
+                rect_master_meter,
+                rect_capture,
+            ]);
+
+            // ===== 1. HEADER (Logo + Engines + Presets + Live Hover Info Strip + Controls) =====
+            let mut hdr_ui = ui.new_child(
+                egui::UiBuilder::new()
+                    .max_rect(rect_header)
+                    .layout(egui::Layout::left_to_right(egui::Align::Center)),
+            );
+            hdr_ui.spacing_mut().item_spacing.x = 6.0 * s;
+
+            // Clickable `grano` brand mark -> opens compact centered Settings modal
+            let brand_font = font_brand(s);
+            let brand_galley = hdr_ui.painter().layout_no_wrap(
+                "grano".to_string(),
+                brand_font.clone(),
+                palette.text_primary,
+            );
+            let (brand_rect, brand_resp) = hdr_ui.allocate_exact_size(
+                egui::vec2(brand_galley.size().x + 6.0 * s, 26.0 * s),
+                Sense::click(),
+            );
+            if brand_resp.hovered() {
+                hdr_ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                set_hover_hint(
+                    ctx,
+                    "GRANO",
+                    tr(
+                        lang,
+                        "Open settings (language & reduce animations)",
+                        "Abrir configuración (idioma y reducir animaciones)",
+                    ),
+                );
+            }
+            let brand_h = ctx.animate_bool_with_time(
+                brand_resp.id.with("h"),
+                brand_resp.hovered() || state.settings_open,
+                anim_time(ctx, 0.14),
+            );
+            hdr_ui.painter().text(
+                brand_rect.center(),
+                egui::Align2::CENTER_CENTER,
+                "grano",
+                brand_font,
+                crate::ui::theme::lerp_color(
+                    palette.text_primary,
+                    accent_color(accent, 255),
+                    brand_h * 0.85,
+                ),
+            );
+            if brand_resp.clicked() {
+                state.settings_open = !state.settings_open;
+                if state.settings_open {
+                    state.preset_browser.open = false;
+                }
+            }
+            hdr_ui.add_space(6.0 * s);
+
+            // Bordered Engine Selector group (explicit exception #1)
+            let mut active_tab_rect: Option<Rect> = None;
+            for (mode, label, hint) in [
+                (
+                    EngineMode::Cloud,
+                    "CLOUD",
+                    tr(
+                        lang,
+                        "0-ms multi-grain cloud texture engine",
+                        "Motor granular en nube de 0 ms",
+                    ),
+                ),
+                (
+                    EngineMode::Quantic,
+                    "QUANTIC",
+                    tr(
+                        lang,
+                        "0-ms parked/scrubbable playhead granular engine",
+                        "Motor granular de cabezal fijo/arrastrable (0 ms)",
+                    ),
+                ),
+                (
+                    EngineMode::Stretch,
+                    "STRETCH",
+                    tr(
+                        lang,
+                        "N=16384 spectral stretch & freeze wash engine",
+                        "Estiramiento espectral N=16384 y congelado",
+                    ),
+                ),
+            ] {
+                let active = active_engine == mode;
+                let mode_col = accent_for_theme(engine_to_tab(mode).accent_rgb(), is_dark);
+                let resp = ofv_pill_button(
+                    &mut hdr_ui,
+                    &mut state.dither_surface,
+                    label,
+                    active,
+                    mode_col,
+                    &palette,
+                    26.0,
+                    s,
+                    true,
+                );
+                if resp.hovered() {
+                    set_hover_hint(ctx, label, hint);
+                }
+                if active {
+                    active_tab_rect = Some(resp.rect);
+                }
+                if resp.clicked() {
+                    setter.begin_set_parameter(&params.engine);
+                    setter.set_parameter(&params.engine, mode);
+                    setter.end_set_parameter(&params.engine);
+                }
+            }
+
+            if let Some(ar) = active_tab_rect {
+                let ux = ctx.animate_value_with_time(
+                    egui::Id::new("tab_ul_x"),
+                    ar.min.x,
+                    anim_time(ctx, 0.18),
+                );
+                let uw = ctx.animate_value_with_time(
+                    egui::Id::new("tab_ul_w"),
+                    ar.width(),
+                    anim_time(ctx, 0.18),
+                );
+                hdr_ui.painter().rect_filled(
+                    Rect::from_min_size(
+                        egui::pos2(ux, ar.max.y + 2.0 * s),
+                        egui::vec2(uw, 2.0 * s),
+                    ),
+                    0.0,
+                    accent_color(accent, 255),
+                );
+            }
+
+            hdr_ui.add_space(6.0 * s);
+
+            let prev_b = ofv_pill_button(&mut hdr_ui, &mut state.dither_surface, "<", false, accent, &palette, 24.0, s, false);
+            if prev_b.hovered() {
+                set_hover_hint(
+                    ctx,
+                    tr(lang, "PREV PRESET", "PRESET ANTERIOR"),
+                    tr(
+                        lang,
+                        "Load the previous preset from the 52-preset bank",
+                        "Carga el preset anterior del banco de 52 presets",
+                    ),
+                );
+            }
+            if prev_b.clicked() {
+                let prev = if cur_global_idx == 0 {
+                    ALL_PRESETS.len() - 1
+                } else {
+                    cur_global_idx - 1
+                };
+                apply_full_preset(prev, params, rack_bridge, setter);
+            }
+
+            let bank_tag = match active_engine {
+                EngineMode::Cloud => "CLD",
+                EngineMode::Quantic => "QNT",
+                EngineMode::Stretch => "STR",
+            };
+            let pb_w = 212.0 * s;
+            let (pb_rect, pb_resp) =
+                hdr_ui.allocate_exact_size(egui::vec2(pb_w, 24.0 * s), Sense::click());
+            if pb_resp.hovered() {
+                set_hover_hint(
+                    ctx,
+                    "PRESETS",
+                    tr(
+                        lang,
+                        "Open full-overlay Preset Browser with filters & save",
+                        "Abrir navegador de presets con filtros y guardado",
+                    ),
+                );
+            }
+            let pb_h = hdr_ui.ctx().animate_bool_with_time(
+                pb_resp.id.with("h"),
+                pb_resp.hovered() || state.preset_browser.open,
+                anim_time(ctx, 0.12),
+            );
+            let pb_bg = if state.preset_browser.open {
+                accent_color(accent, 220)
+            } else {
+                crate::ui::theme::lerp_color(palette.well_fill, palette.bg_elevated, pb_h)
+            };
+            hdr_ui.painter().rect_filled(pb_rect, 2.5 * s, pb_bg);
+            hdr_ui.painter().text(
+                egui::pos2(pb_rect.min.x + 8.0 * s, pb_rect.center().y),
+                egui::Align2::LEFT_CENTER,
+                format!("[{bank_tag}] {active_preset_name}"),
+                font_control(s),
+                if state.preset_browser.open {
+                    Color32::WHITE
+                } else {
+                    palette.text_primary
+                },
+            );
+            hdr_ui.painter().text(
+                egui::pos2(pb_rect.max.x - 8.0 * s, pb_rect.center().y),
+                egui::Align2::RIGHT_CENTER,
+                "v",
+                font_micro(s),
+                if state.preset_browser.open {
+                    Color32::WHITE
+                } else {
+                    palette.text_muted
+                },
+            );
+            if pb_resp.clicked() {
+                state.preset_browser.open = !state.preset_browser.open;
+                if state.preset_browser.open {
+                    state.settings_open = false;
+                }
+                state.preset_browser.user_dirty = true;
+            }
+
+            let next_b = ofv_pill_button(&mut hdr_ui, &mut state.dither_surface, ">", false, accent, &palette, 24.0, s, false);
+            if next_b.hovered() {
+                set_hover_hint(
+                    ctx,
+                    tr(lang, "NEXT PRESET", "SIGUIENTE PRESET"),
+                    tr(
+                        lang,
+                        "Load the next preset from the 52-preset bank",
+                        "Carga el siguiente preset del banco de 52 presets",
+                    ),
+                );
+            }
+            if next_b.clicked() {
+                let next = (cur_global_idx + 1) % ALL_PRESETS.len();
+                apply_full_preset(next, params, rack_bridge, setter);
+            }
+
+            // Contextual Hover Info Strip filling the space right of Presets!
+            let right_cluster_w = 186.0 * s;
+            let info_w = (rect_header.max.x - hdr_ui.cursor().left() - right_cluster_w - 8.0 * s)
+                .max(40.0 * s);
+            if info_w > 70.0 * s {
+                let (irect, _) =
+                    hdr_ui.allocate_exact_size(egui::vec2(info_w, 24.0 * s), Sense::hover());
+                let ip = hdr_ui.painter_at(irect);
+                ip.rect_filled(irect, 2.5 * s, palette.well_fill);
+
+                if let Some((ref title, ref desc)) = state.last_hover_hint {
+                    // Restored high-res square-pixel Bayer 4x4 dissolve + crisp readable title
+                    paint_square_h_dither_fade(
+                        &ip,
+                        Rect::from_min_size(
+                            irect.min,
+                            egui::vec2(irect.width() * 0.48, irect.height()),
+                        ),
+                        accent_color(accent, if palette.is_dark { 54 } else { 42 }),
+                        s,
+                    );
+                    ip.rect_filled(
+                        Rect::from_min_size(irect.min, egui::vec2(3.0 * s, irect.height())),
+                        0.0,
+                        accent_color(accent, 255),
+                    );
+                    let title_txt = title.to_uppercase();
+                    let t_galley = ip.layout_no_wrap(
+                        title_txt.clone(),
+                        font_control(s),
+                        palette.text_primary,
+                    );
+                    ip.text(
+                        egui::pos2(irect.min.x + 10.0 * s, irect.center().y),
+                        egui::Align2::LEFT_CENTER,
+                        title_txt,
+                        font_control(s),
+                        palette.text_primary,
+                    );
+                    let sep_x = irect.min.x + 16.0 * s + t_galley.size().x;
+                    if sep_x + 20.0 * s < irect.max.x {
+                        ip.text(
+                            egui::pos2(sep_x, irect.center().y),
+                            egui::Align2::LEFT_CENTER,
+                            format!("·  {desc}"),
+                            font_micro(s),
+                            palette.text_secondary,
+                        );
+                    }
+                } else {
+                    ip.text(
+                        egui::pos2(irect.min.x + 10.0 * s, irect.center().y),
+                        egui::Align2::LEFT_CENTER,
+                        tr(
+                            lang,
+                            "Hover any control for live info",
+                            "Pasa el mouse sobre un control para ver info",
+                        ),
+                        font_micro(s),
+                        palette.text_muted,
+                    );
+                }
+            }
+
+            hdr_ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 6.0 * s;
+
+                if ofv_theme_toggle_button(ui, is_dark, accent, &palette, 24.0, s).clicked() {
+                    let next_dark = !is_dark;
+                    if let Ok(mut d) = params.ui_dark.lock() {
+                        *d = next_dark;
+                    }
+                    crate::ui::user_store::save_user_dark(next_dark);
+                }
+
+                let cur_pct = (s * 100.0).round() as i32;
+                let zoom_lbl = format!("{cur_pct}%");
+                let zb = ofv_pill_button(ui, &mut state.dither_surface, &zoom_lbl, false, accent, &palette, 24.0, s, false);
+                if zb.hovered() {
+                    set_hover_hint(
+                        ctx,
+                        tr(lang, "UI SCALE", "ESCALA UI"),
+                        tr(
+                            lang,
+                            "Cycle uniform 4:3 window scale (persisted automatically)",
+                            "Cambia la escala 4:3 de la ventana (se guarda sola)",
+                        ),
+                    );
+                }
+                if zb.clicked() {
+                    let next_s = if s < 0.92 {
+                        1.0
+                    } else if s < 1.15 {
+                        1.25
+                    } else if s < 1.40 {
+                        1.5
+                    } else {
+                        0.85
+                    };
+                    window_state.request_and_save_scale(next_s);
+                }
+
+                let lat_txt = if lat_samples == 0 {
+                    "0.0 MS".to_string()
+                } else {
+                    format!("{lat_ms:.1} MS PDC")
+                };
+                let lat_col = if lat_samples == 0 {
+                    accent_color(accent, 255)
+                } else {
+                    Color32::from_rgb(232, 162, 68)
+                };
+                let (lrect, lresp) =
+                    ui.allocate_exact_size(egui::vec2(82.0 * s, 24.0 * s), Sense::hover());
+                if lresp.hovered() {
+                    set_hover_hint(
+                        ctx,
+                        tr(lang, "LATENCY", "LATENCIA"),
+                        tr(
+                            lang,
+                            "Reported plugin latency compensation (0 ms in Cloud & Quantic)",
+                            "Compensación de latencia reportada (0 ms en Cloud y Quantic)",
+                        ),
+                    );
+                }
+                ui.painter().rect_filled(lrect, 2.5 * s, palette.well_fill);
+                ui.painter().text(
+                    lrect.center(),
+                    egui::Align2::CENTER_CENTER,
+                    lat_txt,
+                    font_control(s),
+                    lat_col,
+                );
+            });
+
+            // ===== 2. TIMELINE ONLY =====
+            let cell_px = (1.25 * s).round().max(1.0);
+            let p_tl = ui.painter_at(rect_timeline);
+            state
+                .dither_surface
+                .paint_surface(ctx, &p_tl, rect_timeline, palette.surface_fill, cell_px);
+
+            let tl_inner = rect_timeline.shrink2(egui::vec2(14.0 * s, 12.0 * s));
+            let mut tl_ui = ui.new_child(
+                egui::UiBuilder::new()
+                    .max_rect(tl_inner)
+                    .layout(egui::Layout::top_down(egui::Align::LEFT)),
+            );
+            tl_ui.spacing_mut().item_spacing.y = 0.0;
+            tl_ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 8.0 * s;
+                let active_g = telemetry.cloud_active_grains.load(Ordering::Relaxed);
+                let max_g = params.cloud_max_grains.value();
+                let (tag, subtitle) = match active_engine {
+                    EngineMode::Cloud => (
+                        format!(
+                            "CLOUD · {active_g}/{max_g} {}",
+                            tr(lang, "GRAINS", "GRANOS")
+                        ),
+                        tr(
+                            lang,
+                            "Drag timeline to move playhead · 0 ms latency",
+                            "Arrastra la línea para mover el cabezal · 0 ms",
+                        ),
+                    ),
+                    EngineMode::Quantic => (
+                        tr(
+                            lang,
+                            "QUANTIC · PARKED PLAYHEAD",
+                            "QUANTIC · CABEZAL FIJO",
+                        )
+                        .to_string(),
+                        tr(
+                            lang,
+                            "Independent scrub · 0 ms latency",
+                            "Arrastre independiente · 0 ms de latencia",
+                        ),
+                    ),
+                    EngineMode::Stretch => (
+                        tr(
+                            lang,
+                            "STRETCH · N=16384 · 12s BUFFER",
+                            "STRETCH · N=16384 · BUFFER 12s",
+                        )
+                        .to_string(),
+                        tr(
+                            lang,
+                            "Spectral freeze & wash · Drag to scrub",
+                            "Congelado espectral · Arrastra para explorar",
+                        ),
+                    ),
+                };
+                ui.label(
+                    egui::RichText::new(tag)
+                        .font(font_section(s))
+                        .color(palette.text_primary),
+                );
+                ui.label(
+                    egui::RichText::new(subtitle)
+                        .font(font_micro(s))
+                        .color(palette.text_muted),
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0 * s;
+                    if ofv_freeze_button(ui, &mut state.dither_surface, is_frozen, accent, &palette, 20.0, s).clicked() {
+                        toggle_bool(setter, &params.freeze);
+                    }
+                    if active_engine == EngineMode::Stretch {
+                        let cap_on = params.stretch_capture.value();
+                        let cap_lbl = if cap_on {
+                            tr(lang, "WIDE CAPTURE ON", "CAPTURA AMPLIA SÍ")
+                        } else {
+                            tr(lang, "WIDE CAPTURE OFF", "CAPTURA AMPLIA NO")
+                        };
+                        let cb = ofv_pill_button(ui, &mut state.dither_surface, cap_lbl, cap_on, accent, &palette, 20.0, s, false);
+                        if cb.hovered() {
+                            set_hover_hint(
+                                ctx,
+                                tr(lang, "WIDE CAPTURE", "CAPTURA AMPLIA"),
+                                tr(
+                                    lang,
+                                    "Accumulate wide 12s spectral snapshots into Stretch buffer",
+                                    "Acumula capturas amplias de 12s en el buffer de Stretch",
+                                ),
+                            );
+                        }
+                        if cb.clicked() {
+                            toggle_bool(setter, &params.stretch_capture);
+                        }
+                    }
+                });
+            });
+            let wf_rect = Rect::from_min_max(
+                egui::pos2(tl_inner.min.x, tl_inner.min.y + 24.0 * s),
+                tl_inner.max,
+            );
+            state.waveform_vis.draw(
+                &mut tl_ui,
+                wf_rect,
+                telemetry,
+                state.active_tab,
+                if active_engine == EngineMode::Stretch {
+                    0.0
+                } else {
+                    morph_val
+                },
+                accent,
+                cloud_acc,
+                quantic_acc,
+                &palette,
+                is_frozen,
+                &params.cloud_position,
+                &params.quantic_playhead,
+                &params.stretch_position,
+                params.quantic_jitter.value(),
+                setter,
+                s,
+            );
+
+            // ===== 3. MAIN GRAIN / STRETCH CONTROLS =====
+            let p_eng = ui.painter_at(rect_engine);
+            state
+                .dither_surface
+                .paint_surface(ctx, &p_eng, rect_engine, palette.surface_fill, cell_px);
+
+            let eng_inner = rect_engine.shrink2(egui::vec2(14.0 * s, 12.0 * s));
+            let mut eng_ui = ui.new_child(
+                egui::UiBuilder::new()
+                    .max_rect(eng_inner)
+                    .layout(egui::Layout::left_to_right(egui::Align::Center)),
+            );
+            eng_ui.set_clip_rect(eng_inner);
+            match active_engine {
+                EngineMode::Cloud => draw_cloud_deck(
+                    &mut eng_ui,
+                    eng_inner,
+                    &mut state.dither_surface,
+                    setter,
+                    params,
+                    telemetry,
+                    accent,
+                    &palette,
+                    s,
+                ),
+                EngineMode::Quantic => draw_quantic_deck(
+                    &mut eng_ui,
+                    eng_inner,
+                    &mut state.dither_surface,
+                    setter,
+                    params,
+                    accent,
+                    &palette,
+                    s,
+                ),
+                EngineMode::Stretch => draw_stretch_deck(
+                    &mut eng_ui,
+                    eng_inner,
+                    &mut state.dither_surface,
+                    setter,
+                    params,
+                    accent,
+                    &palette,
+                    s,
+                ),
+            }
+
+            // ===== 4. REDESIGNED BAYER 4x4 MORPH RIBBON =====
+            let mut morph_ui = ui.new_child(
+                egui::UiBuilder::new()
+                    .max_rect(rect_morph)
+                    .layout(egui::Layout::left_to_right(egui::Align::Center)),
+            );
+            state.morph_vis.draw(
+                &mut morph_ui,
+                &mut state.dither_surface,
+                &params.engine_morph,
+                active_engine,
+                setter,
+                cloud_acc,
+                quantic_acc,
+                &palette,
+                s,
+            );
+
+            // ===== 5. UNLIMITED DRAG-ANYWHERE FX CARD CHAIN =====
+            let mut rack_ui = ui.new_child(
+                egui::UiBuilder::new()
+                    .max_rect(rect_rack)
+                    .layout(egui::Layout::top_down(egui::Align::LEFT)),
+            );
+            draw_fx_card_rack(
+                &mut rack_ui,
+                rack_bridge,
+                &params.fx_rack_json,
+                telemetry,
+                &mut state.dither_surface,
+                rect_rack.height(),
+                post_accent,
+                &palette,
+                s,
+            );
+
+            // ===== 6. MASTER STRIP =====
+            let p_mk = ui.painter_at(rect_master_knobs);
+            state.dither_surface.paint_surface(
+                ctx,
+                &p_mk,
+                rect_master_knobs,
+                palette.surface_fill,
+                cell_px,
+            );
+            let mk_inner = rect_master_knobs.shrink2(egui::vec2(14.0 * s, 10.0 * s));
+            let mut mk_ui = ui.new_child(
+                egui::UiBuilder::new()
+                    .max_rect(mk_inner)
+                    .layout(egui::Layout::top_down(egui::Align::LEFT)),
+            );
+            mk_ui.spacing_mut().item_spacing.y = 0.0;
+            mk_ui.label(
+                egui::RichText::new(tr(lang, "MASTER MIX & OUTPUT", "MEZCLA MASTER Y SALIDA"))
+                    .font(font_section(s))
+                    .color(palette.text_secondary),
+            );
+            mk_ui.add_space(6.0 * s);
+            mk_ui.horizontal(|ui| {
+                let kgap = ((mk_inner.width() - 3.0 * KNOB_SLOT_W * s) / 2.0).max(4.0 * s);
+                ui.spacing_mut().item_spacing.x = kgap;
+                ofv_knob(ui, &mut state.dither_surface, &params.grain_mix, setter, tr(lang, "Grain Mix", "Mezcla Gr"), tr(lang, "Independent dry/wet balance for the active granular engine", "Balance dry/wet independiente del motor granular"), accent, &palette, s);
+                ofv_knob(ui, &mut state.dither_surface, &params.post_mix, setter, tr(lang, "FX Mix", "Mezcla FX"), tr(lang, "Master dry/wet blend across the entire FX card chain", "Mezcla dry/wet general de toda la cadena FX"), accent, &palette, s);
+                ofv_knob(ui, &mut state.dither_surface, &params.output_db, setter, tr(lang, "Output", "Salida"), tr(lang, "Transparent final output gain in dB (no limiter/clipper)", "Ganancia final transparente en dB (sin limitador)"), accent, &palette, s);
+            });
+
+            let p_mm = ui.painter_at(rect_master_meter);
+            state.dither_surface.paint_surface(
+                ctx,
+                &p_mm,
+                rect_master_meter,
+                palette.surface_fill,
+                cell_px,
+            );
+            let mm_inner = rect_master_meter.shrink2(egui::vec2(14.0 * s, 10.0 * s));
+            let mut mm_ui = ui.new_child(
+                egui::UiBuilder::new()
+                    .max_rect(mm_inner)
+                    .layout(egui::Layout::top_down(egui::Align::LEFT)),
+            );
+            mm_ui.spacing_mut().item_spacing.y = 0.0;
+            mm_ui.label(
+                egui::RichText::new(tr(lang, "OUTPUT METER (dBFS)", "MEDIDOR DE SALIDA (dBFS)"))
+                    .font(font_section(s))
+                    .color(palette.text_secondary),
+            );
+            mm_ui.add_space(8.0 * s);
+            let meter_sz = egui::vec2(mm_inner.width(), (mm_inner.height() - 22.0 * s).max(38.0 * s));
+            state.meter_vis.draw(
+                &mut mm_ui,
+                state.smooth_meter_l,
+                state.smooth_meter_r,
+                state.smooth_rms_l,
+                state.smooth_rms_r,
+                state.peak_hold_l,
+                state.peak_hold_r,
+                lim_hit,
+                accent,
+                &palette,
+                meter_sz,
+                s,
+            );
+
+            // ===== 7. BOTTOM CAPTURE & DRAG-TO-PLAYLIST BAR =====
+            let mut cap_ui = ui.new_child(
+                egui::UiBuilder::new()
+                    .max_rect(rect_capture)
+                    .layout(egui::Layout::left_to_right(egui::Align::Center)),
+            );
+            ofv_capture_bar(
+                &mut cap_ui,
+                &mut state.dither_surface,
+                recorder,
+                &mut state.cached_wav_path,
+                &mut state.cached_capture_gen,
+                &mut state.drag_status,
+                accent,
+                &palette,
+                s,
+            );
+        });
+
+    draw_preset_browser_overlay(
+        ctx,
+        full_rect,
+        stage_rect,
+        &mut state.preset_browser,
+        params,
+        rack_bridge,
+        setter,
+        &mut state.dither_surface,
+        accent,
+        &palette,
+        s,
+    );
+
+    draw_settings_modal(
+        ctx,
+        full_rect,
+        &mut state.settings_open,
+        &mut state.ui_lang,
+        &mut state.reduce_motion,
+        &mut state.dither_surface,
+        accent,
+        &palette,
+        s,
+    );
+
+    ofv_aspect_resize_handles(ctx, window_state, accent, &palette, s);
+    state.last_hover_hint = get_hover_hint(ctx);
+    state.last_panel_rects = new_panel_rects;
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_cloud_deck(
+    ui: &mut egui::Ui,
+    eng_inner: Rect,
+    dither_surface: &mut DitherSurfacePainter,
+    setter: &ParamSetter,
+    params: &OfvGrainParams,
+    telemetry: &UiTelemetry,
+    accent: [f32; 3],
+    palette: &ThemePalette,
+    s: f32,
+) {
+    let active_g = telemetry.cloud_active_grains.load(Ordering::Relaxed);
+    let max_g = params.cloud_max_grains.value();
+    let grains_txt = format!("{active_g}/{max_g}");
+    let gap = ENGINE_KNOB_GAP * s;
+    let knobs_w = 11.0 * KNOB_SLOT_W * s + 10.0 * gap;
+    let combo_w = 80.0 * s;
+    let env_w = 248.0 * s;
+    let col_gap = 18.0 * s;
+    let total_w = knobs_w + col_gap + combo_w + col_gap + env_w;
+    let start_x = eng_inner.center().x - total_w * 0.5;
+    let cy = eng_inner.center().y;
+
+    let knobs_rect = Rect::from_min_size(
+        egui::pos2(start_x, cy - (KNOB_SLOT_H * s) * 0.5),
+        egui::vec2(knobs_w, KNOB_SLOT_H * s),
+    );
+    let mut kui = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(knobs_rect)
+            .layout(egui::Layout::left_to_right(egui::Align::Center)),
+    );
+    let lang = crate::ui::i18n::ui_lang(ui.ctx());
+    kui.spacing_mut().item_spacing.x = gap;
+    ofv_knob_readout(&mut kui, dither_surface, &params.cloud_max_grains, setter, tr(lang, "Grains", "Granos"), &grains_txt, tr(lang, "Maximum simultaneous sounding grains (active/max readout)", "Máximo de granos simultáneos (activos/máx)"), accent, palette, s);
+    ofv_knob(&mut kui, dither_surface, &params.cloud_density, setter, tr(lang, "Density", "Densidad"), tr(lang, "Grain spawn rate scaling around the active grain cap", "Escala la densidad de disparo de los granos"), accent, palette, s);
+    ofv_knob(&mut kui, dither_surface, &params.cloud_size_ms, setter, tr(lang, "Size", "Tamaño"), tr(lang, "Length of each grain in ms (when Sync is Free)", "Duración de cada grano en ms (si Sync es Free)"), accent, palette, s);
+    ofv_knob(&mut kui, dither_surface, &params.cloud_position, setter, tr(lang, "Position", "Posición"), tr(lang, "Cloud read position inside the 12s buffer", "Posición de lectura en el buffer de 12s"), accent, palette, s);
+    ofv_knob(&mut kui, dither_surface, &params.cloud_spray, setter, tr(lang, "Spray", "Dispers."), tr(lang, "Randomize grain start positions around Playhead", "Dispersa el inicio de los granos alrededor del cabezal"), accent, palette, s);
+    ofv_knob(&mut kui, dither_surface, &params.cloud_pitch, setter, tr(lang, "Pitch", "Tono"), tr(lang, "Transpose Cloud grains in semitones", "Transpone los granos de Cloud en semitonos"), accent, palette, s);
+    ofv_knob(&mut kui, dither_surface, &params.cloud_pitch_spray, setter, tr(lang, "P.Spray", "Disp.T"), tr(lang, "Random pitch spread snapped to the chosen Scale", "Variación aleatoria de tono cuantizada a la escala"), accent, palette, s);
+    ofv_knob(&mut kui, dither_surface, &params.cloud_reverse, setter, tr(lang, "Reverse", "Reversa"), tr(lang, "Probability that a spawned grain plays backwards", "Probabilidad de que un grano suene al revés"), accent, palette, s);
+    ofv_knob(&mut kui, dither_surface, &params.cloud_spread, setter, tr(lang, "Spread", "Amplitud"), tr(lang, "Stereo panning width across active grains", "Apertura estéreo de los granos activos"), accent, palette, s);
+    ofv_knob(&mut kui, dither_surface, &params.cloud_feedback, setter, tr(lang, "Fdbk", "Realim."), tr(lang, "Recycle Cloud output back into the live ring buffer", "Realimenta la salida al buffer circular"), accent, palette, s);
+    ofv_knob(&mut kui, dither_surface, &params.cloud_tone, setter, tr(lang, "Tone", "Brillo"), tr(lang, "Tilt EQ darkening or brightening the grain cloud", "EQ tilt que oscurece o aclara la nube granular"), accent, palette, s);
+
+    let combo_h = 74.0 * s;
+    let combo_rect = Rect::from_min_size(
+        egui::pos2(start_x + knobs_w + col_gap, cy - combo_h * 0.5),
+        egui::vec2(combo_w, combo_h),
+    );
+    let mut cui = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(combo_rect)
+            .layout(egui::Layout::top_down(egui::Align::LEFT)),
+    );
+    cui.spacing_mut().item_spacing.y = 6.0 * s;
+    ofv_enum_combo(&mut cui, "cl_sync", "Sync", tr(lang, "Lock grain duration to host BPM note division", "Sincroniza la duración del grano al BPM"), &params.cloud_sync, setter, 78.0, accent, palette, s);
+    ofv_enum_combo(&mut cui, "cl_scale", tr(lang, "Scale", "Escala"), tr(lang, "Musical scale quantizer for Pitch Spray intervals", "Escala musical para la variación de tono"), &params.cloud_scale, setter, 78.0, accent, palette, s);
+
+    let env_h = 74.0 * s;
+    let env_rect = Rect::from_min_size(
+        egui::pos2(start_x + knobs_w + col_gap + combo_w + col_gap, cy - env_h * 0.5),
+        egui::vec2(env_w, env_h),
+    );
+    let mut eui = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(env_rect)
+            .layout(egui::Layout::top_down(egui::Align::LEFT)),
+    );
+    ofv_grain_envelope_editor(
+        &mut eui,
+        dither_surface,
+        &params.grain_env_preset,
+        &params.grain_env_attack,
+        &params.grain_env_hold,
+        &params.grain_env_curve,
+        setter,
+        accent,
+        palette,
+        egui::vec2(env_w, 48.0 * s),
+        s,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_quantic_deck(
+    ui: &mut egui::Ui,
+    eng_inner: Rect,
+    dither_surface: &mut DitherSurfacePainter,
+    setter: &ParamSetter,
+    params: &OfvGrainParams,
+    accent: [f32; 3],
+    palette: &ThemePalette,
+    s: f32,
+) {
+    let gap = ENGINE_KNOB_GAP * s;
+    let knobs_w = 10.0 * KNOB_SLOT_W * s + 9.0 * gap;
+    let env_w = 248.0 * s;
+    let col_gap = 18.0 * s;
+    let total_w = knobs_w + col_gap + env_w;
+    let start_x = eng_inner.center().x - total_w * 0.5;
+    let cy = eng_inner.center().y;
+
+    let knobs_rect = Rect::from_min_size(
+        egui::pos2(start_x, cy - (KNOB_SLOT_H * s) * 0.5),
+        egui::vec2(knobs_w, KNOB_SLOT_H * s),
+    );
+    let mut kui = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(knobs_rect)
+            .layout(egui::Layout::left_to_right(egui::Align::Center)),
+    );
+    let lang = crate::ui::i18n::ui_lang(ui.ctx());
+    kui.spacing_mut().item_spacing.x = gap;
+    ofv_knob(&mut kui, dither_surface, &params.quantic_playhead, setter, tr(lang, "Playhead", "Cabezal"), tr(lang, "Independent parked playhead position in buffer", "Posición fija independiente en el buffer"), accent, palette, s);
+    ofv_knob(&mut kui, dither_surface, &params.quantic_speed, setter, tr(lang, "Speed", "Veloc."), tr(lang, "Drift speed of Quantic playhead (0 = locked hold)", "Velocidad de deriva del cabezal (0 = fijo)"), accent, palette, s);
+    ofv_knob(&mut kui, dither_surface, &params.quantic_size_ms, setter, tr(lang, "Size", "Tamaño"), tr(lang, "Duration of each Quantic grain in ms", "Duración de cada grano Quantic en ms"), accent, palette, s);
+    ofv_knob(&mut kui, dither_surface, &params.quantic_density, setter, tr(lang, "Density", "Densidad"), tr(lang, "Grain spawn rate in Hz", "Frecuencia de disparo de granos en Hz"), accent, palette, s);
+    ofv_knob(&mut kui, dither_surface, &params.quantic_jitter, setter, tr(lang, "Jitter", "Jitter"), tr(lang, "Spatial spread around the parked playhead", "Dispersión espacial alrededor del cabezal fijo"), accent, palette, s);
+    ofv_knob(&mut kui, dither_surface, &params.quantic_pitch, setter, tr(lang, "Pitch", "Tono"), tr(lang, "Transpose Quantic grains in semitones", "Transpone los granos Quantic en semitonos"), accent, palette, s);
+    ofv_knob(&mut kui, dither_surface, &params.quantic_pitch_jitter, setter, tr(lang, "P.Jitter", "Jit.Tono"), tr(lang, "Subtle random pitch detune per grain", "Desafinación aleatoria sutil por grano"), accent, palette, s);
+    ofv_knob(&mut kui, dither_surface, &params.quantic_reverse, setter, tr(lang, "Reverse", "Reversa"), tr(lang, "Probability of reversed Quantic grains", "Probabilidad de granos invertidos"), accent, palette, s);
+    ofv_knob(&mut kui, dither_surface, &params.quantic_spread, setter, tr(lang, "Spread", "Amplitud"), tr(lang, "Stereo panning dispersion", "Dispersión panorámica estéreo"), accent, palette, s);
+    ofv_knob(&mut kui, dither_surface, &params.quantic_tone, setter, tr(lang, "Tone", "Brillo"), tr(lang, "Tilt EQ shaping Quantic brightness", "EQ tilt que moldea el brillo"), accent, palette, s);
+
+    let env_h = 74.0 * s;
+    let env_rect = Rect::from_min_size(
+        egui::pos2(start_x + knobs_w + col_gap, cy - env_h * 0.5),
+        egui::vec2(env_w, env_h),
+    );
+    let mut eui = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(env_rect)
+            .layout(egui::Layout::top_down(egui::Align::LEFT)),
+    );
+    ofv_grain_envelope_editor(
+        &mut eui,
+        dither_surface,
+        &params.grain_env_preset,
+        &params.grain_env_attack,
+        &params.grain_env_hold,
+        &params.grain_env_curve,
+        setter,
+        accent,
+        palette,
+        egui::vec2(env_w, 48.0 * s),
+        s,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_stretch_deck(
+    ui: &mut egui::Ui,
+    eng_inner: Rect,
+    dither_surface: &mut DitherSurfacePainter,
+    setter: &ParamSetter,
+    params: &OfvGrainParams,
+    accent: [f32; 3],
+    palette: &ThemePalette,
+    s: f32,
+) {
+    let gap = ENGINE_KNOB_GAP * s;
+    let knobs_w = 8.0 * KNOB_SLOT_W * s + 7.0 * gap;
+    let start_x = eng_inner.center().x - knobs_w * 0.5;
+    let cy = eng_inner.center().y;
+
+    let knobs_rect = Rect::from_min_size(
+        egui::pos2(start_x, cy - (KNOB_SLOT_H * s) * 0.5),
+        egui::vec2(knobs_w, KNOB_SLOT_H * s),
+    );
+    let mut kui = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(knobs_rect)
+            .layout(egui::Layout::left_to_right(egui::Align::Center)),
+    );
+    let lang = crate::ui::i18n::ui_lang(ui.ctx());
+    kui.spacing_mut().item_spacing.x = gap;
+    ofv_knob(&mut kui, dither_surface, &params.stretch_factor, setter, tr(lang, "Stretch", "Estirar"), tr(lang, "Spectral time-stretch factor (MAX = infinite freeze)", "Factor de estiramiento (MÁX = congelado infinito)"), accent, palette, s);
+    ofv_knob(&mut kui, dither_surface, &params.stretch_position, setter, tr(lang, "Position", "Posición"), tr(lang, "Independent scrub position across 12s buffer", "Posición independiente en el buffer de 12s"), accent, palette, s);
+    ofv_knob(&mut kui, dither_surface, &params.stretch_blur, setter, tr(lang, "Freq Blur", "Difumin."), tr(lang, "Smooth neighboring FFT bins for silky wash", "Suaviza los bins FFT vecinos para textura sedosa"), accent, palette, s);
+    ofv_knob(&mut kui, dither_surface, &params.stretch_shift, setter, tr(lang, "Pitch", "Tono"), tr(lang, "Spectral bin pitch shift in semitones", "Cambio de tono espectral en semitonos"), accent, palette, s);
+    ofv_knob(&mut kui, dither_surface, &params.stretch_shimmer, setter, tr(lang, "Sub/Shim", "Sub/Bril"), tr(lang, "Blend octave-down sub (-) or octave-up shimmer (+)", "Mezcla sub-octava (-) u octava brillante (+)"), accent, palette, s);
+    ofv_knob(&mut kui, dither_surface, &params.stretch_gate, setter, tr(lang, "Gate", "Puerta"), tr(lang, "Spectral noise gate silencing quiet FFT bins", "Puerta espectral que silencia bins bajos"), accent, palette, s);
+    ofv_knob(&mut kui, dither_surface, &params.stretch_tilt, setter, tr(lang, "Tilt", "Balance"), tr(lang, "Spectral brightness balance across frequency bins", "Balance de brillo en el espectro"), accent, palette, s);
+    ofv_knob(&mut kui, dither_surface, &params.stretch_width, setter, tr(lang, "Width", "Anchura"), tr(lang, "Stereo phase decorrelation width", "Apertura estéreo por decorrelación de fase"), accent, palette, s);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::dsp::rack::{FxKind, RackEngine};
+    use crate::fx_presets::fx_factory_presets;
+    use crate::params::{EngineMode, OfvGrainParams};
+    use crate::presets::{PresetInstrument, PresetPurpose};
+    use crate::telemetry::UiTelemetry;
+    use crate::ui::theme::setup_fonts;
+    use nih_plug::context::PluginApi;
+    use nih_plug::prelude::{GuiContext, ParamPtr, PluginState};
+    use std::collections::BTreeMap;
+
+    struct DummyGuiContext;
+
+    impl GuiContext for DummyGuiContext {
+        fn plugin_api(&self) -> PluginApi {
+            PluginApi::Vst3
+        }
+        fn request_resize(&self) -> bool {
+            false
+        }
+        unsafe fn raw_begin_set_parameter(&self, _param: ParamPtr) {}
+        unsafe fn raw_set_parameter_normalized(&self, _param: ParamPtr, _normalized: f32) {}
+        unsafe fn raw_end_set_parameter(&self, _param: ParamPtr) {}
+        fn get_state(&self) -> PluginState {
+            PluginState {
+                version: "0.1.0".to_string(),
+                params: BTreeMap::new(),
+                fields: BTreeMap::new(),
+            }
+        }
+        fn set_state(&self, _state: PluginState) {}
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_size(
+        ctx: &egui::Context,
+        setter: &ParamSetter,
+        params: &Arc<OfvGrainParams>,
+        telemetry: &Arc<UiTelemetry>,
+        recorder: &Arc<CaptureRecorder>,
+        rack_bridge: &Arc<RackBridge>,
+        window_state: &Arc<AspectWindowState>,
+        state: &mut EditorState,
+        w: f32,
+        h: f32,
+        time: f64,
+    ) -> egui::FullOutput {
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(
+                egui::pos2(0.0, 0.0),
+                egui::vec2(w, h),
+            )),
+            time: Some(time),
+            ..Default::default()
+        };
+        ctx.run(input, |egui_ctx| {
+            draw_ui(
+                egui_ctx,
+                setter,
+                params,
+                telemetry,
+                recorder,
+                rack_bridge,
+                window_state,
+                state,
+            );
+        })
+    }
+
+    #[test]
+    fn fx_rack_reorder_target_math_is_exact() {
+        use crate::ui::rack_ui::compute_reorder_target;
+        // [A(0), B(1), C(2)]
+        assert_eq!(compute_reorder_target(0, 0, 3), None);
+        assert_eq!(compute_reorder_target(0, 1, 3), None);
+        assert_eq!(compute_reorder_target(0, 2, 3), Some(1));
+        assert_eq!(compute_reorder_target(0, 3, 3), Some(2));
+
+        assert_eq!(compute_reorder_target(2, 0, 3), Some(0));
+        assert_eq!(compute_reorder_target(2, 1, 3), Some(1));
+        assert_eq!(compute_reorder_target(2, 2, 3), None);
+        assert_eq!(compute_reorder_target(2, 3, 3), None);
+
+        assert_eq!(compute_reorder_target(1, 0, 3), Some(0));
+        assert_eq!(compute_reorder_target(1, 1, 3), None);
+        assert_eq!(compute_reorder_target(1, 2, 3), None);
+        assert_eq!(compute_reorder_target(1, 3, 3), Some(2));
+
+        assert_eq!(compute_reorder_target(0, 0, 1), None);
+        assert_eq!(compute_reorder_target(0, 1, 0), None);
+        assert_eq!(compute_reorder_target(5, 0, 3), None);
+    }
+
+    #[test]
+    fn hover_hint_roundtrip() {
+        let ctx = egui::Context::default();
+        clear_hover_hint(&ctx);
+        assert!(get_hover_hint(&ctx).is_none());
+        set_hover_hint(&ctx, "Density", "Grain spawn rate");
+        assert_eq!(
+            get_hover_hint(&ctx),
+            Some(("Density".to_string(), "Grain spawn rate".to_string()))
+        );
+        clear_hover_hint(&ctx);
+        assert!(get_hover_hint(&ctx).is_none());
+    }
+
+    #[test]
+    fn preset_library_has_50_plus_full_presets_and_35_fx_presets() {
+        assert!(ALL_PRESETS.len() >= 50, "Expected >= 50 presets, got {}", ALL_PRESETS.len());
+        for inst in PresetInstrument::ALL {
+            assert!(ALL_PRESETS.iter().any(|p| p.instrument == inst));
+        }
+        for purp in PresetPurpose::ALL {
+            assert!(ALL_PRESETS.iter().any(|p| p.purpose == purp));
+        }
+
+        let sr = 44100.0;
+        let tel = UiTelemetry::new();
+        for kind in FxKind::ALL {
+            let list = fx_factory_presets(kind);
+            assert!(list.len() >= 5);
+            for fp in list {
+                let bridge = RackBridge::new(sr);
+                let mut engine = RackEngine::new(sr);
+                let mut s = bridge.add_slot(kind, true);
+                s.mix = fp.mix;
+                s.params = (fp.build)();
+                bridge.update_slot(&s);
+                engine.sync_commands(&bridge);
+                let (l, r) = engine.process_sample(0.25, -0.25, 120.0, Some(0), &tel);
+                assert!(l.is_finite() && r.is_finite());
+            }
+        }
+    }
+
+    #[test]
+    fn aspect_window_state_defaults_to_125_and_locks_4_to_3() {
+        assert_eq!(crate::ui::user_store::DEFAULT_UI_SCALE, 1.25);
+        let ws = AspectWindowState::from_scale(1.25);
+        assert_eq!(ws.size(), (1400, 1050));
+        assert!((ws.current_scale() - 1.25).abs() < 1e-4);
+
+        for target_s in [0.75_f32, 1.0, 1.25, 1.5] {
+            ws.request_scale(target_s);
+            let (w, h) = crate::ui::editor::size_for_scale(target_s);
+            let ratio = w as f32 / h as f32;
+            assert!((ratio - (4.0 / 3.0)).abs() < 0.01);
+        }
+    }
+
+    #[test]
+    fn headless_ui_v8_dither_morph_hints_and_restyled_browser() {
+        let ctx = egui::Context::default();
+        setup_fonts(&ctx);
+
+        let gui = DummyGuiContext;
+        let setter = ParamSetter::new(&gui);
+        let params = Arc::new(OfvGrainParams::default());
+        let telemetry = Arc::new(UiTelemetry::new());
+        let recorder = Arc::new(CaptureRecorder::new(44100.0));
+        let rack_bridge = Arc::new(RackBridge::new(44100.0));
+        let window_state = params.editor_state.clone();
+        let mut state = EditorState::default();
+        state.initialized = true;
+        state.last_hover_hint = Some(("Density".to_string(), "Grain spawn rate in Hz".to_string()));
+
+        for kind in FxKind::ALL {
+            rack_bridge.add_slot(kind, true);
+        }
+
+        for (idx, (w, h, dark)) in [
+            (840.0, 630.0, true),
+            (1400.0, 1050.0, true),
+            (1680.0, 1260.0, false),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            if let Ok(mut d) = params.ui_dark.lock() {
+                *d = dark;
+            }
+            for mode in [EngineMode::Cloud, EngineMode::Quantic, EngineMode::Stretch] {
+                let mut mp = OfvGrainParams::default();
+                mp.engine = EnumParam::new("Engine", mode);
+                if let Ok(mut d) = mp.ui_dark.lock() {
+                    *d = dark;
+                }
+                let mp = Arc::new(mp);
+                let out = render_size(
+                    &ctx,
+                    &setter,
+                    &mp,
+                    &telemetry,
+                    &recorder,
+                    &rack_bridge,
+                    &window_state,
+                    &mut state,
+                    w,
+                    h,
+                    (idx + 1) as f64 * 0.1,
+                );
+                assert!(ctx.tessellate(out.shapes, 1.0).len() >= 3);
+
+                let rects = &state.last_panel_rects;
+                for i in 0..rects.len() {
+                    for j in (i + 1)..rects.len() {
+                        assert!(!rects[i].intersects(rects[j]));
+                    }
+                }
+            }
+        }
+
+        state.preset_browser.open = true;
+        let out_pb = render_size(
+            &ctx,
+            &setter,
+            &params,
+            &telemetry,
+            &recorder,
+            &rack_bridge,
+            &window_state,
+            &mut state,
+            1400.0,
+            1050.0,
+            0.5,
+        );
+        assert!(ctx.tessellate(out_pb.shapes, 1.0).len() >= 4);
+
+        // Simulate close + reopen with fresh context & verify all cached textures recover
+        let ctx2 = egui::Context::default();
+        setup_fonts(&ctx2);
+        state.dither_bg.invalidate_texture();
+        state.dither_surface.invalidate_texture();
+        state.waveform_vis.invalidate_texture();
+        state.morph_vis.invalidate_texture();
+        state.meter_vis.invalidate_texture();
+        state.preset_browser.open = false;
+        let out2 = render_size(
+            &ctx2,
+            &setter,
+            &params,
+            &telemetry,
+            &recorder,
+            &rack_bridge,
+            &window_state,
+            &mut state,
+            1400.0,
+            1050.0,
+            0.6,
+        );
+        assert!(ctx2.tessellate(out2.shapes, 1.0).len() >= 3);
+    }
+
+    #[test]
+    fn user_prefs_default_is_light_and_deserializes_legacy_json() {
+        assert!(!crate::ui::user_store::DEFAULT_UI_DARK);
+        let def = crate::ui::user_store::UserPrefs::default();
+        assert!(!def.ui_dark);
+        assert_eq!(def.ui_scale, 1.25);
+        assert_eq!(def.ui_lang, UiLang::En);
+        assert!(!def.reduce_motion);
+
+        let legacy: crate::ui::user_store::UserPrefs =
+            serde_json::from_str(r#"{"ui_scale": 1.5}"#).expect("legacy prefs parse");
+        assert!(!legacy.ui_dark);
+        assert_eq!(legacy.ui_scale, 1.5);
+        assert_eq!(legacy.ui_lang, UiLang::En);
+        assert!(!legacy.reduce_motion);
+
+        let full: crate::ui::user_store::UserPrefs = serde_json::from_str(
+            r#"{"ui_scale": 1.25, "ui_dark": true, "ui_lang": "Es", "reduce_motion": true}"#,
+        )
+        .expect("full prefs parse");
+        assert!(full.ui_dark);
+        assert_eq!(full.ui_lang, UiLang::Es);
+        assert!(full.reduce_motion);
+    }
+
+    #[test]
+    fn settings_modal_and_spanish_ui_render_cleanly() {
+        let ctx = egui::Context::default();
+        setup_fonts(&ctx);
+        let gui = DummyGuiContext;
+        let setter = ParamSetter::new(&gui);
+        let params = Arc::new(OfvGrainParams::default());
+        let telemetry = Arc::new(UiTelemetry::new());
+        let recorder = Arc::new(CaptureRecorder::new(44100.0));
+        let rack_bridge = Arc::new(RackBridge::new(44100.0));
+        let window_state = params.editor_state.clone();
+        let mut state = EditorState::default();
+        state.initialized = true;
+        state.ui_lang = UiLang::Es;
+        state.reduce_motion = true;
+        state.settings_open = true;
+
+        for (idx, dark) in [false, true].into_iter().enumerate() {
+            if let Ok(mut d) = params.ui_dark.lock() {
+                *d = dark;
+            }
+            let out = render_size(
+                &ctx,
+                &setter,
+                &params,
+                &telemetry,
+                &recorder,
+                &rack_bridge,
+                &window_state,
+                &mut state,
+                1400.0,
+                1050.0,
+                0.2 + idx as f64 * 0.1,
+            );
+            assert!(ctx.tessellate(out.shapes, 1.0).len() >= 4);
+            assert_eq!(anim_time(&ctx, 0.2), 0.0);
+
+            let rects = &state.last_panel_rects;
+            for i in 0..rects.len() {
+                for j in (i + 1)..rects.len() {
+                    assert!(!rects[i].intersects(rects[j]));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn fx_rack_grip_drag_reorders_cards_across_frames() {
+        let ctx = egui::Context::default();
+        setup_fonts(&ctx);
+        let gui = DummyGuiContext;
+        let setter = ParamSetter::new(&gui);
+        let params = Arc::new(OfvGrainParams::default());
+        let telemetry = Arc::new(UiTelemetry::new());
+        let recorder = Arc::new(CaptureRecorder::new(44100.0));
+        let rack_bridge = Arc::new(RackBridge::new(44100.0));
+        let window_state = params.editor_state.clone();
+        let mut state = EditorState::default();
+        state.initialized = true;
+
+        let s0 = rack_bridge.add_slot(FxKind::Databend, true);
+        let s1 = rack_bridge.add_slot(FxKind::Furnace, true);
+        assert_eq!(
+            rack_bridge
+                .snapshot_ui_slots()
+                .iter()
+                .map(|s| s.id)
+                .collect::<Vec<_>>(),
+            vec![s0.id, s1.id]
+        );
+
+        let run_ptr = |events: Vec<egui::Event>, time: f64, state: &mut EditorState| {
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(
+                    egui::pos2(0.0, 0.0),
+                    egui::vec2(1400.0, 1050.0),
+                )),
+                time: Some(time),
+                events,
+                ..Default::default()
+            };
+            let _ = ctx.run(input, |egui_ctx| {
+                draw_ui(
+                    egui_ctx,
+                    &setter,
+                    &params,
+                    &telemetry,
+                    &recorder,
+                    &rack_bridge,
+                    &window_state,
+                    state,
+                );
+            });
+        };
+
+        // Warm up spawn animation so card rects settle at full width
+        for i in 0..25 {
+            run_ptr(vec![], 0.1 + i as f64 * 0.03, &mut state);
+        }
+
+        let s = 1.25_f32;
+        let rack_rect = state.last_panel_rects[4];
+        // Exact grip center of card 0 inside rack:
+        // outer_rect.min.x = rack_rect.min.x, inner_rect.min = (+14*s, rack_rect.min.y + 24*s + 12*s)
+        // LED (10*s) + item_spacing (5*s) + half grip (9*s) = 24*s from inner_rect.min.x
+        let grip_pos = egui::pos2(
+            rack_rect.min.x + (14.0 + 10.0 + 5.0 + 9.0) * s,
+            rack_rect.min.y + (24.0 + 12.0 + 9.0) * s,
+        );
+        // Drop well past card 1's center (card 0 width = 276*s, gap = 12*s, card 1 width = 228*s)
+        let drop_pos = egui::pos2(
+            rack_rect.min.x + (276.0 + 12.0 + 180.0) * s,
+            grip_pos.y,
+        );
+
+        run_ptr(
+            vec![
+                egui::Event::PointerMoved(grip_pos),
+                egui::Event::PointerButton {
+                    pos: grip_pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+            1.0,
+            &mut state,
+        );
+        // Drag past egui threshold toward drop target
+        let mid_pos = egui::pos2(grip_pos.x + 24.0 * s, grip_pos.y);
+        run_ptr(vec![egui::Event::PointerMoved(mid_pos)], 1.05, &mut state);
+        run_ptr(vec![egui::Event::PointerMoved(drop_pos)], 1.10, &mut state);
+        // Release pointer
+        run_ptr(
+            vec![egui::Event::PointerButton {
+                pos: drop_pos,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            1.15,
+            &mut state,
+        );
+
+        let after_ids: Vec<u64> = rack_bridge
+            .snapshot_ui_slots()
+            .iter()
+            .map(|s| s.id)
+            .collect();
+        assert_eq!(after_ids, vec![s1.id, s0.id]);
+    }
+
+    #[test]
+    fn dynamic_engine_panel_width_shrinks_and_stays_centered() {
+        let ctx = egui::Context::default();
+        setup_fonts(&ctx);
+        let gui = DummyGuiContext;
+        let setter = ParamSetter::new(&gui);
+        let params = Arc::new(OfvGrainParams::default());
+        let telemetry = Arc::new(UiTelemetry::new());
+        let recorder = Arc::new(CaptureRecorder::new(44100.0));
+        let rack_bridge = Arc::new(RackBridge::new(44100.0));
+        let window_state = params.editor_state.clone();
+        let mut state = EditorState::default();
+        state.initialized = true;
+
+        let mut measure = |mode: EngineMode, base_t: f64| -> Rect {
+            let mut p = OfvGrainParams::default();
+            p.engine = EnumParam::new("Engine", mode);
+            let p = Arc::new(p);
+            for step in 0..30 {
+                let _ = render_size(
+                    &ctx,
+                    &setter,
+                    &p,
+                    &telemetry,
+                    &recorder,
+                    &rack_bridge,
+                    &window_state,
+                    &mut state,
+                    1400.0,
+                    1050.0,
+                    base_t + step as f64 * 0.05,
+                );
+            }
+            state.last_panel_rects[2]
+        };
+
+        let r_cloud = measure(EngineMode::Cloud, 0.1);
+        let r_quantic = measure(EngineMode::Quantic, 2.0);
+        let r_stretch = measure(EngineMode::Stretch, 4.0);
+
+        assert!(r_cloud.width() > r_quantic.width() + 80.0);
+        assert!(r_quantic.width() > r_stretch.width() + 250.0);
+
+        // Centered around stage horizontal midpoint (700.0)
+        assert!((r_cloud.center().x - 700.0).abs() < 2.0);
+        assert!((r_quantic.center().x - 700.0).abs() < 2.0);
+        assert!((r_stretch.center().x - 700.0).abs() < 2.0);
+
+        // Preset browser open with saving_mode active in both dark & light
+        state.preset_browser.open = true;
+        state.preset_browser.saving_mode = true;
+        state.preset_browser.search = "pad".to_string();
+        for (idx, dark) in [true, false].into_iter().enumerate() {
+            if let Ok(mut d) = params.ui_dark.lock() {
+                *d = dark;
+            }
+            let out = render_size(
+                &ctx,
+                &setter,
+                &params,
+                &telemetry,
+                &recorder,
+                &rack_bridge,
+                &window_state,
+                &mut state,
+                1400.0,
+                1050.0,
+                6.0 + idx as f64 * 0.1,
+            );
+            assert!(ctx.tessellate(out.shapes, 1.0).len() >= 4);
+        }
+    }
+}

@@ -1,0 +1,304 @@
+//! Persistent user storage: UI scale preference, per-FX user presets,
+//! and full-state user plugin presets stored under `%APPDATA%\OFV Audio\ofv_grain`.
+
+use crate::dsp::rack::{FxKind, FxSlotConfig, FxSlotParams};
+use crate::params::{
+    EngineMode, GrainEnvPreset, PitchScale, SyncDiv,
+};
+use crate::presets::{PresetInstrument, PresetPurpose};
+use crate::ui::i18n::UiLang;
+use serde::{Deserialize, Serialize};
+use std::fs;
+use std::path::PathBuf;
+
+pub const DEFAULT_UI_SCALE: f32 = 1.25;
+pub const DEFAULT_UI_DARK: bool = false;
+pub const MIN_UI_SCALE: f32 = 0.75;
+pub const MAX_UI_SCALE: f32 = 1.85;
+
+pub fn user_data_dir() -> PathBuf {
+    if let Ok(appdata) = std::env::var("APPDATA") {
+        if !appdata.trim().is_empty() {
+            return PathBuf::from(appdata).join("OFV Audio").join("ofv_grain");
+        }
+    }
+    std::env::temp_dir().join("ofv_grain_user")
+}
+
+fn fx_kind_key(kind: FxKind) -> &'static str {
+    match kind {
+        FxKind::Databend => "databend",
+        FxKind::Furnace => "furnace",
+        FxKind::Shaper => "shaper",
+        FxKind::Reverb => "reverb",
+        FxKind::Delay => "delay",
+        FxKind::GrainDelay => "grain_delay",
+        FxKind::ModSpace => "mod_space",
+    }
+}
+
+fn default_ui_scale() -> f32 {
+    DEFAULT_UI_SCALE
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct UserPrefs {
+    #[serde(default = "default_ui_scale")]
+    pub ui_scale: f32,
+    #[serde(default)]
+    pub ui_dark: bool,
+    #[serde(default)]
+    pub ui_lang: UiLang,
+    #[serde(default)]
+    pub reduce_motion: bool,
+}
+
+impl Default for UserPrefs {
+    fn default() -> Self {
+        Self {
+            ui_scale: DEFAULT_UI_SCALE,
+            ui_dark: DEFAULT_UI_DARK,
+            ui_lang: UiLang::En,
+            reduce_motion: false,
+        }
+    }
+}
+
+fn prefs_path() -> PathBuf {
+    user_data_dir().join("prefs.json")
+}
+
+pub fn load_saved_prefs() -> UserPrefs {
+    let path = prefs_path();
+    let Ok(raw) = fs::read_to_string(&path) else {
+        return UserPrefs::default();
+    };
+    serde_json::from_str::<UserPrefs>(&raw).unwrap_or_default()
+}
+
+fn write_prefs(prefs: &UserPrefs) {
+    let dir = user_data_dir();
+    if fs::create_dir_all(&dir).is_err() {
+        return;
+    }
+    if let Ok(json) = serde_json::to_string_pretty(prefs) {
+        let _ = fs::write(prefs_path(), json);
+    }
+}
+
+pub fn load_saved_scale() -> f32 {
+    load_saved_prefs()
+        .ui_scale
+        .clamp(MIN_UI_SCALE, MAX_UI_SCALE)
+}
+
+pub fn load_saved_dark() -> bool {
+    load_saved_prefs().ui_dark
+}
+
+pub fn save_user_scale(scale: f32) {
+    let mut prefs = load_saved_prefs();
+    prefs.ui_scale = scale.clamp(MIN_UI_SCALE, MAX_UI_SCALE);
+    write_prefs(&prefs);
+}
+
+pub fn save_user_dark(is_dark: bool) {
+    let mut prefs = load_saved_prefs();
+    prefs.ui_dark = is_dark;
+    write_prefs(&prefs);
+}
+
+pub fn load_saved_lang() -> UiLang {
+    load_saved_prefs().ui_lang
+}
+
+pub fn save_user_lang(lang: UiLang) {
+    let mut prefs = load_saved_prefs();
+    prefs.ui_lang = lang;
+    write_prefs(&prefs);
+}
+
+pub fn load_saved_reduce_motion() -> bool {
+    load_saved_prefs().reduce_motion
+}
+
+pub fn save_user_reduce_motion(reduce: bool) {
+    let mut prefs = load_saved_prefs();
+    prefs.reduce_motion = reduce;
+    write_prefs(&prefs);
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct FxUserPreset {
+    pub name: String,
+    pub mix: f32,
+    pub params: FxSlotParams,
+}
+
+fn fx_presets_path(kind: FxKind) -> PathBuf {
+    user_data_dir()
+        .join("fx_presets")
+        .join(format!("{}.json", fx_kind_key(kind)))
+}
+
+pub fn load_fx_user_presets(kind: FxKind) -> Vec<FxUserPreset> {
+    let Ok(raw) = fs::read_to_string(fx_presets_path(kind)) else {
+        return Vec::new();
+    };
+    serde_json::from_str::<Vec<FxUserPreset>>(&raw).unwrap_or_default()
+}
+
+pub fn save_fx_user_preset(kind: FxKind, preset: FxUserPreset) -> bool {
+    let name = preset.name.trim();
+    if name.is_empty() {
+        return false;
+    }
+    let path = fx_presets_path(kind);
+    if let Some(parent) = path.parent() {
+        if fs::create_dir_all(parent).is_err() {
+            return false;
+        }
+    }
+    let mut list = load_fx_user_presets(kind);
+    let clean = FxUserPreset {
+        name: name.to_string(),
+        mix: preset.mix.clamp(0.0, 1.0),
+        params: preset.params,
+    };
+    if let Some(existing) = list.iter_mut().find(|p| p.name.eq_ignore_ascii_case(name)) {
+        *existing = clean;
+    } else {
+        list.push(clean);
+    }
+    if let Ok(json) = serde_json::to_string_pretty(&list) {
+        return fs::write(path, json).is_ok();
+    }
+    false
+}
+
+pub fn delete_fx_user_preset(kind: FxKind, name: &str) -> bool {
+    let path = fx_presets_path(kind);
+    let mut list = load_fx_user_presets(kind);
+    let before = list.len();
+    list.retain(|p| !p.name.eq_ignore_ascii_case(name));
+    if list.len() == before {
+        return false;
+    }
+    if let Ok(json) = serde_json::to_string_pretty(&list) {
+        return fs::write(path, json).is_ok();
+    }
+    false
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct FullPluginSnapshot {
+    pub engine: EngineMode,
+    pub engine_morph: f32,
+    pub freeze: bool,
+    pub grain_mix: f32,
+    pub post_mix: f32,
+    pub output_db: f32,
+
+    pub grain_env_preset: GrainEnvPreset,
+    pub grain_env_attack: f32,
+    pub grain_env_hold: f32,
+    pub grain_env_curve: f32,
+
+    pub cloud_max_grains: i32,
+    pub cloud_size_ms: f32,
+    pub cloud_sync: SyncDiv,
+    pub cloud_density: f32,
+    pub cloud_position: f32,
+    pub cloud_spray: f32,
+    pub cloud_pitch: f32,
+    pub cloud_scale: PitchScale,
+    pub cloud_pitch_spray: f32,
+    pub cloud_reverse: f32,
+    pub cloud_spread: f32,
+    pub cloud_feedback: f32,
+    pub cloud_tone: f32,
+
+    pub quantic_playhead: f32,
+    pub quantic_speed: f32,
+    pub quantic_size_ms: f32,
+    pub quantic_density: f32,
+    pub quantic_jitter: f32,
+    pub quantic_pitch: f32,
+    pub quantic_pitch_jitter: f32,
+    pub quantic_reverse: f32,
+    pub quantic_spread: f32,
+    pub quantic_tone: f32,
+
+    pub stretch_capture: bool,
+    pub stretch_factor: f32,
+    pub stretch_position: f32,
+    pub stretch_blur: f32,
+    pub stretch_shift: f32,
+    pub stretch_shimmer: f32,
+    pub stretch_gate: f32,
+    pub stretch_tilt: f32,
+    pub stretch_width: f32,
+
+    pub fx_slots: Vec<FxSlotConfig>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct UserFullPreset {
+    pub name: String,
+    pub purpose: PresetPurpose,
+    pub instrument: PresetInstrument,
+    pub description: String,
+    pub snapshot: FullPluginSnapshot,
+}
+
+fn full_presets_path() -> PathBuf {
+    user_data_dir().join("full_presets.json")
+}
+
+pub fn load_user_full_presets() -> Vec<UserFullPreset> {
+    let Ok(raw) = fs::read_to_string(full_presets_path()) else {
+        return Vec::new();
+    };
+    serde_json::from_str::<Vec<UserFullPreset>>(&raw).unwrap_or_default()
+}
+
+pub fn save_user_full_preset(preset: UserFullPreset) -> bool {
+    let name = preset.name.trim();
+    if name.is_empty() {
+        return false;
+    }
+    let dir = user_data_dir();
+    if fs::create_dir_all(&dir).is_err() {
+        return false;
+    }
+    let mut list = load_user_full_presets();
+    let clean = UserFullPreset {
+        name: name.to_string(),
+        purpose: preset.purpose,
+        instrument: preset.instrument,
+        description: preset.description,
+        snapshot: preset.snapshot,
+    };
+    if let Some(existing) = list.iter_mut().find(|p| p.name.eq_ignore_ascii_case(name)) {
+        *existing = clean;
+    } else {
+        list.push(clean);
+    }
+    if let Ok(json) = serde_json::to_string_pretty(&list) {
+        return fs::write(full_presets_path(), json).is_ok();
+    }
+    false
+}
+
+pub fn delete_user_full_preset(name: &str) -> bool {
+    let mut list = load_user_full_presets();
+    let before = list.len();
+    list.retain(|p| !p.name.eq_ignore_ascii_case(name));
+    if list.len() == before {
+        return false;
+    }
+    if let Ok(json) = serde_json::to_string_pretty(&list) {
+        return fs::write(full_presets_path(), json).is_ok();
+    }
+    false
+}

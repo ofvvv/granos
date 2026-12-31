@@ -1,0 +1,135 @@
+use atomic_float::AtomicF32;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+
+pub const WAVEFORM_BARS: usize = 384;
+pub const MAX_VIS_GRAINS: usize = 32;
+pub const SPECTRUM_BINS: usize = 64;
+pub const PAINT_COLS: usize = 24;
+pub const PAINT_ROWS: usize = 12;
+pub const SHAPER_POINTS: usize = 16;
+pub const MAX_VIS_FX_SLOTS: usize = 32;
+
+/// Lock-free telemetry bridge between audio thread and editor UI thread.
+/// No allocations and no mutex locks on the real-time audio path.
+pub struct UiTelemetry {
+    pub waveform_peaks: [AtomicF32; WAVEFORM_BARS],
+    pub write_head_norm: AtomicF32,
+
+    pub grain_pos: [AtomicF32; MAX_VIS_GRAINS],
+    pub grain_amp: [AtomicF32; MAX_VIS_GRAINS],
+    pub grain_pitch: [AtomicF32; MAX_VIS_GRAINS],
+    pub grain_active: [AtomicBool; MAX_VIS_GRAINS],
+    pub grain_rev: [AtomicBool; MAX_VIS_GRAINS],
+
+    pub spectrum_bins: [AtomicF32; SPECTRUM_BINS],
+
+    pub energy_bass: AtomicF32,
+    pub energy_mid: AtomicF32,
+    pub energy_treble: AtomicF32,
+
+    pub in_peak: AtomicF32,
+    pub out_peak_l: AtomicF32,
+    pub out_peak_r: AtomicF32,
+    pub out_rms_l: AtomicF32,
+    pub out_rms_r: AtomicF32,
+    pub limiter_hit: AtomicF32,
+
+    /// Strictly independent per-engine playhead indicators (0.0..=1.0).
+    pub cloud_playhead_norm: AtomicF32,
+    pub quantic_playhead_norm: AtomicF32,
+    pub stretch_playhead_norm: AtomicF32,
+
+    /// Exact count of Cloud grains currently sounding right now.
+    pub cloud_active_grains: AtomicU32,
+
+    /// Animated visual telemetry for dynamic FX cards.
+    pub shaper_phase: AtomicF32,
+    pub paint_col_phase: AtomicF32,
+    pub furnace_in_level: AtomicF32,
+    pub slot_levels: [AtomicF32; MAX_VIS_FX_SLOTS],
+
+    pub latency_samples: AtomicU32,
+    pub sample_rate: AtomicF32,
+    pub is_frozen: AtomicBool,
+}
+
+impl Default for UiTelemetry {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl UiTelemetry {
+    pub fn new() -> Self {
+        Self {
+            waveform_peaks: std::array::from_fn(|_| AtomicF32::new(0.0)),
+            write_head_norm: AtomicF32::new(0.0),
+
+            grain_pos: std::array::from_fn(|_| AtomicF32::new(0.0)),
+            grain_amp: std::array::from_fn(|_| AtomicF32::new(0.0)),
+            grain_pitch: std::array::from_fn(|_| AtomicF32::new(0.0)),
+            grain_active: std::array::from_fn(|_| AtomicBool::new(false)),
+            grain_rev: std::array::from_fn(|_| AtomicBool::new(false)),
+
+            spectrum_bins: std::array::from_fn(|_| AtomicF32::new(0.0)),
+
+            energy_bass: AtomicF32::new(0.0),
+            energy_mid: AtomicF32::new(0.0),
+            energy_treble: AtomicF32::new(0.0),
+
+            in_peak: AtomicF32::new(0.0),
+            out_peak_l: AtomicF32::new(0.0),
+            out_peak_r: AtomicF32::new(0.0),
+            out_rms_l: AtomicF32::new(0.0),
+            out_rms_r: AtomicF32::new(0.0),
+            limiter_hit: AtomicF32::new(0.0),
+
+            cloud_playhead_norm: AtomicF32::new(0.15),
+            quantic_playhead_norm: AtomicF32::new(0.25),
+            stretch_playhead_norm: AtomicF32::new(0.25),
+
+            cloud_active_grains: AtomicU32::new(0),
+
+            shaper_phase: AtomicF32::new(0.0),
+            paint_col_phase: AtomicF32::new(0.0),
+            furnace_in_level: AtomicF32::new(0.0),
+            slot_levels: std::array::from_fn(|_| AtomicF32::new(0.0)),
+
+            latency_samples: AtomicU32::new(0),
+            sample_rate: AtomicF32::new(44100.0),
+            is_frozen: AtomicBool::new(false),
+        }
+    }
+
+    #[inline]
+    pub fn clear_vis_grains(&self) {
+        for i in 0..MAX_VIS_GRAINS {
+            self.grain_active[i].store(false, Ordering::Relaxed);
+        }
+        self.cloud_active_grains.store(0, Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub fn load_slot_level(&self, idx: usize) -> f32 {
+        if idx < MAX_VIS_FX_SLOTS {
+            self.slot_levels[idx].load(Ordering::Relaxed).clamp(0.0, 1.0)
+        } else {
+            0.0
+        }
+    }
+
+    #[inline]
+    pub fn store_slot_level(&self, idx: usize, v: f32) {
+        if idx < MAX_VIS_FX_SLOTS {
+            let prev = self.slot_levels[idx].load(Ordering::Relaxed);
+            self.slot_levels[idx].store(prev.max(v.clamp(0.0, 1.0)), Ordering::Relaxed);
+        }
+    }
+}
+
+pub fn default_shaper_curve() -> [f32; SHAPER_POINTS] {
+    [
+        0.06, 0.14, 0.30, 0.52, 0.74, 0.88, 0.96, 1.0,
+        1.0, 1.0, 1.0, 1.0, 1.0, 0.95, 0.62, 0.18,
+    ]
+}

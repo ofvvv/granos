@@ -1,0 +1,1265 @@
+use crate::dsp::databend::{
+    paint_grid_bands, paint_grid_checker, paint_grid_diag, paint_grid_full, paint_grid_wave,
+    DatabendParams,
+};
+use crate::dsp::grain_env_preset_values;
+use crate::dsp::post::{
+    DelayParams, FurnaceParams, GrainDelayParams, ModSpaceParams, ReverbParams, ShaperParams,
+};
+use crate::dsp::rack::{FxKind, FxSlotConfig, FxSlotParams, RackBridge};
+use crate::params::*;
+use crate::telemetry::SHAPER_POINTS;
+use crate::ui::user_store::FullPluginSnapshot;
+use nih_plug::prelude::*;
+use serde::{Deserialize, Serialize};
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub enum PresetPurpose {
+    Init,
+    AmbientPads,
+    RhythmicGlitch,
+    TextureGrain,
+    DistortionLoFi,
+    SpaceReverb,
+    PitchShimmer,
+    SpectralFreeze,
+}
+
+impl PresetPurpose {
+    pub const ALL: [PresetPurpose; 8] = [
+        PresetPurpose::Init,
+        PresetPurpose::AmbientPads,
+        PresetPurpose::RhythmicGlitch,
+        PresetPurpose::TextureGrain,
+        PresetPurpose::DistortionLoFi,
+        PresetPurpose::SpaceReverb,
+        PresetPurpose::PitchShimmer,
+        PresetPurpose::SpectralFreeze,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            PresetPurpose::Init => "Init",
+            PresetPurpose::AmbientPads => "Ambient / Pads",
+            PresetPurpose::RhythmicGlitch => "Rhythmic / Glitch",
+            PresetPurpose::TextureGrain => "Texture / Grain",
+            PresetPurpose::DistortionLoFi => "Distortion / Lo-Fi",
+            PresetPurpose::SpaceReverb => "Space / Reverb",
+            PresetPurpose::PitchShimmer => "Pitch / Shimmer",
+            PresetPurpose::SpectralFreeze => "Spectral Freeze",
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub enum PresetInstrument {
+    Utility,
+    MelodicLeads,
+    ChordsKeys,
+    DrumsBus,
+    HiHats,
+    Snares,
+    Percussion,
+    Bass808,
+    VocalsFx,
+}
+
+impl PresetInstrument {
+    pub const ALL: [PresetInstrument; 9] = [
+        PresetInstrument::Utility,
+        PresetInstrument::MelodicLeads,
+        PresetInstrument::ChordsKeys,
+        PresetInstrument::DrumsBus,
+        PresetInstrument::HiHats,
+        PresetInstrument::Snares,
+        PresetInstrument::Percussion,
+        PresetInstrument::Bass808,
+        PresetInstrument::VocalsFx,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            PresetInstrument::Utility => "Utility / Clean",
+            PresetInstrument::MelodicLeads => "Melodic / Leads",
+            PresetInstrument::ChordsKeys => "Chords / Keys",
+            PresetInstrument::DrumsBus => "Drums / Bus",
+            PresetInstrument::HiHats => "Hi-Hats",
+            PresetInstrument::Snares => "Snares",
+            PresetInstrument::Percussion => "Percussion",
+            PresetInstrument::Bass808 => "Bass / 808",
+            PresetInstrument::VocalsFx => "Vocals / FX",
+        }
+    }
+}
+
+pub struct FullPreset {
+    pub name: &'static str,
+    pub engine: EngineMode,
+    pub purpose: PresetPurpose,
+    pub instrument: PresetInstrument,
+    pub description: &'static str,
+    pub fx_summary: &'static str,
+    pub grain_mix: f32,
+    pub post_mix: f32,
+    pub output_db: f32,
+    pub morph: f32,
+    pub freeze: bool,
+    pub apply: fn(&OfvGrainParams, &ParamSetter),
+    pub build_rack: fn(&RackBridge) -> Vec<FxSlotConfig>,
+}
+
+pub const SHAPER_DUCK: [f32; SHAPER_POINTS] = [
+    0.04, 0.10, 0.24, 0.48, 0.72, 0.88, 0.96, 1.0,
+    1.0, 1.0, 1.0, 1.0, 1.0, 0.94, 0.58, 0.14,
+];
+
+pub const SHAPER_GATE: [f32; SHAPER_POINTS] = [
+    1.0, 1.0, 0.05, 0.05, 1.0, 1.0, 0.95, 0.05,
+    0.05, 1.0, 1.0, 0.05, 1.0, 0.05, 1.0, 0.05,
+];
+
+pub const SHAPER_SAW: [f32; SHAPER_POINTS] = [
+    1.0, 0.93, 0.86, 0.79, 0.72, 0.65, 0.58, 0.50,
+    0.42, 0.35, 0.28, 0.22, 0.16, 0.11, 0.06, 0.02,
+];
+
+pub const SHAPER_SWELL: [f32; SHAPER_POINTS] = [
+    0.04, 0.08, 0.14, 0.22, 0.33, 0.46, 0.60, 0.75,
+    0.88, 0.97, 1.0, 0.94, 0.78, 0.52, 0.28, 0.08,
+];
+
+pub const SHAPER_CHOP: [f32; SHAPER_POINTS] = [
+    1.0, 0.08, 0.92, 0.08, 0.85, 0.08, 1.0, 0.08,
+    0.75, 0.08, 0.95, 0.08, 1.0, 0.55, 0.08, 0.08,
+];
+
+pub const SHAPER_HALF: [f32; SHAPER_POINTS] = [1.0; SHAPER_POINTS];
+
+fn set_i(setter: &ParamSetter, p: &IntParam, v: i32) {
+    setter.begin_set_parameter(p);
+    setter.set_parameter(p, v);
+    setter.end_set_parameter(p);
+}
+
+fn set_f(setter: &ParamSetter, p: &FloatParam, v: f32) {
+    setter.begin_set_parameter(p);
+    setter.set_parameter(p, v);
+    setter.end_set_parameter(p);
+}
+
+fn set_b(setter: &ParamSetter, p: &BoolParam, v: bool) {
+    setter.begin_set_parameter(p);
+    setter.set_parameter(p, v);
+    setter.end_set_parameter(p);
+}
+
+fn set_e<T: Enum + PartialEq>(setter: &ParamSetter, p: &EnumParam<T>, v: T) {
+    setter.begin_set_parameter(p);
+    setter.set_parameter(p, v);
+    setter.end_set_parameter(p);
+}
+
+fn set_env(p: &OfvGrainParams, s: &ParamSetter, preset: GrainEnvPreset) {
+    let (atk, hold, curve) = grain_env_preset_values(preset);
+    set_e(s, &p.grain_env_preset, preset);
+    set_f(s, &p.grain_env_attack, atk);
+    set_f(s, &p.grain_env_hold, hold);
+    set_f(s, &p.grain_env_curve, curve);
+}
+
+fn no_fx(_b: &RackBridge) -> Vec<FxSlotConfig> {
+    Vec::new()
+}
+
+fn slot(b: &RackBridge, kind: FxKind, mix: f32, params: FxSlotParams) -> FxSlotConfig {
+    FxSlotConfig {
+        id: b.new_id(),
+        kind,
+        enabled: true,
+        mix: mix.clamp(0.0, 1.0),
+        params,
+    }
+}
+
+fn fx_reverb(b: &RackBridge, mix: f32, size: f32, decay: f32, damp: f32, shimmer: f32) -> FxSlotConfig {
+    slot(
+        b,
+        FxKind::Reverb,
+        mix,
+        FxSlotParams::Reverb(ReverbParams {
+            size,
+            decay,
+            damp,
+            shimmer,
+            modulation: 0.36,
+            predelay_ms: 22.0,
+            lowcut: 160.0,
+        }),
+    )
+}
+
+fn fx_delay(b: &RackBridge, mix: f32, sync: SyncDiv, fb: f32, pp: f32, damp: f32, wow: f32, duck: f32) -> FxSlotConfig {
+    slot(
+        b,
+        FxKind::Delay,
+        mix,
+        FxSlotParams::Delay(DelayParams {
+            sync,
+            time_ms: 300.0,
+            feedback: fb,
+            pingpong: pp,
+            damp,
+            wow,
+            duck,
+        }),
+    )
+}
+
+fn fx_gdly(b: &RackBridge, mix: f32, sync: SyncDiv, size_ms: f32, pitch: f32, fb: f32, scat: f32, rev: f32) -> FxSlotConfig {
+    slot(
+        b,
+        FxKind::GrainDelay,
+        mix,
+        FxSlotParams::GrainDelay(GrainDelayParams {
+            sync,
+            time_ms: 240.0,
+            size_ms,
+            pitch,
+            feedback: fb,
+            scatter: scat,
+            reverse: rev,
+            spread: 0.85,
+        }),
+    )
+}
+
+fn fx_furnace(b: &RackBridge, mix: f32, mode: FurnaceMode, band: FurnaceBand, drive: f32, bias: f32, fb: f32) -> FxSlotConfig {
+    slot(
+        b,
+        FxKind::Furnace,
+        mix,
+        FxSlotParams::Furnace(FurnaceParams {
+            mode,
+            band,
+            drive,
+            bias,
+            feedback: fb,
+            ..Default::default()
+        }),
+    )
+}
+
+fn fx_shaper(b: &RackBridge, mix: f32, rate: ShaperRate, target: ShaperTarget, depth: f32, smooth: f32, curve: [f32; SHAPER_POINTS]) -> FxSlotConfig {
+    slot(
+        b,
+        FxKind::Shaper,
+        mix,
+        FxSlotParams::Shaper(ShaperParams {
+            rate,
+            target,
+            depth,
+            smooth,
+            curve,
+            ..Default::default()
+        }),
+    )
+}
+
+fn fx_mod(b: &RackBridge, mix: f32, mode: ModMode, rate: f32, depth: f32, fb: f32, width: f32) -> FxSlotConfig {
+    slot(
+        b,
+        FxKind::ModSpace,
+        mix,
+        FxSlotParams::ModSpace(ModSpaceParams {
+            mode,
+            rate,
+            depth,
+            feedback: fb,
+            tone: 0.08,
+            width,
+        }),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn fx_databend(
+    b: &RackBridge,
+    mix: f32,
+    grid: [[bool; crate::telemetry::PAINT_COLS]; crate::telemetry::PAINT_ROWS],
+    paint_amt: f32,
+    telecom: f32,
+    loss: f32,
+    dec: f32,
+    crush: f32,
+    fut: f32,
+    rot: f32,
+    pitch: f32,
+) -> FxSlotConfig {
+    slot(
+        b,
+        FxKind::Databend,
+        mix,
+        FxSlotParams::Databend(Box::new(DatabendParams {
+            paint_grid: grid,
+            paint_amt,
+            telecom_amt: telecom,
+            telecom_loss: loss,
+            decimate: dec,
+            bitcrush: crush,
+            futility: fut,
+            bitrot: rot,
+            pitch_st: pitch,
+            ..Default::default()
+        })),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_cloud(
+    p: &OfvGrainParams,
+    s: &ParamSetter,
+    env: GrainEnvPreset,
+    max_g: i32,
+    dens: f32,
+    size: f32,
+    sync: SyncDiv,
+    pos: f32,
+    spray: f32,
+    pitch: f32,
+    scale: PitchScale,
+    p_spray: f32,
+    rev: f32,
+    spread: f32,
+    fb: f32,
+    tone: f32,
+) {
+    set_env(p, s, env);
+    set_i(s, &p.cloud_max_grains, max_g);
+    set_f(s, &p.cloud_density, dens);
+    set_f(s, &p.cloud_size_ms, size);
+    set_e(s, &p.cloud_sync, sync);
+    set_f(s, &p.cloud_position, pos);
+    set_f(s, &p.cloud_spray, spray);
+    set_f(s, &p.cloud_pitch, pitch);
+    set_e(s, &p.cloud_scale, scale);
+    set_f(s, &p.cloud_pitch_spray, p_spray);
+    set_f(s, &p.cloud_reverse, rev);
+    set_f(s, &p.cloud_spread, spread);
+    set_f(s, &p.cloud_feedback, fb);
+    set_f(s, &p.cloud_tone, tone);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_quantic(
+    p: &OfvGrainParams,
+    s: &ParamSetter,
+    env: GrainEnvPreset,
+    head: f32,
+    speed: f32,
+    size: f32,
+    dens: f32,
+    jit: f32,
+    pitch: f32,
+    p_jit: f32,
+    rev: f32,
+    spread: f32,
+    tone: f32,
+) {
+    set_env(p, s, env);
+    set_f(s, &p.quantic_playhead, head);
+    set_f(s, &p.quantic_speed, speed);
+    set_f(s, &p.quantic_size_ms, size);
+    set_f(s, &p.quantic_density, dens);
+    set_f(s, &p.quantic_jitter, jit);
+    set_f(s, &p.quantic_pitch, pitch);
+    set_f(s, &p.quantic_pitch_jitter, p_jit);
+    set_f(s, &p.quantic_reverse, rev);
+    set_f(s, &p.quantic_spread, spread);
+    set_f(s, &p.quantic_tone, tone);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_stretch(
+    p: &OfvGrainParams,
+    s: &ParamSetter,
+    wide: bool,
+    factor: f32,
+    pos: f32,
+    blur: f32,
+    shift: f32,
+    shimmer: f32,
+    gate: f32,
+    tilt: f32,
+    width: f32,
+) {
+    set_b(s, &p.stretch_capture, wide);
+    set_f(s, &p.stretch_factor, factor);
+    set_f(s, &p.stretch_position, pos);
+    set_f(s, &p.stretch_blur, blur);
+    set_f(s, &p.stretch_shift, shift);
+    set_f(s, &p.stretch_shimmer, shimmer);
+    set_f(s, &p.stretch_gate, gate);
+    set_f(s, &p.stretch_tilt, tilt);
+    set_f(s, &p.stretch_width, width);
+}
+
+// ===== 52 CURATED FULL-STATE FACTORY PRESETS (100% original naming) =====
+pub const ALL_PRESETS: &[FullPreset] = &[
+    // --- 01-03: INIT / CLEAN (0 FX cards) ---
+    FullPreset {
+        name: "00. Init Cloud",
+        engine: EngineMode::Cloud,
+        purpose: PresetPurpose::Init,
+        instrument: PresetInstrument::Utility,
+        description: "Clean starting patch with zero pitch scatter and empty FX chain.",
+        fx_summary: "CLEAN",
+        grain_mix: 0.50, post_mix: 1.0, output_db: 0.0, morph: 0.0, freeze: false,
+        apply: |p, s| apply_cloud(p, s, GrainEnvPreset::Hann, 16, 14.0, 100.0, SyncDiv::Free, 0.15, 0.12, 0.0, PitchScale::Octaves, 0.0, 0.0, 0.48, 0.15, 0.0),
+        build_rack: no_fx,
+    },
+    FullPreset {
+        name: "01. Init Quantic",
+        engine: EngineMode::Quantic,
+        purpose: PresetPurpose::Init,
+        instrument: PresetInstrument::Utility,
+        description: "Neutral parked playhead granular engine ready for manual scrubbing.",
+        fx_summary: "CLEAN",
+        grain_mix: 0.55, post_mix: 1.0, output_db: 0.0, morph: 1.0, freeze: false,
+        apply: |p, s| apply_quantic(p, s, GrainEnvPreset::Hann, 0.25, 0.0, 95.0, 18.0, 0.06, 0.0, 0.0, 0.0, 0.45, 0.0),
+        build_rack: no_fx,
+    },
+    FullPreset {
+        name: "02. Init Stretch",
+        engine: EngineMode::Stretch,
+        purpose: PresetPurpose::Init,
+        instrument: PresetInstrument::Utility,
+        description: "Clean spectral freeze engine with wide 12s capture enabled.",
+        fx_summary: "CLEAN",
+        grain_mix: 0.65, post_mix: 1.0, output_db: 0.0, morph: 0.0, freeze: false,
+        apply: |p, s| apply_stretch(p, s, true, 16.0, 0.25, 0.25, 0.0, 0.0, 0.08, 0.0, 0.72),
+        build_rack: no_fx,
+    },
+
+    // --- 04-11: MELODIC & LEADS (8) ---
+    FullPreset {
+        name: "Velour Shimmer",
+        engine: EngineMode::Cloud,
+        purpose: PresetPurpose::PitchShimmer,
+        instrument: PresetInstrument::MelodicLeads,
+        description: "Silky +12st octave shimmer tail built for plucks and lead lines.",
+        fx_summary: "REVERB",
+        grain_mix: 0.68, post_mix: 1.0, output_db: -1.0, morph: 0.0, freeze: false,
+        apply: |p, s| apply_cloud(p, s, GrainEnvPreset::Hann, 28, 22.0, 135.0, SyncDiv::Free, 0.24, 0.30, 12.0, PitchScale::Octaves, 0.22, 0.25, 0.88, 0.42, 0.22),
+        build_rack: |b| vec![fx_reverb(b, 0.42, 0.84, 0.78, 0.26, 0.45)],
+    },
+    FullPreset {
+        name: "Glass Arpeggio",
+        engine: EngineMode::Cloud,
+        purpose: PresetPurpose::RhythmicGlitch,
+        instrument: PresetInstrument::MelodicLeads,
+        description: "Tempo-synced 1/16 crystalline pentatonic grain echoes.",
+        fx_summary: "GRAIN DLY > DELAY",
+        grain_mix: 0.62, post_mix: 1.0, output_db: -0.5, morph: 0.0, freeze: false,
+        apply: |p, s| apply_cloud(p, s, GrainEnvPreset::Pluck, 24, 18.0, 85.0, SyncDiv::D1_16, 0.18, 0.22, 0.0, PitchScale::Pentatonic, 0.55, 0.18, 0.82, 0.34, 0.30),
+        build_rack: |b| vec![
+            fx_gdly(b, 0.36, SyncDiv::D1_16, 60.0, 12.0, 0.44, 0.32, 0.12),
+            fx_delay(b, 0.28, SyncDiv::D1_8, 0.46, 0.88, 0.32, 0.16, 0.24),
+        ],
+    },
+    FullPreset {
+        name: "Reverse Lead Halo",
+        engine: EngineMode::Cloud,
+        purpose: PresetPurpose::SpaceReverb,
+        instrument: PresetInstrument::MelodicLeads,
+        description: "Smooth reversed micro-swells floating behind any melodic solo.",
+        fx_summary: "MOD > REVERB",
+        grain_mix: 0.58, post_mix: 1.0, output_db: 0.0, morph: 0.15, freeze: false,
+        apply: |p, s| apply_cloud(p, s, GrainEnvPreset::Swell, 20, 16.0, 175.0, SyncDiv::Free, 0.32, 0.26, 0.0, PitchScale::Octaves, 0.18, 0.92, 0.90, 0.36, 0.14),
+        build_rack: |b| vec![
+            fx_mod(b, 0.38, ModMode::Chorus, 0.58, 0.55, 0.18, 1.45),
+            fx_reverb(b, 0.40, 0.80, 0.72, 0.34, 0.24),
+        ],
+    },
+    FullPreset {
+        name: "Tape Siren Lead",
+        engine: EngineMode::Cloud,
+        purpose: PresetPurpose::DistortionLoFi,
+        instrument: PresetInstrument::MelodicLeads,
+        description: "Warm analog tape grit with subtle pitch drift and dub echo.",
+        fx_summary: "FURNACE > DELAY",
+        grain_mix: 0.52, post_mix: 1.0, output_db: -1.5, morph: 0.20, freeze: false,
+        apply: |p, s| apply_cloud(p, s, GrainEnvPreset::Tukey, 14, 12.0, 110.0, SyncDiv::Free, 0.20, 0.16, 0.0, PitchScale::Free, 0.06, 0.0, 0.65, 0.28, -0.18),
+        build_rack: |b| vec![
+            fx_furnace(b, 0.58, FurnaceMode::AnalogTape, FurnaceBand::Full, 0.52, -0.06, 0.08),
+            fx_delay(b, 0.34, SyncDiv::D1_4, 0.58, 0.55, 0.62, 0.52, 0.30),
+        ],
+    },
+    FullPreset {
+        name: "Quantic Bow",
+        engine: EngineMode::Quantic,
+        purpose: PresetPurpose::TextureGrain,
+        instrument: PresetInstrument::MelodicLeads,
+        description: "Slowly gliding scrubbed bow texture with silky reverb bloom.",
+        fx_summary: "REVERB",
+        grain_mix: 0.74, post_mix: 1.0, output_db: -0.5, morph: 0.85, freeze: false,
+        apply: |p, s| apply_quantic(p, s, GrainEnvPreset::Swell, 0.28, 0.25, 165.0, 28.0, 0.18, 0.0, 0.04, 0.35, 0.82, 0.12),
+        build_rack: |b| vec![fx_reverb(b, 0.44, 0.86, 0.76, 0.32, 0.30)],
+    },
+    FullPreset {
+        name: "Fifths Horizon",
+        engine: EngineMode::Cloud,
+        purpose: PresetPurpose::PitchShimmer,
+        instrument: PresetInstrument::MelodicLeads,
+        description: "Harmonic fifths and octaves for wide soaring lead harmonies.",
+        fx_summary: "MOD > REVERB",
+        grain_mix: 0.64, post_mix: 1.0, output_db: -1.0, morph: 0.0, freeze: false,
+        apply: |p, s| apply_cloud(p, s, GrainEnvPreset::Hann, 26, 20.0, 128.0, SyncDiv::Free, 0.26, 0.28, 0.0, PitchScale::Fifths, 0.48, 0.15, 0.92, 0.38, 0.25),
+        build_rack: |b| vec![
+            fx_mod(b, 0.34, ModMode::Ensemble, 0.72, 0.60, 0.20, 1.55),
+            fx_reverb(b, 0.36, 0.76, 0.68, 0.30, 0.32),
+        ],
+    },
+    FullPreset {
+        name: "Broken Flutes",
+        engine: EngineMode::Quantic,
+        purpose: PresetPurpose::DistortionLoFi,
+        instrument: PresetInstrument::MelodicLeads,
+        description: "Delicate spectral paint & cassette bitrot for nostalgic leads.",
+        fx_summary: "DATABEND > REVERB",
+        grain_mix: 0.60, post_mix: 1.0, output_db: -0.5, morph: 1.0, freeze: false,
+        apply: |p, s| apply_quantic(p, s, GrainEnvPreset::Triangle, 0.35, 0.15, 118.0, 22.0, 0.22, 0.0, 0.08, 0.20, 0.74, -0.15),
+        build_rack: |b| vec![
+            fx_databend(b, 0.56, paint_grid_wave(), 0.48, 0.32, 0.18, 0.24, 0.20, 0.22, 0.45, 0.0),
+            fx_reverb(b, 0.34, 0.72, 0.62, 0.52, 0.12),
+        ],
+    },
+    FullPreset {
+        name: "Prism Echo Solo",
+        engine: EngineMode::Cloud,
+        purpose: PresetPurpose::SpaceReverb,
+        instrument: PresetInstrument::MelodicLeads,
+        description: "Crisp stereo ping-pong grain reflections with ducking.",
+        fx_summary: "DELAY > GRAIN DLY",
+        grain_mix: 0.54, post_mix: 1.0, output_db: 0.0, morph: 0.0, freeze: false,
+        apply: |p, s| apply_cloud(p, s, GrainEnvPreset::Perc, 18, 16.0, 92.0, SyncDiv::D1_8, 0.16, 0.18, 0.0, PitchScale::Octaves, 0.26, 0.10, 0.78, 0.22, 0.28),
+        build_rack: |b| vec![
+            fx_delay(b, 0.36, SyncDiv::D1_8T, 0.56, 0.90, 0.36, 0.18, 0.55),
+            fx_gdly(b, 0.32, SyncDiv::D1_4, 110.0, 12.0, 0.40, 0.54, 0.28),
+        ],
+    },
+
+    // --- 12-19: CHORDS & KEYS (8) ---
+    FullPreset {
+        name: "Cathedral Pad",
+        engine: EngineMode::Stretch,
+        purpose: PresetPurpose::AmbientPads,
+        instrument: PresetInstrument::ChordsKeys,
+        description: "Infinite silky spectral wash turning any chord into a vast pad.",
+        fx_summary: "MOD > REVERB",
+        grain_mix: 0.88, post_mix: 1.0, output_db: -2.0, morph: 0.0, freeze: false,
+        apply: |p, s| apply_stretch(p, s, true, 64.0, 0.30, 0.62, 0.0, 0.34, 0.06, 0.08, 0.94),
+        build_rack: |b| vec![
+            fx_mod(b, 0.42, ModMode::Ensemble, 0.48, 0.65, 0.20, 1.65),
+            fx_reverb(b, 0.52, 0.96, 0.92, 0.28, 0.46),
+        ],
+    },
+    FullPreset {
+        name: "Nostalgic Rhodes",
+        engine: EngineMode::Cloud,
+        purpose: PresetPurpose::DistortionLoFi,
+        instrument: PresetInstrument::ChordsKeys,
+        description: "Warm saturated keys with delicate vintage chorus & tape flutter.",
+        fx_summary: "FURNACE > MOD > DELAY",
+        grain_mix: 0.38, post_mix: 1.0, output_db: -0.5, morph: 0.0, freeze: false,
+        apply: |p, s| apply_cloud(p, s, GrainEnvPreset::Hann, 14, 12.0, 140.0, SyncDiv::Free, 0.14, 0.14, 0.0, PitchScale::Octaves, 0.0, 0.0, 0.68, 0.18, -0.22),
+        build_rack: |b| vec![
+            fx_furnace(b, 0.42, FurnaceMode::WarmTube, FurnaceBand::Full, 0.36, 0.14, 0.0),
+            fx_mod(b, 0.46, ModMode::Chorus, 0.68, 0.58, 0.16, 1.48),
+            fx_delay(b, 0.24, SyncDiv::D1_4, 0.42, 0.65, 0.64, 0.48, 0.22),
+        ],
+    },
+    FullPreset {
+        name: "Frozen Organ",
+        engine: EngineMode::Stretch,
+        purpose: PresetPurpose::SpectralFreeze,
+        instrument: PresetInstrument::ChordsKeys,
+        description: "Locked harmonic spectrum with subtle sub-octave foundation.",
+        fx_summary: "REVERB",
+        grain_mix: 0.92, post_mix: 1.0, output_db: -1.5, morph: 0.0, freeze: false,
+        apply: |p, s| apply_stretch(p, s, true, 100.0, 0.40, 0.32, 0.0, -0.35, 0.12, -0.10, 0.86),
+        build_rack: |b| vec![fx_reverb(b, 0.46, 0.88, 0.84, 0.40, 0.18)],
+    },
+    FullPreset {
+        name: "Sidechain Dream",
+        engine: EngineMode::Cloud,
+        purpose: PresetPurpose::AmbientPads,
+        instrument: PresetInstrument::ChordsKeys,
+        description: "Lush granular chord cloud pumped cleanly on every quarter beat.",
+        fx_summary: "REVERB > SHAPER",
+        grain_mix: 0.78, post_mix: 1.0, output_db: -1.0, morph: 0.25, freeze: false,
+        apply: |p, s| apply_cloud(p, s, GrainEnvPreset::Swell, 28, 24.0, 165.0, SyncDiv::Free, 0.28, 0.36, 12.0, PitchScale::Octaves, 0.24, 0.30, 0.92, 0.40, 0.16),
+        build_rack: |b| vec![
+            fx_reverb(b, 0.48, 0.88, 0.82, 0.30, 0.35),
+            fx_shaper(b, 0.86, ShaperRate::D1_4, ShaperTarget::Volume, 0.82, 0.28, SHAPER_DUCK),
+        ],
+    },
+    FullPreset {
+        name: "Trance Chord Gate",
+        engine: EngineMode::Cloud,
+        purpose: PresetPurpose::RhythmicGlitch,
+        instrument: PresetInstrument::ChordsKeys,
+        description: "Wide shimmering chords sliced into tight rhythmic gate patterns.",
+        fx_summary: "SHAPER > DELAY",
+        grain_mix: 0.60, post_mix: 1.0, output_db: -0.5, morph: 0.0, freeze: false,
+        apply: |p, s| apply_cloud(p, s, GrainEnvPreset::Tukey, 20, 18.0, 105.0, SyncDiv::D1_16, 0.22, 0.20, 0.0, PitchScale::Octaves, 0.15, 0.10, 0.85, 0.25, 0.24),
+        build_rack: |b| vec![
+            fx_shaper(b, 0.90, ShaperRate::D1_2, ShaperTarget::Volume, 0.92, 0.10, SHAPER_GATE),
+            fx_delay(b, 0.30, SyncDiv::D1_8, 0.48, 0.85, 0.34, 0.12, 0.30),
+        ],
+    },
+    FullPreset {
+        name: "Velvet Haze",
+        engine: EngineMode::Stretch,
+        purpose: PresetPurpose::AmbientPads,
+        instrument: PresetInstrument::ChordsKeys,
+        description: "Soft darkened piano/synth smear with wide stereo diffusion.",
+        fx_summary: "MOD > REVERB",
+        grain_mix: 0.82, post_mix: 1.0, output_db: -1.5, morph: 0.0, freeze: false,
+        apply: |p, s| apply_stretch(p, s, true, 40.0, 0.26, 0.72, 0.0, 0.18, 0.10, -0.34, 0.96),
+        build_rack: |b| vec![
+            fx_mod(b, 0.36, ModMode::HaasWide, 0.22, 0.25, 0.0, 1.80),
+            fx_reverb(b, 0.46, 0.92, 0.86, 0.62, 0.22),
+        ],
+    },
+    FullPreset {
+        name: "Minor Choir Swirl",
+        engine: EngineMode::Cloud,
+        purpose: PresetPurpose::PitchShimmer,
+        instrument: PresetInstrument::ChordsKeys,
+        description: "Quantized minor chord grains blooming upward in stereo.",
+        fx_summary: "GRAIN DLY > REVERB",
+        grain_mix: 0.76, post_mix: 1.0, output_db: -1.5, morph: 0.0, freeze: false,
+        apply: |p, s| apply_cloud(p, s, GrainEnvPreset::Hann, 32, 26.0, 180.0, SyncDiv::Free, 0.30, 0.40, 0.0, PitchScale::Minor, 0.46, 0.42, 0.95, 0.50, 0.12),
+        build_rack: |b| vec![
+            fx_gdly(b, 0.38, SyncDiv::D1_4, 150.0, 12.0, 0.45, 0.66, 0.55),
+            fx_reverb(b, 0.44, 0.88, 0.82, 0.34, 0.40),
+        ],
+    },
+    FullPreset {
+        name: "Broken Cassette Keys",
+        engine: EngineMode::Quantic,
+        purpose: PresetPurpose::DistortionLoFi,
+        instrument: PresetInstrument::ChordsKeys,
+        description: "Warbly chewed tape keyboard effect with subtle spectral holes.",
+        fx_summary: "DATABEND > FURNACE",
+        grain_mix: 0.62, post_mix: 1.0, output_db: -1.0, morph: 1.0, freeze: false,
+        apply: |p, s| apply_quantic(p, s, GrainEnvPreset::Tukey, 0.30, 0.50, 125.0, 24.0, 0.20, 0.0, 0.10, 0.12, 0.72, -0.26),
+        build_rack: |b| vec![
+            fx_databend(b, 0.54, paint_grid_bands(), 0.34, 0.40, 0.20, 0.34, 0.28, 0.34, 0.66, -1.0),
+            fx_furnace(b, 0.36, FurnaceMode::AnalogTape, FurnaceBand::Full, 0.44, -0.10, 0.0),
+        ],
+    },
+
+    // --- 20-25: DRUMS & BUS (6) ---
+    FullPreset {
+        name: "Drum Bus Glue",
+        engine: EngineMode::Cloud,
+        purpose: PresetPurpose::DistortionLoFi,
+        instrument: PresetInstrument::DrumsBus,
+        description: "Subtle punchy parallel tape warmth with tight room ambience.",
+        fx_summary: "FURNACE > REVERB",
+        grain_mix: 0.18, post_mix: 0.75, output_db: -0.5, morph: 0.0, freeze: false,
+        apply: |p, s| apply_cloud(p, s, GrainEnvPreset::Perc, 10, 12.0, 48.0, SyncDiv::D1_16, 0.06, 0.08, 0.0, PitchScale::Octaves, 0.0, 0.0, 0.55, 0.0, 0.08),
+        build_rack: |b| vec![
+            fx_furnace(b, 0.52, FurnaceMode::AnalogTape, FurnaceBand::Full, 0.46, 0.08, 0.0),
+            fx_reverb(b, 0.16, 0.34, 0.26, 0.56, 0.0),
+        ],
+    },
+    FullPreset {
+        name: "Breakbeat Glitch",
+        engine: EngineMode::Quantic,
+        purpose: PresetPurpose::RhythmicGlitch,
+        instrument: PresetInstrument::DrumsBus,
+        description: "Erratic stuttering drum slicer powered by Databend matrix.",
+        fx_summary: "DATABEND > SHAPER",
+        grain_mix: 0.76, post_mix: 1.0, output_db: -1.0, morph: 1.0, freeze: false,
+        apply: |p, s| apply_quantic(p, s, GrainEnvPreset::Perc, 0.18, 0.65, 58.0, 34.0, 0.48, 0.0, 0.16, 0.38, 0.78, 0.10),
+        build_rack: |b| vec![
+            fx_databend(b, 0.78, paint_grid_checker(), 0.72, 0.26, 0.32, 0.48, 0.42, 0.26, 0.56, 0.0),
+            fx_shaper(b, 0.72, ShaperRate::D1_4, ShaperTarget::Volume, 0.85, 0.08, SHAPER_CHOP),
+        ],
+    },
+    FullPreset {
+        name: "Industrial Crush",
+        engine: EngineMode::Cloud,
+        purpose: PresetPurpose::DistortionLoFi,
+        instrument: PresetInstrument::DrumsBus,
+        description: "Aggressive screaming fuzz and bitcrush slam for heavy drums.",
+        fx_summary: "FURNACE > DATABEND",
+        grain_mix: 0.34, post_mix: 0.90, output_db: -3.0, morph: 0.0, freeze: false,
+        apply: |p, s| apply_cloud(p, s, GrainEnvPreset::Perc, 12, 16.0, 42.0, SyncDiv::Free, 0.05, 0.10, -5.0, PitchScale::Octaves, 0.0, 0.0, 0.62, 0.12, 0.14),
+        build_rack: |b| vec![
+            fx_furnace(b, 0.74, FurnaceMode::ScreamFuzz, FurnaceBand::Full, 0.78, 0.22, 0.16),
+            fx_databend(b, 0.48, paint_grid_full(), 0.15, 0.20, 0.08, 0.46, 0.58, 0.20, 0.14, 0.0),
+        ],
+    },
+    FullPreset {
+        name: "Room Scatter",
+        engine: EngineMode::Cloud,
+        purpose: PresetPurpose::SpaceReverb,
+        instrument: PresetInstrument::DrumsBus,
+        description: "Crisp stereo plate room with playful micro-grain reflections.",
+        fx_summary: "GRAIN DLY > REVERB",
+        grain_mix: 0.32, post_mix: 0.90, output_db: -0.5, morph: 0.0, freeze: false,
+        apply: |p, s| apply_cloud(p, s, GrainEnvPreset::Pluck, 16, 20.0, 56.0, SyncDiv::D1_32, 0.12, 0.20, 0.0, PitchScale::Octaves, 0.0, 0.18, 0.88, 0.14, 0.18),
+        build_rack: |b| vec![
+            fx_gdly(b, 0.28, SyncDiv::D1_16, 42.0, 0.0, 0.32, 0.72, 0.26),
+            fx_reverb(b, 0.24, 0.50, 0.38, 0.46, 0.06),
+        ],
+    },
+    FullPreset {
+        name: "Pump & Filter Bus",
+        engine: EngineMode::Cloud,
+        purpose: PresetPurpose::RhythmicGlitch,
+        instrument: PresetInstrument::DrumsBus,
+        description: "Dynamic saw-wave filter pumping for energetic drum transitions.",
+        fx_summary: "SHAPER > FURNACE",
+        grain_mix: 0.24, post_mix: 0.95, output_db: -0.5, morph: 0.0, freeze: false,
+        apply: |p, s| apply_cloud(p, s, GrainEnvPreset::Tukey, 12, 14.0, 60.0, SyncDiv::D1_16, 0.10, 0.12, 0.0, PitchScale::Octaves, 0.0, 0.0, 0.50, 0.10, 0.0),
+        build_rack: |b| vec![
+            fx_shaper(b, 0.84, ShaperRate::D1_4, ShaperTarget::VolFilter, 0.82, 0.18, SHAPER_SAW),
+            fx_furnace(b, 0.40, FurnaceMode::WarmTube, FurnaceBand::Full, 0.44, 0.06, 0.0),
+        ],
+    },
+    FullPreset {
+        name: "Radio Kit",
+        engine: EngineMode::Cloud,
+        purpose: PresetPurpose::DistortionLoFi,
+        instrument: PresetInstrument::DrumsBus,
+        description: "Narrow telephone-band drum intro effect with subtle dropout.",
+        fx_summary: "DATABEND",
+        grain_mix: 0.28, post_mix: 1.0, output_db: 0.5, morph: 0.0, freeze: false,
+        apply: |p, s| apply_cloud(p, s, GrainEnvPreset::Perc, 10, 12.0, 52.0, SyncDiv::Free, 0.08, 0.06, 0.0, PitchScale::Octaves, 0.0, 0.0, 0.25, 0.0, 0.35),
+        build_rack: |b| vec![
+            fx_databend(b, 0.88, paint_grid_bands(), 0.55, 0.92, 0.34, 0.36, 0.30, 0.18, 0.24, 0.0),
+        ],
+    },
+
+    // --- 26-31: HI-HATS (6) ---
+    FullPreset {
+        name: "Cyber Hat Roll",
+        engine: EngineMode::Cloud,
+        purpose: PresetPurpose::RhythmicGlitch,
+        instrument: PresetInstrument::HiHats,
+        description: "Rapid 1/64 metallic micro-grain bursts and stereo panning.",
+        fx_summary: "GRAIN DLY",
+        grain_mix: 0.72, post_mix: 1.0, output_db: -0.5, morph: 0.0, freeze: false,
+        apply: |p, s| apply_cloud(p, s, GrainEnvPreset::Perc, 24, 48.0, 22.0, SyncDiv::D1_64, 0.04, 0.18, 0.0, PitchScale::Chromatic, 0.18, 0.25, 0.96, 0.26, 0.42),
+        build_rack: |b| vec![fx_gdly(b, 0.46, SyncDiv::D1_32, 28.0, 12.0, 0.52, 0.65, 0.22)],
+    },
+    FullPreset {
+        name: "Crisp Sizzle Hats",
+        engine: EngineMode::Cloud,
+        purpose: PresetPurpose::DistortionLoFi,
+        instrument: PresetInstrument::HiHats,
+        description: "High-band diode harmonic air and ultra-wide Haas sheen.",
+        fx_summary: "FURNACE > MOD",
+        grain_mix: 0.20, post_mix: 0.85, output_db: -1.0, morph: 0.0, freeze: false,
+        apply: |p, s| apply_cloud(p, s, GrainEnvPreset::Pluck, 12, 20.0, 30.0, SyncDiv::Free, 0.04, 0.08, 0.0, PitchScale::Octaves, 0.0, 0.0, 0.84, 0.0, 0.55),
+        build_rack: |b| vec![
+            fx_furnace(b, 0.52, FurnaceMode::DiodeClip, FurnaceBand::Highs, 0.64, 0.18, 0.0),
+            fx_mod(b, 0.58, ModMode::HaasWide, 0.24, 0.26, 0.0, 1.88),
+        ],
+    },
+    FullPreset {
+        name: "Metallic Shimmer",
+        engine: EngineMode::Cloud,
+        purpose: PresetPurpose::PitchShimmer,
+        instrument: PresetInstrument::HiHats,
+        description: "Sparkling high-pitched reversed hat dust floating in stereo.",
+        fx_summary: "GRAIN DLY > REVERB",
+        grain_mix: 0.66, post_mix: 1.0, output_db: -1.0, morph: 0.18, freeze: false,
+        apply: |p, s| apply_cloud(p, s, GrainEnvPreset::Pluck, 22, 34.0, 38.0, SyncDiv::D1_32, 0.10, 0.28, 12.0, PitchScale::Fifths, 0.34, 0.72, 0.96, 0.30, 0.60),
+        build_rack: |b| vec![
+            fx_gdly(b, 0.42, SyncDiv::D1_16, 48.0, 12.0, 0.46, 0.82, 0.68),
+            fx_reverb(b, 0.28, 0.62, 0.48, 0.12, 0.50),
+        ],
+    },
+    FullPreset {
+        name: "Laser Flanger Hats",
+        engine: EngineMode::Quantic,
+        purpose: PresetPurpose::TextureGrain,
+        instrument: PresetInstrument::HiHats,
+        description: "Tight jet-flanged metallic sheen for kinetic trap/house tops.",
+        fx_summary: "MOD > SHAPER",
+        grain_mix: 0.42, post_mix: 1.0, output_db: -0.5, morph: 1.0, freeze: false,
+        apply: |p, s| apply_quantic(p, s, GrainEnvPreset::Perc, 0.14, 0.35, 32.0, 42.0, 0.14, 0.0, 0.08, 0.18, 0.90, 0.45),
+        build_rack: |b| vec![
+            fx_mod(b, 0.64, ModMode::Flanger, 0.56, 0.82, 0.74, 1.40),
+            fx_shaper(b, 0.54, ShaperRate::D1_8, ShaperTarget::Width, 0.75, 0.20, SHAPER_SAW),
+        ],
+    },
+    FullPreset {
+        name: "Bitcrushed Hats",
+        engine: EngineMode::Cloud,
+        purpose: PresetPurpose::DistortionLoFi,
+        instrument: PresetInstrument::HiHats,
+        description: "Aliased arcade top-end crunch with choppy packet drops.",
+        fx_summary: "DATABEND",
+        grain_mix: 0.48, post_mix: 1.0, output_db: -1.5, morph: 0.0, freeze: false,
+        apply: |p, s| apply_cloud(p, s, GrainEnvPreset::Perc, 16, 28.0, 26.0, SyncDiv::Free, 0.06, 0.14, 0.0, PitchScale::Octaves, 0.0, 0.0, 0.86, 0.10, 0.48),
+        build_rack: |b| vec![
+            fx_databend(b, 0.76, paint_grid_diag(), 0.42, 0.22, 0.36, 0.62, 0.56, 0.18, 0.32, 0.0),
+        ],
+    },
+    FullPreset {
+        name: "Swing Micro Delay",
+        engine: EngineMode::Cloud,
+        purpose: PresetPurpose::RhythmicGlitch,
+        instrument: PresetInstrument::HiHats,
+        description: "Triplet stereo bounce multiplying simple hats into full grooves.",
+        fx_summary: "DELAY",
+        grain_mix: 0.38, post_mix: 1.0, output_db: 0.0, morph: 0.0, freeze: false,
+        apply: |p, s| apply_cloud(p, s, GrainEnvPreset::Pluck, 14, 22.0, 34.0, SyncDiv::D1_16T, 0.08, 0.12, 0.0, PitchScale::Octaves, 0.0, 0.0, 0.88, 0.12, 0.34),
+        build_rack: |b| vec![fx_delay(b, 0.46, SyncDiv::D1_16T, 0.54, 0.96, 0.24, 0.12, 0.18)],
+    },
+
+    // --- 32-37: SNARES (6) ---
+    FullPreset {
+        name: "Plate Snare Tail",
+        engine: EngineMode::Cloud,
+        purpose: PresetPurpose::SpaceReverb,
+        instrument: PresetInstrument::Snares,
+        description: "Classic punchy studio plate with tight pre-delay clarity.",
+        fx_summary: "REVERB > FURNACE",
+        grain_mix: 0.24, post_mix: 0.90, output_db: -0.5, morph: 0.0, freeze: false,
+        apply: |p, s| apply_cloud(p, s, GrainEnvPreset::Perc, 12, 16.0, 48.0, SyncDiv::Free, 0.08, 0.10, 0.0, PitchScale::Octaves, 0.0, 0.0, 0.72, 0.0, 0.16),
+        build_rack: |b| vec![
+            fx_reverb(b, 0.36, 0.52, 0.44, 0.46, 0.08),
+            fx_furnace(b, 0.30, FurnaceMode::WarmTube, FurnaceBand::Mids, 0.40, 0.08, 0.0),
+        ],
+    },
+    FullPreset {
+        name: "Spectral Clap Smear",
+        engine: EngineMode::Stretch,
+        purpose: PresetPurpose::SpectralFreeze,
+        instrument: PresetInstrument::Snares,
+        description: "Wide ethereal snare/clap ghost tail suspended in stereo.",
+        fx_summary: "REVERB",
+        grain_mix: 0.62, post_mix: 1.0, output_db: -1.5, morph: 0.0, freeze: false,
+        apply: |p, s| apply_stretch(p, s, true, 24.0, 0.20, 0.52, 0.0, 0.24, 0.18, 0.22, 0.95),
+        build_rack: |b| vec![fx_reverb(b, 0.42, 0.82, 0.72, 0.32, 0.28)],
+    },
+    FullPreset {
+        name: "Reverse Snare Pull",
+        engine: EngineMode::Cloud,
+        purpose: PresetPurpose::TextureGrain,
+        instrument: PresetInstrument::Snares,
+        description: "Backwards granular suction tail giving snares dramatic motion.",
+        fx_summary: "DELAY > REVERB",
+        grain_mix: 0.58, post_mix: 1.0, output_db: -0.5, morph: 0.0, freeze: false,
+        apply: |p, s| apply_cloud(p, s, GrainEnvPreset::Swell, 18, 18.0, 120.0, SyncDiv::D1_16, 0.14, 0.16, 0.0, PitchScale::Octaves, 0.0, 0.96, 0.84, 0.22, 0.12),
+        build_rack: |b| vec![
+            fx_delay(b, 0.26, SyncDiv::D1_8, 0.38, 0.78, 0.44, 0.18, 0.35),
+            fx_reverb(b, 0.30, 0.68, 0.56, 0.40, 0.14),
+        ],
+    },
+    FullPreset {
+        name: "Dub Snare Echo",
+        engine: EngineMode::Cloud,
+        purpose: PresetPurpose::SpaceReverb,
+        instrument: PresetInstrument::Snares,
+        description: "Warm darkened 1/4 tape dub throws drenched in spring-like wash.",
+        fx_summary: "DELAY > REVERB",
+        grain_mix: 0.22, post_mix: 1.0, output_db: -0.5, morph: 0.0, freeze: false,
+        apply: |p, s| apply_cloud(p, s, GrainEnvPreset::Pluck, 10, 10.0, 56.0, SyncDiv::Free, 0.10, 0.10, 0.0, PitchScale::Octaves, 0.0, 0.0, 0.65, 0.12, -0.14),
+        build_rack: |b| vec![
+            fx_delay(b, 0.48, SyncDiv::D1_4, 0.72, 0.62, 0.72, 0.54, 0.42),
+            fx_reverb(b, 0.32, 0.66, 0.60, 0.58, 0.05),
+        ],
+    },
+    FullPreset {
+        name: "Crunch Rimshot",
+        engine: EngineMode::Cloud,
+        purpose: PresetPurpose::DistortionLoFi,
+        instrument: PresetInstrument::Snares,
+        description: "Snappy mid-band fuzz and decimation cutting straight through.",
+        fx_summary: "FURNACE > DATABEND",
+        grain_mix: 0.26, post_mix: 0.90, output_db: -2.0, morph: 0.0, freeze: false,
+        apply: |p, s| apply_cloud(p, s, GrainEnvPreset::Perc, 10, 14.0, 36.0, SyncDiv::Free, 0.05, 0.08, 0.0, PitchScale::Octaves, 0.0, 0.0, 0.48, 0.0, 0.24),
+        build_rack: |b| vec![
+            fx_furnace(b, 0.66, FurnaceMode::HardClip, FurnaceBand::Mids, 0.72, 0.12, 0.08),
+            fx_databend(b, 0.34, paint_grid_bands(), 0.20, 0.26, 0.0, 0.36, 0.40, 0.12, 0.08, 0.0),
+        ],
+    },
+    FullPreset {
+        name: "Scatter Snare Stutter",
+        engine: EngineMode::Quantic,
+        purpose: PresetPurpose::RhythmicGlitch,
+        instrument: PresetInstrument::Snares,
+        description: "Tight micro-stuttering snare fill generator with rising pitch.",
+        fx_summary: "GRAIN DLY",
+        grain_mix: 0.68, post_mix: 1.0, output_db: -1.0, morph: 1.0, freeze: false,
+        apply: |p, s| apply_quantic(p, s, GrainEnvPreset::Perc, 0.10, 0.25, 40.0, 38.0, 0.24, 5.0, 0.14, 0.28, 0.80, 0.18),
+        build_rack: |b| vec![fx_gdly(b, 0.48, SyncDiv::D1_16, 46.0, 7.0, 0.56, 0.48, 0.20)],
+    },
+
+    // --- 38-42: PERCUSSION (5) ---
+    FullPreset {
+        name: "Tribal Grain Bounce",
+        engine: EngineMode::Cloud,
+        purpose: PresetPurpose::RhythmicGlitch,
+        instrument: PresetInstrument::Percussion,
+        description: "Polyrhythmic 1/8T organic percussion bounces across stereo.",
+        fx_summary: "GRAIN DLY > DELAY",
+        grain_mix: 0.62, post_mix: 1.0, output_db: -0.5, morph: 0.0, freeze: false,
+        apply: |p, s| apply_cloud(p, s, GrainEnvPreset::Perc, 22, 22.0, 62.0, SyncDiv::D1_8T, 0.16, 0.34, 0.0, PitchScale::Pentatonic, 0.32, 0.22, 0.94, 0.26, 0.10),
+        build_rack: |b| vec![
+            fx_gdly(b, 0.40, SyncDiv::D1_8T, 68.0, 7.0, 0.44, 0.62, 0.24),
+            fx_delay(b, 0.30, SyncDiv::D1_8, 0.48, 0.94, 0.40, 0.20, 0.22),
+        ],
+    },
+    FullPreset {
+        name: "Woodblock Space",
+        engine: EngineMode::Cloud,
+        purpose: PresetPurpose::SpaceReverb,
+        instrument: PresetInstrument::Percussion,
+        description: "Bright resonant chamber echoes for crisp shakers and rims.",
+        fx_summary: "DELAY > REVERB",
+        grain_mix: 0.44, post_mix: 1.0, output_db: -0.5, morph: 0.0, freeze: false,
+        apply: |p, s| apply_cloud(p, s, GrainEnvPreset::Pluck, 16, 18.0, 46.0, SyncDiv::Free, 0.12, 0.20, 0.0, PitchScale::Fifths, 0.24, 0.12, 0.88, 0.18, 0.28),
+        build_rack: |b| vec![
+            fx_delay(b, 0.38, SyncDiv::D1_16, 0.56, 0.92, 0.30, 0.14, 0.20),
+            fx_reverb(b, 0.32, 0.64, 0.58, 0.26, 0.18),
+        ],
+    },
+    FullPreset {
+        name: "Glitch Conga Paint",
+        engine: EngineMode::Quantic,
+        purpose: PresetPurpose::TextureGrain,
+        instrument: PresetInstrument::Percussion,
+        description: "Animated 12-band spectral paint sweep animating dry percussion.",
+        fx_summary: "DATABEND > MOD",
+        grain_mix: 0.56, post_mix: 1.0, output_db: -0.5, morph: 0.72, freeze: false,
+        apply: |p, s| apply_quantic(p, s, GrainEnvPreset::Triangle, 0.22, 0.50, 72.0, 26.0, 0.30, 0.0, 0.12, 0.25, 0.82, 0.08),
+        build_rack: |b| vec![
+            fx_databend(b, 0.72, paint_grid_wave(), 0.84, 0.18, 0.12, 0.18, 0.16, 0.14, 0.20, 0.0),
+            fx_mod(b, 0.42, ModMode::Phaser, 0.44, 0.74, 0.52, 1.38),
+        ],
+    },
+    FullPreset {
+        name: "Tuned Kalimba Dust",
+        engine: EngineMode::Cloud,
+        purpose: PresetPurpose::PitchShimmer,
+        instrument: PresetInstrument::Percussion,
+        description: "Turns dry clicks and percussion into twinkling major bells.",
+        fx_summary: "REVERB",
+        grain_mix: 0.78, post_mix: 1.0, output_db: -1.0, morph: 0.0, freeze: false,
+        apply: |p, s| apply_cloud(p, s, GrainEnvPreset::Pluck, 28, 30.0, 88.0, SyncDiv::Free, 0.22, 0.34, 12.0, PitchScale::Major, 0.62, 0.24, 0.96, 0.46, 0.34),
+        build_rack: |b| vec![fx_reverb(b, 0.44, 0.86, 0.76, 0.20, 0.48)],
+    },
+    FullPreset {
+        name: "Analog Shaker Drive",
+        engine: EngineMode::Cloud,
+        purpose: PresetPurpose::DistortionLoFi,
+        instrument: PresetInstrument::Percussion,
+        description: "Silky top-end saturation and rhythmic stereo width motion.",
+        fx_summary: "FURNACE > SHAPER",
+        grain_mix: 0.26, post_mix: 0.90, output_db: -1.0, morph: 0.0, freeze: false,
+        apply: |p, s| apply_cloud(p, s, GrainEnvPreset::Perc, 12, 24.0, 32.0, SyncDiv::Free, 0.06, 0.10, 0.0, PitchScale::Octaves, 0.0, 0.0, 0.82, 0.0, 0.40),
+        build_rack: |b| vec![
+            fx_furnace(b, 0.54, FurnaceMode::AnalogTape, FurnaceBand::Highs, 0.58, 0.12, 0.0),
+            fx_shaper(b, 0.64, ShaperRate::D1_8, ShaperTarget::Width, 0.72, 0.26, SHAPER_SWELL),
+        ],
+    },
+
+    // --- 43-46: BASS & 808 (4) ---
+    FullPreset {
+        name: "Sub Fold 808",
+        engine: EngineMode::Cloud,
+        purpose: PresetPurpose::DistortionLoFi,
+        instrument: PresetInstrument::Bass808,
+        description: "Warm wavefolded low-end presence keeping subs solid and thick.",
+        fx_summary: "FURNACE",
+        grain_mix: 0.14, post_mix: 0.88, output_db: -2.0, morph: 0.0, freeze: false,
+        apply: |p, s| apply_cloud(p, s, GrainEnvPreset::Tukey, 8, 10.0, 74.0, SyncDiv::Free, 0.06, 0.06, 0.0, PitchScale::Octaves, 0.0, 0.0, 0.08, 0.0, -0.25),
+        build_rack: |b| vec![fx_furnace(b, 0.64, FurnaceMode::SineFold, FurnaceBand::Lows, 0.62, 0.04, 0.08)],
+    },
+    FullPreset {
+        name: "Acid Reese Grit",
+        engine: EngineMode::Cloud,
+        purpose: PresetPurpose::DistortionLoFi,
+        instrument: PresetInstrument::Bass808,
+        description: "Wide detuned mid-bass smear with screaming fuzz & chorus.",
+        fx_summary: "MOD > FURNACE",
+        grain_mix: 0.46, post_mix: 0.95, output_db: -2.5, morph: 0.0, freeze: false,
+        apply: |p, s| apply_cloud(p, s, GrainEnvPreset::Hann, 18, 22.0, 96.0, SyncDiv::Free, 0.16, 0.18, 0.0, PitchScale::Free, 0.06, 0.0, 0.86, 0.20, -0.06),
+        build_rack: |b| vec![
+            fx_mod(b, 0.56, ModMode::Chorus, 0.92, 0.72, 0.24, 1.65),
+            fx_furnace(b, 0.70, FurnaceMode::ScreamFuzz, FurnaceBand::Mids, 0.74, 0.18, 0.14),
+        ],
+    },
+    FullPreset {
+        name: "Dark Sub Drone",
+        engine: EngineMode::Stretch,
+        purpose: PresetPurpose::SpectralFreeze,
+        instrument: PresetInstrument::Bass808,
+        description: "Infinite heavy sub-octave rumble tuned -12 semitones down.",
+        fx_summary: "FURNACE > REVERB",
+        grain_mix: 0.84, post_mix: 1.0, output_db: -2.5, morph: 0.0, freeze: false,
+        apply: |p, s| apply_stretch(p, s, true, 80.0, 0.34, 0.45, -12.0, -0.45, 0.10, -0.42, 0.42),
+        build_rack: |b| vec![
+            fx_furnace(b, 0.44, FurnaceMode::WarmTube, FurnaceBand::Full, 0.42, 0.0, 0.0),
+            fx_reverb(b, 0.28, 0.78, 0.74, 0.82, 0.0),
+        ],
+    },
+    FullPreset {
+        name: "Chopped Bass Pump",
+        engine: EngineMode::Cloud,
+        purpose: PresetPurpose::RhythmicGlitch,
+        instrument: PresetInstrument::Bass808,
+        description: "Tight sidechained drive groove turning sustained bass kinetic.",
+        fx_summary: "FURNACE > SHAPER",
+        grain_mix: 0.22, post_mix: 0.95, output_db: -1.5, morph: 0.0, freeze: false,
+        apply: |p, s| apply_cloud(p, s, GrainEnvPreset::Tukey, 10, 12.0, 64.0, SyncDiv::D1_16, 0.08, 0.08, 0.0, PitchScale::Octaves, 0.0, 0.0, 0.20, 0.0, -0.10),
+        build_rack: |b| vec![
+            fx_furnace(b, 0.56, FurnaceMode::TriFold, FurnaceBand::Mids, 0.58, 0.06, 0.0),
+            fx_shaper(b, 0.88, ShaperRate::D1_4, ShaperTarget::Volume, 0.86, 0.22, SHAPER_DUCK),
+        ],
+    },
+
+    // --- 47-52: VOCALS & FX / TRANSITIONS (6) ---
+    FullPreset {
+        name: "Angelic Vocal Cloud",
+        engine: EngineMode::Cloud,
+        purpose: PresetPurpose::PitchShimmer,
+        instrument: PresetInstrument::VocalsFx,
+        description: "Ethereal +12st vocal harmony cloud drenched in airy hall.",
+        fx_summary: "MOD > REVERB",
+        grain_mix: 0.68, post_mix: 1.0, output_db: -1.0, morph: 0.0, freeze: false,
+        apply: |p, s| apply_cloud(p, s, GrainEnvPreset::Swell, 28, 24.0, 155.0, SyncDiv::Free, 0.26, 0.30, 12.0, PitchScale::Octaves, 0.16, 0.28, 0.94, 0.38, 0.24),
+        build_rack: |b| vec![
+            fx_mod(b, 0.38, ModMode::Ensemble, 0.52, 0.62, 0.16, 1.56),
+            fx_reverb(b, 0.52, 0.92, 0.86, 0.24, 0.48),
+        ],
+    },
+    FullPreset {
+        name: "Telecom Voice",
+        engine: EngineMode::Cloud,
+        purpose: PresetPurpose::DistortionLoFi,
+        instrument: PresetInstrument::VocalsFx,
+        description: "Vintage radio intercom voice with packet loss and tape echo.",
+        fx_summary: "DATABEND > DELAY",
+        grain_mix: 0.24, post_mix: 1.0, output_db: 0.0, morph: 0.0, freeze: false,
+        apply: |p, s| apply_cloud(p, s, GrainEnvPreset::Hann, 10, 12.0, 80.0, SyncDiv::Free, 0.08, 0.06, 0.0, PitchScale::Octaves, 0.0, 0.0, 0.20, 0.0, 0.20),
+        build_rack: |b| vec![
+            fx_databend(b, 0.90, paint_grid_bands(), 0.42, 0.94, 0.38, 0.34, 0.28, 0.16, 0.14, 0.0),
+            fx_delay(b, 0.26, SyncDiv::D1_8, 0.38, 0.50, 0.68, 0.24, 0.32),
+        ],
+    },
+    FullPreset {
+        name: "Reverse Ghost Riser",
+        engine: EngineMode::Stretch,
+        purpose: PresetPurpose::AmbientPads,
+        instrument: PresetInstrument::VocalsFx,
+        description: "Huge cinematic swell turning single words into endless risers.",
+        fx_summary: "REVERB > SHAPER",
+        grain_mix: 0.90, post_mix: 1.0, output_db: -2.0, morph: 0.0, freeze: false,
+        apply: |p, s| apply_stretch(p, s, true, 100.0, 0.28, 0.78, 7.0, 0.42, 0.08, 0.18, 0.98),
+        build_rack: |b| vec![
+            fx_reverb(b, 0.58, 0.98, 0.94, 0.28, 0.52),
+            fx_shaper(b, 0.72, ShaperRate::Bar2, ShaperTarget::VolFilter, 0.76, 0.56, SHAPER_SWELL),
+        ],
+    },
+    FullPreset {
+        name: "Stutter Vox Chop",
+        engine: EngineMode::Quantic,
+        purpose: PresetPurpose::RhythmicGlitch,
+        instrument: PresetInstrument::VocalsFx,
+        description: "Scrubbable vocal glitch slicer with octave grain echoes.",
+        fx_summary: "GRAIN DLY > SHAPER",
+        grain_mix: 0.78, post_mix: 1.0, output_db: -0.5, morph: 1.0, freeze: false,
+        apply: |p, s| apply_quantic(p, s, GrainEnvPreset::Tukey, 0.22, 0.10, 68.0, 26.0, 0.16, 0.0, 0.08, 0.32, 0.80, 0.16),
+        build_rack: |b| vec![
+            fx_gdly(b, 0.42, SyncDiv::D1_16, 62.0, 12.0, 0.46, 0.44, 0.22),
+            fx_shaper(b, 0.76, ShaperRate::D1_4, ShaperTarget::Volume, 0.88, 0.10, SHAPER_GATE),
+        ],
+    },
+    FullPreset {
+        name: "Abyssal Monster",
+        engine: EngineMode::Stretch,
+        purpose: PresetPurpose::SpectralFreeze,
+        instrument: PresetInstrument::VocalsFx,
+        description: "Dark -12st pitched spectral texture for cinematic sound design.",
+        fx_summary: "FURNACE > REVERB",
+        grain_mix: 0.86, post_mix: 1.0, output_db: -2.0, morph: 0.0, freeze: false,
+        apply: |p, s| apply_stretch(p, s, true, 48.0, 0.30, 0.40, -12.0, -0.58, 0.12, -0.38, 0.90),
+        build_rack: |b| vec![
+            fx_furnace(b, 0.56, FurnaceMode::DiodeClip, FurnaceBand::Mids, 0.62, -0.18, 0.10),
+            fx_reverb(b, 0.54, 0.96, 0.92, 0.74, 0.08),
+        ],
+    },
+    FullPreset {
+        name: "Rift Transition",
+        engine: EngineMode::Quantic,
+        purpose: PresetPurpose::TextureGrain,
+        instrument: PresetInstrument::VocalsFx,
+        description: "Sweeping spectral paint + reverse grain swirl for track drops.",
+        fx_summary: "DATABEND > GRAIN DLY > REVERB",
+        grain_mix: 0.80, post_mix: 1.0, output_db: -1.5, morph: 0.55, freeze: false,
+        apply: |p, s| apply_quantic(p, s, GrainEnvPreset::Swell, 0.40, 0.75, 140.0, 32.0, 0.42, 7.0, 0.18, 0.84, 0.96, 0.22),
+        build_rack: |b| vec![
+            fx_databend(b, 0.64, paint_grid_diag(), 0.76, 0.24, 0.16, 0.22, 0.20, 0.14, 0.28, 7.0),
+            fx_gdly(b, 0.44, SyncDiv::D1_8, 128.0, 12.0, 0.50, 0.78, 0.80),
+            fx_reverb(b, 0.48, 0.92, 0.88, 0.28, 0.42),
+        ],
+    },
+];
+
+pub fn apply_full_preset(
+    idx: usize,
+    params: &OfvGrainParams,
+    rack_bridge: &RackBridge,
+    setter: &ParamSetter,
+) {
+    let safe_idx = idx.min(ALL_PRESETS.len().saturating_sub(1));
+    let preset = &ALL_PRESETS[safe_idx];
+
+    set_e(setter, &params.engine, preset.engine);
+    set_f(setter, &params.engine_morph, preset.morph);
+    set_b(setter, &params.freeze, preset.freeze);
+    set_f(setter, &params.grain_mix, preset.grain_mix);
+    set_f(setter, &params.post_mix, preset.post_mix);
+    set_f(setter, &params.output_db, preset.output_db);
+
+    (preset.apply)(params, setter);
+
+    let new_slots = (preset.build_rack)(rack_bridge);
+    rack_bridge.replace_all(new_slots);
+    if let Ok(mut j) = params.fx_rack_json.lock() {
+        *j = rack_bridge.serialize_json();
+    }
+    params.set_preset_index_for(preset.engine, safe_idx);
+    if let Ok(mut n) = params.active_preset_name.lock() {
+        *n = preset.name.to_string();
+    }
+}
+
+pub fn capture_full_snapshot(
+    params: &OfvGrainParams,
+    rack_bridge: &RackBridge,
+) -> FullPluginSnapshot {
+    FullPluginSnapshot {
+        engine: params.engine.value(),
+        engine_morph: params.engine_morph.value(),
+        freeze: params.freeze.value(),
+        grain_mix: params.grain_mix.value(),
+        post_mix: params.post_mix.value(),
+        output_db: params.output_db.value(),
+
+        grain_env_preset: params.grain_env_preset.value(),
+        grain_env_attack: params.grain_env_attack.value(),
+        grain_env_hold: params.grain_env_hold.value(),
+        grain_env_curve: params.grain_env_curve.value(),
+
+        cloud_max_grains: params.cloud_max_grains.value(),
+        cloud_size_ms: params.cloud_size_ms.value(),
+        cloud_sync: params.cloud_sync.value(),
+        cloud_density: params.cloud_density.value(),
+        cloud_position: params.cloud_position.value(),
+        cloud_spray: params.cloud_spray.value(),
+        cloud_pitch: params.cloud_pitch.value(),
+        cloud_scale: params.cloud_scale.value(),
+        cloud_pitch_spray: params.cloud_pitch_spray.value(),
+        cloud_reverse: params.cloud_reverse.value(),
+        cloud_spread: params.cloud_spread.value(),
+        cloud_feedback: params.cloud_feedback.value(),
+        cloud_tone: params.cloud_tone.value(),
+
+        quantic_playhead: params.quantic_playhead.value(),
+        quantic_speed: params.quantic_speed.value(),
+        quantic_size_ms: params.quantic_size_ms.value(),
+        quantic_density: params.quantic_density.value(),
+        quantic_jitter: params.quantic_jitter.value(),
+        quantic_pitch: params.quantic_pitch.value(),
+        quantic_pitch_jitter: params.quantic_pitch_jitter.value(),
+        quantic_reverse: params.quantic_reverse.value(),
+        quantic_spread: params.quantic_spread.value(),
+        quantic_tone: params.quantic_tone.value(),
+
+        stretch_capture: params.stretch_capture.value(),
+        stretch_factor: params.stretch_factor.value(),
+        stretch_position: params.stretch_position.value(),
+        stretch_blur: params.stretch_blur.value(),
+        stretch_shift: params.stretch_shift.value(),
+        stretch_shimmer: params.stretch_shimmer.value(),
+        stretch_gate: params.stretch_gate.value(),
+        stretch_tilt: params.stretch_tilt.value(),
+        stretch_width: params.stretch_width.value(),
+
+        fx_slots: rack_bridge.snapshot_ui_slots(),
+    }
+}
+
+pub fn apply_full_snapshot(
+    name: &str,
+    snap: &FullPluginSnapshot,
+    params: &OfvGrainParams,
+    rack_bridge: &RackBridge,
+    setter: &ParamSetter,
+) {
+    set_e(setter, &params.engine, snap.engine);
+    set_f(setter, &params.engine_morph, snap.engine_morph);
+    set_b(setter, &params.freeze, snap.freeze);
+    set_f(setter, &params.grain_mix, snap.grain_mix);
+    set_f(setter, &params.post_mix, snap.post_mix);
+    set_f(setter, &params.output_db, snap.output_db);
+
+    set_e(setter, &params.grain_env_preset, snap.grain_env_preset);
+    set_f(setter, &params.grain_env_attack, snap.grain_env_attack);
+    set_f(setter, &params.grain_env_hold, snap.grain_env_hold);
+    set_f(setter, &params.grain_env_curve, snap.grain_env_curve);
+
+    set_i(setter, &params.cloud_max_grains, snap.cloud_max_grains);
+    set_f(setter, &params.cloud_size_ms, snap.cloud_size_ms);
+    set_e(setter, &params.cloud_sync, snap.cloud_sync);
+    set_f(setter, &params.cloud_density, snap.cloud_density);
+    set_f(setter, &params.cloud_position, snap.cloud_position);
+    set_f(setter, &params.cloud_spray, snap.cloud_spray);
+    set_f(setter, &params.cloud_pitch, snap.cloud_pitch);
+    set_e(setter, &params.cloud_scale, snap.cloud_scale);
+    set_f(setter, &params.cloud_pitch_spray, snap.cloud_pitch_spray);
+    set_f(setter, &params.cloud_reverse, snap.cloud_reverse);
+    set_f(setter, &params.cloud_spread, snap.cloud_spread);
+    set_f(setter, &params.cloud_feedback, snap.cloud_feedback);
+    set_f(setter, &params.cloud_tone, snap.cloud_tone);
+
+    set_f(setter, &params.quantic_playhead, snap.quantic_playhead);
+    set_f(setter, &params.quantic_speed, snap.quantic_speed);
+    set_f(setter, &params.quantic_size_ms, snap.quantic_size_ms);
+    set_f(setter, &params.quantic_density, snap.quantic_density);
+    set_f(setter, &params.quantic_jitter, snap.quantic_jitter);
+    set_f(setter, &params.quantic_pitch, snap.quantic_pitch);
+    set_f(setter, &params.quantic_pitch_jitter, snap.quantic_pitch_jitter);
+    set_f(setter, &params.quantic_reverse, snap.quantic_reverse);
+    set_f(setter, &params.quantic_spread, snap.quantic_spread);
+    set_f(setter, &params.quantic_tone, snap.quantic_tone);
+
+    set_b(setter, &params.stretch_capture, snap.stretch_capture);
+    set_f(setter, &params.stretch_factor, snap.stretch_factor);
+    set_f(setter, &params.stretch_position, snap.stretch_position);
+    set_f(setter, &params.stretch_blur, snap.stretch_blur);
+    set_f(setter, &params.stretch_shift, snap.stretch_shift);
+    set_f(setter, &params.stretch_shimmer, snap.stretch_shimmer);
+    set_f(setter, &params.stretch_gate, snap.stretch_gate);
+    set_f(setter, &params.stretch_tilt, snap.stretch_tilt);
+    set_f(setter, &params.stretch_width, snap.stretch_width);
+
+    rack_bridge.replace_all(snap.fx_slots.clone());
+    if let Ok(mut j) = params.fx_rack_json.lock() {
+        *j = rack_bridge.serialize_json();
+    }
+    if let Ok(mut n) = params.active_preset_name.lock() {
+        *n = name.to_string();
+    }
+}

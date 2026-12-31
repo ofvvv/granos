@@ -1,0 +1,38 @@
+[workspace]
+members = ["xtask"]
+resolver = "2"
+
+[package]
+name = "ofv_grain"
+version = "0.1.0"
+edition = "2021"
+authors = ["OFV Audio"]
+license = "GPL-3.0-or-later"
+description = "Multi-engine real-time granular, spectral stretch, and modular FX rack plugin"
+
+[lib]
+crate-type = ["cdylib", "lib"]
+
+[dependencies]
+nih_plug = { git = "https://github.com/robbert-vdh/nih-plug.git" }
+nih_plug_egui = { git = "https://github.com/robbert-vdh/nih-plug.git" }
+baseview = { git = "https://github.com/RustAudio/baseview.git", rev = "9a0b42c09d712777b2edb4c5e0cb6baf21e988f0" }
+egui-baseview = { git = "https://github.com/BillyDM/egui-baseview.git", rev = "ec70c3fe6b2f070dcacbc22924431edbe24bd1c0", features = ["opengl", "default_fonts"] }
+crossbeam = "0.8"
+parking_lot = "0.12"
+raw-window-handle = "0.5"
+rustfft = "6"
+atomic_float = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[profile.release]
+lto = "thin"
+strip = "symbols"
+opt-level = 3
+codegen-units = 1
+
+[profile.profiling]
+inherits = "release"
+debug = true
+strip = "none"

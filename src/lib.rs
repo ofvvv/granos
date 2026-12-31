@@ -1,0 +1,443 @@
+pub mod dsp;
+pub mod fx_presets;
+pub mod params;
+pub mod presets;
+pub mod telemetry;
+pub mod ui;
+
+use crate::dsp::buffer::{BufferMode, StereoRingBuffer};
+use crate::dsp::cloud::{CloudEngine, CloudParamsSnapshot};
+use crate::dsp::quantic::{QuanticEngine, QuanticParamsSnapshot};
+use crate::dsp::rack::{RackBridge, RackEngine};
+use crate::dsp::recorder::CaptureRecorder;
+use crate::dsp::stretch::{StretchEngine, StretchParamsSnapshot, STRETCH_FFT_SIZE};
+use crate::dsp::DcBlocker;
+use crate::params::{EngineMode, OfvGrainParams};
+use crate::telemetry::UiTelemetry;
+use crate::ui::editor::create_aspect_locked_editor;
+use crate::ui::{draw_ui, EditorState};
+use nih_plug::prelude::*;
+use std::f32::consts::FRAC_PI_2;
+use std::sync::atomic::Ordering;
+use std::sync::Arc;
+
+pub struct OfvGrain {
+    params: Arc<OfvGrainParams>,
+    telemetry: Arc<UiTelemetry>,
+    recorder: Arc<CaptureRecorder>,
+    rack_bridge: Arc<RackBridge>,
+
+    ring_buffer: StereoRingBuffer,
+    cloud: CloudEngine,
+    quantic: QuanticEngine,
+    stretch: StretchEngine,
+    rack: RackEngine,
+    dc_blocker: DcBlocker,
+
+    sample_rate: f32,
+    active_engine: EngineMode,
+    prev_engine: EngineMode,
+    xfade_pos: f32,
+    xfade_inc: f32,
+    reported_latency: u32,
+
+    lp_bass: f32,
+    lp_mid: f32,
+    env_bass: f32,
+    env_mid: f32,
+    env_treble: f32,
+}
+
+impl Default for OfvGrain {
+    fn default() -> Self {
+        let sr = 44100.0;
+        let mut dc_blocker = DcBlocker::default();
+        dc_blocker.set_sample_rate(sr);
+        let rack_bridge = Arc::new(RackBridge::new(sr));
+        let params = Arc::new(OfvGrainParams::default());
+        if let Ok(mut j) = params.fx_rack_json.lock() {
+            *j = rack_bridge.serialize_json();
+        }
+        Self {
+            params,
+            telemetry: Arc::new(UiTelemetry::new()),
+            recorder: Arc::new(CaptureRecorder::new(sr)),
+            rack_bridge,
+            ring_buffer: StereoRingBuffer::new(sr),
+            cloud: CloudEngine::new(sr),
+            quantic: QuanticEngine::new(sr),
+            stretch: StretchEngine::new(),
+            rack: RackEngine::new(sr),
+            dc_blocker,
+            sample_rate: sr,
+            active_engine: EngineMode::Cloud,
+            prev_engine: EngineMode::Cloud,
+            xfade_pos: 1.0,
+            xfade_inc: 1.0 / (sr * 0.015),
+            reported_latency: 0,
+            lp_bass: 0.0,
+            lp_mid: 0.0,
+            env_bass: 0.0,
+            env_mid: 0.0,
+            env_treble: 0.0,
+        }
+    }
+}
+
+impl Plugin for OfvGrain {
+    const NAME: &'static str = "grano";
+    const VENDOR: &'static str = "OFV Audio";
+    const URL: &'static str = "https://github.com/ofvvv/grano";
+    const EMAIL: &'static str = "dev@ofvaudio.local";
+    const VERSION: &'static str = env!("CARGO_PKG_VERSION");
+
+    const AUDIO_IO_LAYOUTS: &'static [AudioIOLayout] = &[AudioIOLayout {
+        main_input_channels: NonZeroU32::new(2),
+        main_output_channels: NonZeroU32::new(2),
+        ..AudioIOLayout::const_default()
+    }];
+
+    const MIDI_INPUT: MidiConfig = MidiConfig::None;
+    const MIDI_OUTPUT: MidiConfig = MidiConfig::None;
+    const SAMPLE_ACCURATE_AUTOMATION: bool = false;
+
+    type SysExMessage = ();
+    type BackgroundTask = ();
+
+    fn params(&self) -> Arc<dyn Params> {
+        self.params.clone()
+    }
+
+    fn editor(&mut self, _async_executor: AsyncExecutor<Self>) -> Option<Box<dyn Editor>> {
+        let params = self.params.clone();
+        let telemetry = self.telemetry.clone();
+        let recorder = self.recorder.clone();
+        let rack_bridge = self.rack_bridge.clone();
+        let window_state = self.params.editor_state.clone();
+        create_aspect_locked_editor(
+            self.params.editor_state.clone(),
+            EditorState::default(),
+            |egui_ctx, state| {
+                crate::ui::theme::setup_fonts(egui_ctx);
+                state.dither_bg.invalidate_texture();
+                state.dither_surface.invalidate_texture();
+                state.waveform_vis.invalidate_texture();
+                state.morph_vis.invalidate_texture();
+                state.meter_vis.invalidate_texture();
+                state.initialized = true;
+            },
+            move |egui_ctx, setter, state| {
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    draw_ui(
+                        egui_ctx,
+                        setter,
+                        &params,
+                        &telemetry,
+                        &recorder,
+                        &rack_bridge,
+                        &window_state,
+                        state,
+                    );
+                }));
+            },
+        )
+    }
+
+    fn initialize(
+        &mut self,
+        _audio_io_layout: &AudioIOLayout,
+        buffer_config: &BufferConfig,
+        context: &mut impl InitContext<Self>,
+    ) -> bool {
+        let sr = buffer_config.sample_rate.max(8000.0);
+        self.sample_rate = sr;
+        self.ring_buffer.resize(sr);
+        self.cloud.set_sample_rate(sr);
+        self.quantic.set_sample_rate(sr);
+        self.stretch.reset();
+        self.rack_bridge.set_sample_rate(sr);
+        self.rack.set_sample_rate(sr);
+        if let Ok(json) = self.params.fx_rack_json.lock() {
+            let _ = self.rack_bridge.load_from_json(&json);
+        }
+        self.rack.sync_commands(&self.rack_bridge);
+        self.dc_blocker.set_sample_rate(sr);
+        self.xfade_inc = 1.0 / (sr * 0.015).max(32.0);
+        self.xfade_pos = 1.0;
+
+        self.active_engine = self.params.engine.value();
+        self.prev_engine = self.active_engine;
+        let lat = if self.active_engine == EngineMode::Stretch {
+            STRETCH_FFT_SIZE as u32
+        } else {
+            0
+        };
+        self.reported_latency = lat;
+        context.set_latency_samples(lat);
+
+        self.telemetry.sample_rate.store(sr, Ordering::Relaxed);
+        self.telemetry.latency_samples.store(lat, Ordering::Relaxed);
+        self.recorder.set_sample_rate(sr);
+        true
+    }
+
+    fn reset(&mut self) {
+        self.ring_buffer.clear();
+        self.cloud.reset();
+        self.quantic.reset();
+        self.stretch.reset();
+        self.rack.reset();
+        self.dc_blocker.reset();
+        self.telemetry.clear_vis_grains();
+        self.xfade_pos = 1.0;
+    }
+
+    fn process(
+        &mut self,
+        buffer: &mut Buffer,
+        _aux: &mut AuxiliaryBuffers,
+        context: &mut impl ProcessContext<Self>,
+    ) -> ProcessStatus {
+        let num_samples = buffer.samples();
+        if num_samples == 0 {
+            return ProcessStatus::Normal;
+        }
+
+        // Apply any queued dynamic FX card changes (non-blocking try_lock, zero alloc/free!)
+        self.rack.sync_commands(&self.rack_bridge);
+
+        let freeze = self.params.freeze.value();
+        self.ring_buffer
+            .set_mode(if freeze { BufferMode::Frozen } else { BufferMode::Live });
+
+        // Dynamic PDC: 0 samples for CLOUD/QUANTIC (including morph), 16384 ONLY in STRETCH.
+        // Playheads are strictly independent across CLOUD, QUANTIC, and STRETCH!
+        let target_engine = self.params.engine.value();
+        if target_engine != self.active_engine {
+            self.prev_engine = self.active_engine;
+            self.active_engine = target_engine;
+            self.xfade_pos = 0.0;
+            let new_lat = if target_engine == EngineMode::Stretch {
+                STRETCH_FFT_SIZE as u32
+            } else {
+                0
+            };
+            if new_lat != self.reported_latency {
+                self.reported_latency = new_lat;
+                context.set_latency_samples(new_lat);
+                self.telemetry
+                    .latency_samples
+                    .store(new_lat, Ordering::Relaxed);
+            }
+            if target_engine == EngineMode::Stretch {
+                self.telemetry.clear_vis_grains();
+            }
+        }
+
+        let transport = context.transport();
+        let bpm = transport.tempo.unwrap_or(120.0).clamp(20.0, 400.0);
+        let pos_samples = if transport.playing {
+            transport.pos_samples()
+        } else {
+            None
+        };
+
+        let cloud_p = CloudParamsSnapshot::from_params(&self.params, bpm);
+        let mut quantic_p = QuanticParamsSnapshot::from_params(&self.params);
+        let mut stretch_p = StretchParamsSnapshot::from_params(&self.params);
+
+        let mut peak_l = 0.0_f32;
+        let mut peak_r = 0.0_f32;
+        let mut sum_sq_l = 0.0_f32;
+        let mut sum_sq_r = 0.0_f32;
+        let mut in_peak = 0.0_f32;
+        let mut lim_hit_max = 0.0_f32;
+
+        let bass_c = 1.0 - (-2.0 * std::f32::consts::PI * 160.0 / self.sample_rate).exp();
+        let mid_c = 1.0 - (-2.0 * std::f32::consts::PI * 1800.0 / self.sample_rate).exp();
+
+        let channel_slices = buffer.as_slice();
+        if channel_slices.len() < 2 {
+            return ProcessStatus::Normal;
+        }
+        let (left_slice, rest) = channel_slices.split_at_mut(1);
+        let left = &mut left_slice[0];
+        let right = &mut rest[0];
+
+        let mut sample_pos_cur = pos_samples;
+        let frame_count = num_samples.min(left.len()).min(right.len());
+
+        for i in 0..frame_count {
+            let dry_l = if left[i].is_finite() { left[i] } else { 0.0 };
+            let dry_r = if right[i].is_finite() { right[i] } else { 0.0 };
+            in_peak = in_peak.max(dry_l.abs().max(dry_r.abs()));
+
+            if let Some(ref mut p) = sample_pos_cur {
+                *p += 1;
+            }
+            quantic_p.playhead = self.params.quantic_playhead.smoothed.next();
+            stretch_p.position = self.params.stretch_position.smoothed.next();
+            let morph = self.params.engine_morph.smoothed.next().clamp(0.0, 1.0);
+            let grain_mix = self.params.grain_mix.smoothed.next().clamp(0.0, 1.0);
+            let post_mix = self.params.post_mix.smoothed.next().clamp(0.0, 1.0);
+
+            self.ring_buffer.push(dry_l, dry_r);
+            self.ring_buffer.update_telemetry(&self.telemetry);
+
+            // Stage 1: Active Granular / Spectral Stretch Engine (0-ms parallel CLOUD ↔ QUANTIC morph)
+            let (eng_l, eng_r) = if grain_mix <= 0.001 {
+                self.telemetry.cloud_active_grains.store(0, Ordering::Relaxed);
+                (0.0, 0.0)
+            } else {
+                let (mut wl, mut wr) = if self.active_engine == EngineMode::Stretch {
+                    self.stretch
+                        .process_sample(&self.ring_buffer, &stretch_p, &self.telemetry)
+                } else if morph <= 0.004 {
+                    self.cloud
+                        .process_sample(&mut self.ring_buffer, &cloud_p, &self.telemetry)
+                } else if morph >= 0.996 {
+                    self.quantic
+                        .process_sample(&self.ring_buffer, &quantic_p, &self.telemetry)
+                } else {
+                    let (cl, cr) = self
+                        .cloud
+                        .process_sample(&mut self.ring_buffer, &cloud_p, &self.telemetry);
+                    let (ql, qr) = self
+                        .quantic
+                        .process_sample(&self.ring_buffer, &quantic_p, &self.telemetry);
+                    let g_q = (morph * FRAC_PI_2).sin();
+                    let g_c = (morph * FRAC_PI_2).cos();
+                    (cl * g_c + ql * g_q, cr * g_c + qr * g_q)
+                };
+
+                if self.xfade_pos < 1.0 {
+                    let (pl, pr) = match self.prev_engine {
+                        EngineMode::Cloud => {
+                            self.cloud
+                                .process_sample(&mut self.ring_buffer, &cloud_p, &self.telemetry)
+                        }
+                        EngineMode::Quantic => {
+                            self.quantic
+                                .process_sample(&self.ring_buffer, &quantic_p, &self.telemetry)
+                        }
+                        EngineMode::Stretch => {
+                            self.stretch
+                                .process_sample(&self.ring_buffer, &stretch_p, &self.telemetry)
+                        }
+                    };
+                    let g_new = (self.xfade_pos * FRAC_PI_2).sin();
+                    let g_old = (self.xfade_pos * FRAC_PI_2).cos();
+                    wl = pl * g_old + wl * g_new;
+                    wr = pr * g_old + wr * g_new;
+                    self.xfade_pos = (self.xfade_pos + self.xfade_inc).min(1.0);
+                }
+                (wl, wr)
+            };
+
+            // Independent Granular Dry/Wet mix
+            let dry_g = (grain_mix * FRAC_PI_2).cos();
+            let wet_g = (grain_mix * FRAC_PI_2).sin();
+            let stage1_l = dry_l * dry_g + eng_l * wet_g;
+            let stage1_r = dry_r * dry_g + eng_r * wet_g;
+
+            // Stage 2: Independent unlimited dynamic FX card rack
+            let (post_l, post_r) =
+                self.rack
+                    .process_sample(stage1_l, stage1_r, bpm, sample_pos_cur, &self.telemetry);
+            let out_gain = util::db_to_gain_fast(self.params.output_db.smoothed.next());
+            let mixed_l = (stage1_l * (1.0 - post_mix) + post_l * post_mix) * out_gain;
+            let mixed_r = (stage1_r * (1.0 - post_mix) + post_r * post_mix) * out_gain;
+
+            let (dc_l, dc_r) = self.dc_blocker.process(mixed_l, mixed_r);
+            let out_l = if dc_l.is_finite() { dc_l } else { 0.0 };
+            let out_r = if dc_r.is_finite() { dc_r } else { 0.0 };
+            let clip_flag = if out_l.abs() >= 1.0 || out_r.abs() >= 1.0 {
+                1.0
+            } else {
+                0.0
+            };
+
+            left[i] = out_l;
+            right[i] = out_r;
+            self.recorder.push_sample(out_l, out_r);
+
+            peak_l = peak_l.max(out_l.abs());
+            peak_r = peak_r.max(out_r.abs());
+            sum_sq_l += out_l * out_l;
+            sum_sq_r += out_r * out_r;
+            lim_hit_max = lim_hit_max.max(clip_flag);
+
+            let mono_sig = (0.5 * (out_l + out_r)).abs().max((0.5 * (dry_l + dry_r)).abs());
+            self.lp_bass += bass_c * (mono_sig - self.lp_bass);
+            self.lp_mid += mid_c * (mono_sig - self.lp_mid);
+            self.env_bass = self.env_bass * 0.994 + self.lp_bass.abs() * 0.006;
+            self.env_mid = self.env_mid * 0.994 + (self.lp_mid - self.lp_bass).abs() * 0.006;
+            self.env_treble = self.env_treble * 0.993 + (mono_sig - self.lp_mid).abs() * 0.007;
+        }
+
+        let inv_n = 1.0 / num_samples as f32;
+        let rms_l = (sum_sq_l * inv_n).sqrt();
+        let rms_r = (sum_sq_r * inv_n).sqrt();
+
+        let prev_l = self.telemetry.out_peak_l.load(Ordering::Relaxed);
+        let prev_r = self.telemetry.out_peak_r.load(Ordering::Relaxed);
+        self.telemetry
+            .out_peak_l
+            .store(prev_l.max(peak_l), Ordering::Relaxed);
+        self.telemetry
+            .out_peak_r
+            .store(prev_r.max(peak_r), Ordering::Relaxed);
+        self.telemetry.out_rms_l.store(rms_l, Ordering::Relaxed);
+        self.telemetry.out_rms_r.store(rms_r, Ordering::Relaxed);
+        self.telemetry.in_peak.store(in_peak, Ordering::Relaxed);
+        let prev_lim = self.telemetry.limiter_hit.load(Ordering::Relaxed);
+        self.telemetry
+            .limiter_hit
+            .store(prev_lim.max(lim_hit_max), Ordering::Relaxed);
+
+        self.telemetry
+            .energy_bass
+            .store((self.env_bass * 4.5).clamp(0.0, 1.0), Ordering::Relaxed);
+        self.telemetry
+            .energy_mid
+            .store((self.env_mid * 5.0).clamp(0.0, 1.0), Ordering::Relaxed);
+        self.telemetry
+            .energy_treble
+            .store((self.env_treble * 5.8).clamp(0.0, 1.0), Ordering::Relaxed);
+
+        ProcessStatus::Normal
+    }
+}
+
+impl ClapPlugin for OfvGrain {
+    const CLAP_ID: &'static str = "com.ofvaudio.ofv-grain";
+    const CLAP_DESCRIPTION: Option<&'static str> =
+        Some("Multi-engine real-time granular processor, spectral stretch & modular FX card rack");
+    const CLAP_MANUAL_URL: Option<&'static str> = Some(Self::URL);
+    const CLAP_SUPPORT_URL: Option<&'static str> = None;
+    const CLAP_FEATURES: &'static [ClapFeature] = &[
+        ClapFeature::AudioEffect,
+        ClapFeature::Stereo,
+        ClapFeature::Granular,
+        ClapFeature::Glitch,
+        ClapFeature::Filter,
+        ClapFeature::Distortion,
+        ClapFeature::Reverb,
+        ClapFeature::Delay,
+    ];
+}
+
+impl Vst3Plugin for OfvGrain {
+    const VST3_CLASS_ID: [u8; 16] = *b"OfvGrainMultiFx1";
+    const VST3_SUBCATEGORIES: &'static [Vst3SubCategory] = &[
+        Vst3SubCategory::Fx,
+        Vst3SubCategory::Delay,
+        Vst3SubCategory::Reverb,
+        Vst3SubCategory::Modulation,
+        Vst3SubCategory::Filter,
+        Vst3SubCategory::Distortion,
+    ];
+}
+
+nih_export_clap!(OfvGrain);
+nih_export_vst3!(OfvGrain);

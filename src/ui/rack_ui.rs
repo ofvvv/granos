@@ -1,0 +1,1125 @@
+use crate::dsp::rack::{FxKind, FxSlotConfig, FxSlotParams, RackBridge};
+use crate::fx_presets::fx_factory_presets;
+use crate::params::{FurnaceBand, FurnaceMode, ModMode, ShaperRate, ShaperTarget, SyncDiv};
+use crate::telemetry::UiTelemetry;
+use crate::ui::i18n::{anim_time, tr_ctx};
+use crate::ui::surface::{paint_square_radial_dither, DitherSurfacePainter};
+use crate::ui::theme::{
+    accent_color, accent_for_theme, desaturate_accent, font_control, font_micro, font_section,
+    lerp_color, set_hover_hint, ThemePalette, KNOB_SLOT_W,
+};
+use crate::ui::user_store::{
+    delete_fx_user_preset, load_fx_user_presets, save_fx_user_preset, FxUserPreset,
+};
+use crate::ui::widgets::{
+    ofv_float_knob, ofv_furnace_curve_preview, ofv_pill_button, ofv_raw_enum_combo,
+    ofv_shaper_curve_editor, ofv_spectral_paint_canvas,
+};
+use nih_plug_egui::egui::{self, Color32, CursorIcon, Rect, Sense};
+use std::sync::atomic::Ordering;
+
+fn fmt_pct(v: f32) -> String {
+    format!("{:.0}%", v * 100.0)
+}
+fn fmt_spct(v: f32) -> String {
+    format!("{:+.0}%", v * 100.0)
+}
+fn fmt_st(v: f32) -> String {
+    format!("{:+.0}st", v)
+}
+fn fmt_ms(v: f32) -> String {
+    format!("{:.0}ms", v)
+}
+fn fmt_hz(v: f32) -> String {
+    format!("{:.2}Hz", v)
+}
+
+fn card_width(kind: FxKind, scale: f32) -> f32 {
+    let base = match kind {
+        FxKind::Databend => 276.0,
+        FxKind::Furnace => 228.0,
+        FxKind::Shaper => 248.0,
+        FxKind::Reverb => 218.0,
+        FxKind::Delay => 218.0,
+        FxKind::GrainDelay => 218.0,
+        FxKind::ModSpace => 218.0,
+    };
+    base * scale
+}
+
+/// Inline explicit `MIX  78%` drag control matching the exact control font across the plugin.
+fn ofv_card_mix_control(
+    ui: &mut egui::Ui,
+    id: egui::Id,
+    mix: &mut f32,
+    live_accent: [f32; 3],
+    palette: &ThemePalette,
+    scale: f32,
+) -> bool {
+    let w = 72.0 * scale;
+    let h = 18.0 * scale;
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(w, h), Sense::click_and_drag());
+    let mut changed = false;
+
+    if resp.hovered() || resp.dragged() {
+        ui.ctx().set_cursor_icon(CursorIcon::ResizeVertical);
+        set_hover_hint(
+            ui.ctx(),
+            "FX MIX",
+            "Drag up/down to blend dry/wet & saturate card color (0% = gray)",
+        );
+    }
+    if resp.dragged() {
+        let dy = resp.drag_delta().y;
+        if dy.abs() > 0.0 {
+            let fine = ui.input(|i| i.modifiers.shift);
+            let sens = if fine { 0.002 } else { 0.007 };
+            *mix = (*mix - dy * sens).clamp(0.0, 1.0);
+            changed = true;
+        }
+    }
+    if resp.double_clicked() {
+        *mix = 1.0;
+        changed = true;
+    }
+    if resp.hovered() {
+        let scroll = ui.input(|i| i.smooth_scroll_delta.y);
+        if scroll.abs() > 0.1 {
+            *mix = (*mix + scroll * 0.002).clamp(0.0, 1.0);
+            changed = true;
+        }
+    }
+
+    let hover_t = ui.ctx().animate_bool_with_time(
+        id.with("h"),
+        resp.hovered() || resp.dragged(),
+        anim_time(ui.ctx(), 0.12),
+    );
+    let painter = ui.painter();
+    painter.rect_filled(
+        rect,
+        2.0 * scale,
+        lerp_color(palette.well_fill, palette.bg_elevated, hover_t),
+    );
+    let anim_mix = ui
+        .ctx()
+        .animate_value_with_time(id.with("mv"), mix.clamp(0.0, 1.0), anim_time(ui.ctx(), 0.08));
+    let bar_h = 2.0 * scale;
+    let bar_w = rect.width() * anim_mix;
+    if bar_w > 0.5 {
+        painter.rect_filled(
+            Rect::from_min_size(
+                egui::pos2(rect.min.x, rect.max.y - bar_h),
+                egui::vec2(bar_w, bar_h),
+            ),
+            0.0,
+            accent_color(live_accent, 235),
+        );
+    }
+    let pct = (*mix * 100.0).round() as i32;
+    painter.text(
+        rect.center(),
+        egui::Align2::CENTER_CENTER,
+        format!("MIX {pct:>3}%"),
+        font_control(scale),
+        if *mix <= 0.005 {
+            palette.text_muted
+        } else {
+            palette.text_primary
+        },
+    );
+    changed
+}
+
+/// Compute the final `move_slot(from, to)` index from a gap insertion index
+/// `insert_pos ∈ 0..=len`. Returns `None` when the drop is a no-op or invalid.
+pub fn compute_reorder_target(from: usize, insert_pos: usize, len: usize) -> Option<usize> {
+    if len <= 1 || from >= len {
+        return None;
+    }
+    let clamped = insert_pos.min(len);
+    let to = if clamped > from { clamped - 1 } else { clamped };
+    if to == from || to >= len {
+        None
+    } else {
+        Some(to)
+    }
+}
+
+/// Compact per-FX preset dropdown + inline user-preset save bar (`20 * scale` tall).
+fn draw_fx_preset_bar(
+    ui: &mut egui::Ui,
+    dither_surface: &mut DitherSurfacePainter,
+    slot: &mut FxSlotConfig,
+    live_accent: [f32; 3],
+    palette: &ThemePalette,
+    inner_w: f32,
+    scale: f32,
+) -> bool {
+    let mut changed = false;
+    let saving_key = egui::Id::new(("fx_save_mode", slot.id));
+    let name_key = egui::Id::new(("fx_save_name", slot.id));
+    let label_key = egui::Id::new(("fx_cur_preset_lbl", slot.id));
+    let cache_key = egui::Id::new(("fx_user_cache", slot.kind as u8));
+    let dirty_key = egui::Id::new(("fx_user_dirty", slot.kind as u8));
+
+    let mut saving: bool = ui.data(|d| d.get_temp(saving_key).unwrap_or(false));
+    let mut save_name: String = ui.data(|d| d.get_temp(name_key).unwrap_or_default());
+    let mut cur_lbl: String = ui.data(|d| {
+        d.get_temp(label_key)
+            .unwrap_or_else(|| "Presets...".to_string())
+    });
+
+    let dirty: bool = ui.data(|d| d.get_temp(dirty_key).unwrap_or(true));
+    let mut user_presets: Vec<FxUserPreset> = if dirty {
+        let loaded = load_fx_user_presets(slot.kind);
+        ui.data_mut(|d| {
+            d.insert_temp(cache_key, loaded.clone());
+            d.insert_temp(dirty_key, false);
+        });
+        loaded
+    } else {
+        ui.data(|d| d.get_temp(cache_key).unwrap_or_default())
+    };
+
+    ui.allocate_ui_with_layout(
+        egui::vec2(inner_w, 20.0 * scale),
+        egui::Layout::left_to_right(egui::Align::Center),
+        |ui| {
+            ui.spacing_mut().item_spacing.x = 4.0 * scale;
+            if saving {
+                let tw = (inner_w - 60.0 * scale).max(60.0 * scale);
+                let resp = ui.add_sized(
+                    egui::vec2(tw, 18.0 * scale),
+                    egui::TextEdit::singleline(&mut save_name)
+                        .hint_text("Preset name...")
+                        .font(font_micro(scale)),
+                );
+                if ui.input(|i| i.key_pressed(egui::Key::Enter))
+                    && resp.has_focus()
+                    && !save_name.trim().is_empty()
+                {
+                    save_fx_user_preset(
+                        slot.kind,
+                        FxUserPreset {
+                            name: save_name.trim().to_string(),
+                            mix: slot.mix,
+                            params: slot.params.clone(),
+                        },
+                    );
+                    cur_lbl = save_name.trim().to_string();
+                    save_name.clear();
+                    saving = false;
+                    ui.data_mut(|d| d.insert_temp(dirty_key, true));
+                }
+                if ofv_pill_button(ui, dither_surface, "OK", true, live_accent, palette, 18.0, scale, false)
+                    .clicked()
+                    && !save_name.trim().is_empty()
+                {
+                    save_fx_user_preset(
+                        slot.kind,
+                        FxUserPreset {
+                            name: save_name.trim().to_string(),
+                            mix: slot.mix,
+                            params: slot.params.clone(),
+                        },
+                    );
+                    cur_lbl = save_name.trim().to_string();
+                    save_name.clear();
+                    saving = false;
+                    ui.data_mut(|d| d.insert_temp(dirty_key, true));
+                }
+                if ofv_pill_button(ui, dither_surface, "x", false, live_accent, palette, 18.0, scale, false)
+                    .clicked()
+                {
+                    saving = false;
+                }
+            } else {
+                let save_btn_w = 44.0 * scale;
+                let cb_w = (inner_w - save_btn_w - 4.0 * scale).max(76.0 * scale);
+                let factory = fx_factory_presets(slot.kind);
+                let mut to_delete: Option<String> = None;
+
+                let cb = egui::ComboBox::from_id_salt(("fx_pre_cb", slot.id))
+                    .selected_text(
+                        egui::RichText::new(cur_lbl.clone())
+                            .font(font_micro(scale))
+                            .color(palette.text_secondary),
+                    )
+                    .width(cb_w)
+                    .height(220.0 * scale)
+                    .show_ui(ui, |ui| {
+                        ui.label(
+                            egui::RichText::new(tr_ctx(ui.ctx(), "FACTORY", "FÁBRICA"))
+                                .font(font_micro(scale))
+                                .color(palette.text_muted),
+                        );
+                        for fp in factory {
+                            if ui
+                                .selectable_label(
+                                    cur_lbl == fp.name,
+                                    egui::RichText::new(fp.name)
+                                        .font(font_micro(scale))
+                                        .color(palette.text_primary),
+                                )
+                                .clicked()
+                            {
+                                slot.params = (fp.build)();
+                                slot.mix = fp.mix;
+                                cur_lbl = fp.name.to_string();
+                                changed = true;
+                            }
+                        }
+                        if !user_presets.is_empty() {
+                            ui.add_space(4.0 * scale);
+                            ui.label(
+                                egui::RichText::new(tr_ctx(ui.ctx(), "USER", "USUARIO"))
+                                    .font(font_micro(scale))
+                                    .color(accent_color(live_accent, 255)),
+                            );
+                            for up in &user_presets {
+                                ui.horizontal(|ui| {
+                                    if ui
+                                        .selectable_label(
+                                            cur_lbl == up.name,
+                                            egui::RichText::new(&up.name)
+                                                .font(font_micro(scale))
+                                                .color(palette.text_primary),
+                                        )
+                                        .clicked()
+                                    {
+                                        slot.params = up.params.clone();
+                                        slot.mix = up.mix;
+                                        cur_lbl = up.name.clone();
+                                        changed = true;
+                                    }
+                                    if ui
+                                        .add(
+                                            egui::Button::new(
+                                                egui::RichText::new("x")
+                                                    .font(font_micro(scale))
+                                                    .color(palette.text_muted),
+                                            )
+                                            .frame(false),
+                                        )
+                                        .clicked()
+                                    {
+                                        to_delete = Some(up.name.clone());
+                                    }
+                                });
+                            }
+                        }
+                    });
+                if cb.response.hovered() {
+                    set_hover_hint(ui.ctx(), "FX PRESETS", "Load factory or saved user presets for this effect");
+                }
+
+                if let Some(del_name) = to_delete {
+                    delete_fx_user_preset(slot.kind, &del_name);
+                    user_presets.retain(|p| p.name != del_name);
+                    ui.data_mut(|d| {
+                        d.insert_temp(cache_key, user_presets.clone());
+                        d.insert_temp(dirty_key, true);
+                    });
+                }
+
+                let sb = ofv_pill_button(ui, dither_surface, tr_ctx(ui.ctx(), "SAVE", "GUARDAR"), false, live_accent, palette, 18.0, scale, false);
+                if sb.hovered() {
+                    set_hover_hint(
+                        ui.ctx(),
+                        tr_ctx(ui.ctx(), "SAVE FX", "GUARDAR FX"),
+                        tr_ctx(
+                            ui.ctx(),
+                            "Save this card's current settings as a user preset",
+                            "Guarda este ajuste como preset de usuario",
+                        ),
+                    );
+                }
+                if sb.clicked() {
+                    saving = true;
+                    save_name.clear();
+                }
+            }
+        },
+    );
+
+    ui.data_mut(|d| {
+        d.insert_temp(saving_key, saving);
+        d.insert_temp(name_key, save_name);
+        d.insert_temp(label_key, cur_lbl);
+    });
+    changed
+}
+
+/// Renders the unlimited horizontal scroll rack of borderless Bayer-feathered FX cards.
+#[allow(clippy::too_many_arguments)]
+pub fn draw_fx_card_rack(
+    ui: &mut egui::Ui,
+    rack_bridge: &RackBridge,
+    fx_rack_json: &std::sync::Mutex<String>,
+    telemetry: &UiTelemetry,
+    dither_surface: &mut DitherSurfacePainter,
+    rack_height: f32,
+    fallback_accent: [f32; 3],
+    palette: &ThemePalette,
+    scale: f32,
+) {
+    rack_bridge.drain_garbage();
+
+    let mut slots = rack_bridge.snapshot_ui_slots();
+    let drag_id_key = egui::Id::new("ofv_fx_drag_slot_id");
+    let picker_open_key = egui::Id::new("ofv_fx_picker_open");
+
+    let mut dragging_slot_id: Option<u64> = ui.data(|d| d.get_temp::<u64>(drag_id_key));
+    let mut picker_open: bool = ui.data(|d| d.get_temp(picker_open_key).unwrap_or(false));
+
+    let mut dirty_persist = false;
+    let mut pending_remove: Option<u64> = None;
+    let mut pending_add: Option<FxKind> = None;
+    let mut pending_move: Option<(usize, usize)> = None;
+    let mut updated_slots: Vec<FxSlotConfig> = Vec::new();
+
+    ui.spacing_mut().item_spacing.y = 0.0;
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 8.0 * scale;
+        let lbl = if slots.is_empty() {
+            tr_ctx(ui.ctx(), "FX CHAIN · 0 EFFECTS", "CADENA FX · 0 EFECTOS").to_string()
+        } else if slots.len() == 1 {
+            tr_ctx(ui.ctx(), "FX CHAIN · 1 EFFECT", "CADENA FX · 1 EFECTO").to_string()
+        } else {
+            format!(
+                "{} · {} {}",
+                tr_ctx(ui.ctx(), "FX CHAIN", "CADENA FX"),
+                slots.len(),
+                tr_ctx(ui.ctx(), "EFFECTS", "EFECTOS")
+            )
+        };
+        ui.label(
+            egui::RichText::new(lbl)
+                .font(font_section(scale))
+                .color(accent_color(fallback_accent, 255)),
+        );
+        let hint = if slots.is_empty() {
+            tr_ctx(
+                ui.ctx(),
+                "Click + to add effects to the serial chain",
+                "Pulsa + para añadir efectos a la cadena",
+            )
+        } else {
+            tr_ctx(
+                ui.ctx(),
+                "Drag 4-dot grip to reorder · Scroll wheel to pan · Mix controls color",
+                "Arrastra los 4 cuadritos para reordenar · Rueda para desplazar · Mix controla el color",
+            )
+        };
+        ui.label(
+            egui::RichText::new(hint)
+                .font(font_micro(scale))
+                .color(palette.text_muted),
+        );
+    });
+    ui.add_space(6.0 * scale);
+
+    let scroll_h = (rack_height - 24.0 * scale).max(240.0 * scale);
+    let mut card_rects: Vec<Rect> = Vec::with_capacity(slots.len());
+    let feather_cell = 1.25 * scale;
+
+    let scroll_out = egui::ScrollArea::horizontal()
+        .id_salt("ofv_fx_card_scroll")
+        .drag_to_scroll(false)
+        .auto_shrink([false, false])
+        .max_height(scroll_h)
+        .show(ui, |ui| {
+            let wheel_y = ui.input(|i| i.smooth_scroll_delta.y);
+            if wheel_y.abs() > 0.5 && ui.rect_contains_pointer(ui.max_rect()) {
+                ui.scroll_with_delta(egui::vec2(wheel_y * 1.35, 0.0));
+            }
+
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 12.0 * scale;
+                let card_h = (scroll_h - 10.0 * scale).max(250.0 * scale);
+                let num_slots = slots.len();
+
+                for (idx, slot) in slots.iter_mut().enumerate() {
+                    let cw = card_width(slot.kind, scale);
+                    let full_accent = accent_for_theme(slot.kind.accent_rgb(), palette.is_dark);
+                    let is_dragged = dragging_slot_id == Some(slot.id);
+                    let act = telemetry.load_slot_level(idx);
+
+                    let spawn_t = ui.ctx().animate_bool_with_time(
+                        egui::Id::new(("fx_spawn", slot.id)),
+                        true,
+                        anim_time(ui.ctx(), 0.22),
+                    );
+                    let on_t = ui.ctx().animate_bool_with_time(
+                        egui::Id::new(("fx_on", slot.id)),
+                        slot.enabled,
+                        anim_time(ui.ctx(), 0.15),
+                    );
+
+                    let raw_color_mix = if slot.enabled {
+                        slot.mix.clamp(0.0, 1.0)
+                    } else {
+                        0.0
+                    };
+                    let color_mix = ui.ctx().animate_value_with_time(
+                        egui::Id::new(("fx_cmix", slot.id)),
+                        raw_color_mix,
+                        anim_time(ui.ctx(), 0.16),
+                    );
+                    let live_accent = desaturate_accent(full_accent, color_mix, palette.is_dark);
+
+                    let (outer_rect, _card_resp) = ui.allocate_exact_size(
+                        egui::vec2(cw * (0.4 + 0.6 * spawn_t), card_h),
+                        Sense::hover(),
+                    );
+                    card_rects.push(outer_rect);
+
+                    if is_dragged {
+                        ui.ctx().set_cursor_icon(CursorIcon::Grabbing);
+                    }
+
+                    let alpha_scale = if is_dragged { 0.52 } else { 1.0 };
+                    let fill = Color32::from_rgba_unmultiplied(
+                        palette.card_bg.r(),
+                        palette.card_bg.g(),
+                        palette.card_bg.b(),
+                        (palette.card_bg.a() as f32 * alpha_scale * spawn_t) as u8,
+                    );
+                    let painter = ui.painter_at(outer_rect);
+                    dither_surface.paint_surface(ui.ctx(), &painter, outer_rect, fill, feather_cell);
+
+                    let bar_alpha = ((58.0 + color_mix * 170.0 + act * 27.0) * alpha_scale)
+                        .min(255.0) as u8;
+                    let inset = 14.0 * scale;
+                    painter.rect_filled(
+                        Rect::from_min_size(
+                            egui::pos2(outer_rect.min.x + inset, outer_rect.min.y + 4.0 * scale),
+                            egui::vec2((outer_rect.width() - inset * 2.0).max(8.0), 2.5 * scale),
+                        ),
+                        scale,
+                        accent_color(live_accent, bar_alpha),
+                    );
+
+                    if idx + 1 < num_slots {
+                        let ax = outer_rect.max.x + 6.0 * scale;
+                        let ay = outer_rect.center().y;
+                        let d = 3.5 * scale;
+                        let fp = ui.painter();
+                        fp.line_segment(
+                            [egui::pos2(ax - d * 0.5, ay - d), egui::pos2(ax + d * 0.6, ay)],
+                            egui::Stroke::new(1.2 * scale, palette.text_muted),
+                        );
+                        fp.line_segment(
+                            [egui::pos2(ax + d * 0.6, ay), egui::pos2(ax - d * 0.5, ay + d)],
+                            egui::Stroke::new(1.2 * scale, palette.text_muted),
+                        );
+                    }
+
+                    let inner_rect = Rect::from_min_max(
+                        egui::pos2(outer_rect.min.x + 14.0 * scale, outer_rect.min.y + 12.0 * scale),
+                        egui::pos2(outer_rect.max.x - 14.0 * scale, outer_rect.max.y - 12.0 * scale),
+                    );
+                    let mut card_ui = ui.new_child(
+                        egui::UiBuilder::new()
+                            .max_rect(inner_rect)
+                            .layout(egui::Layout::top_down(egui::Align::LEFT)),
+                    );
+                    card_ui.spacing_mut().item_spacing.y = 0.0;
+
+                    let mut slot_changed = false;
+
+                    // 1. CARD HEADER (18*s) — drag ONLY from the dedicated 4-square grip handle
+                    let hdr_w = inner_rect.width();
+                    card_ui.allocate_ui_with_layout(
+                        egui::vec2(hdr_w, 18.0 * scale),
+                        egui::Layout::left_to_right(egui::Align::Center),
+                        |ui| {
+                            ui.spacing_mut().item_spacing.x = 5.0 * scale;
+                            let (led_rect, led_resp) = ui.allocate_exact_size(
+                                egui::vec2(10.0 * scale, 18.0 * scale),
+                                Sense::click(),
+                            );
+                            if led_resp.hovered() {
+                                set_hover_hint(ui.ctx(), "BYPASS", "Toggle this effect card on or off");
+                            }
+                            if led_resp.clicked() {
+                                slot.enabled = !slot.enabled;
+                                slot_changed = true;
+                            }
+                            ui.painter().rect_filled(
+                                Rect::from_center_size(
+                                    led_rect.center(),
+                                    egui::vec2(7.5 * scale, 7.5 * scale),
+                                ),
+                                1.5 * scale,
+                                lerp_color(
+                                    palette.border_strong,
+                                    accent_color(live_accent, 255),
+                                    on_t,
+                                ),
+                            );
+
+                            // Dedicated 4-dot drag grip handle (ONLY draggable target on the card)
+                            let (grip_rect, grip_resp) = ui.allocate_exact_size(
+                                egui::vec2(18.0 * scale, 18.0 * scale),
+                                Sense::drag(),
+                            );
+                            if grip_resp.hovered() && dragging_slot_id.is_none() {
+                                ui.ctx().set_cursor_icon(CursorIcon::Grab);
+                                set_hover_hint(
+                                    ui.ctx(),
+                                    "REORDER FX",
+                                    "Drag this 4-dot grip left or right to reorder the FX chain",
+                                );
+                            }
+                            if grip_resp.drag_started()
+                                || (grip_resp.dragged() && dragging_slot_id.is_none())
+                            {
+                                dragging_slot_id = Some(slot.id);
+                                ui.data_mut(|d| d.insert_temp::<u64>(drag_id_key, slot.id));
+                            }
+                            if is_dragged || grip_resp.dragged() {
+                                ui.ctx().set_cursor_icon(CursorIcon::Grabbing);
+                            }
+
+                            let gp = ui.painter_at(grip_rect);
+                            let g_ht = ui.ctx().animate_bool_with_time(
+                                egui::Id::new(("fx_grip_h", slot.id)),
+                                grip_resp.hovered() || is_dragged,
+                                0.1,
+                            );
+                            if g_ht > 0.02 {
+                                gp.rect_filled(
+                                    grip_rect,
+                                    2.5 * scale,
+                                    lerp_color(palette.well_fill, palette.bg_elevated, g_ht),
+                                );
+                            }
+                            let grip_col = lerp_color(
+                                palette.text_muted,
+                                accent_color(live_accent, 255),
+                                g_ht,
+                            );
+                            let sq = (2.6 * scale).round().max(2.0);
+                            for gr in 0..2 {
+                                for gc in 0..2 {
+                                    gp.rect_filled(
+                                        Rect::from_center_size(
+                                            egui::pos2(
+                                                grip_rect.center().x + (gc as f32 - 0.5) * 5.0 * scale,
+                                                grip_rect.center().y + (gr as f32 - 0.5) * 5.0 * scale,
+                                            ),
+                                            egui::vec2(sq, sq),
+                                        ),
+                                        0.0,
+                                        grip_col,
+                                    );
+                                }
+                            }
+
+                            ui.label(
+                                egui::RichText::new(slot.kind.display_name())
+                                    .font(font_control(scale))
+                                    .color(if slot.enabled && slot.mix > 0.01 {
+                                        palette.text_primary
+                                    } else {
+                                        palette.text_muted
+                                    }),
+                            );
+
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                ui.spacing_mut().item_spacing.x = 4.0 * scale;
+                                let (xrect, xresp) = ui.allocate_exact_size(
+                                    egui::vec2(16.0 * scale, 18.0 * scale),
+                                    Sense::click(),
+                                );
+                                if xresp.hovered() {
+                                    set_hover_hint(ui.ctx(), "REMOVE FX", "Remove this effect card from the chain");
+                                }
+                                let xh = ui
+                                    .ctx()
+                                    .animate_bool_with_time(xresp.id.with("h"), xresp.hovered(), 0.1);
+                                ui.painter().text(
+                                    xrect.center(),
+                                    egui::Align2::CENTER_CENTER,
+                                    "x",
+                                    font_control(scale),
+                                    lerp_color(palette.text_muted, palette.text_primary, xh),
+                                );
+                                if xresp.clicked() {
+                                    pending_remove = Some(slot.id);
+                                }
+                                slot_changed |= ofv_card_mix_control(
+                                    ui,
+                                    egui::Id::new(("fx_mix", slot.id)),
+                                    &mut slot.mix,
+                                    live_accent,
+                                    palette,
+                                    scale,
+                                );
+                            });
+                        },
+                    );
+                    card_ui.add_space(4.0 * scale);
+
+                    // 2. PER-FX PRESET + USER SAVE BAR (20*s)
+                    let inner_w = inner_rect.width();
+                    slot_changed |= draw_fx_preset_bar(
+                        &mut card_ui,
+                        dither_surface,
+                        slot,
+                        live_accent,
+                        palette,
+                        inner_w,
+                        scale,
+                    );
+                    card_ui.add_space(4.0 * scale);
+
+                    // 3. CARD BODY
+                    let id_base = egui::Id::new(("fx_card_body", slot.id));
+                    match &mut slot.params {
+                        FxSlotParams::Databend(p) => {
+                            let phase = telemetry.paint_col_phase.load(Ordering::Relaxed);
+                            if ofv_spectral_paint_canvas(
+                                &mut card_ui,
+                                dither_surface,
+                                id_base.with("paint"),
+                                &mut p.paint_grid,
+                                phase,
+                                live_accent,
+                                palette,
+                                egui::vec2(inner_w, 42.0 * scale),
+                                scale,
+                            ) {
+                                slot_changed = true;
+                            }
+                            card_ui.add_space(4.0 * scale);
+                            let kgap = ((inner_w - 4.0 * KNOB_SLOT_W * scale) / 3.0).max(2.0 * scale);
+                            card_ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = kgap;
+                                slot_changed |= ofv_float_knob(ui, dither_surface, id_base.with("pamt"), &mut p.paint_amt, 0.0, 1.0, 0.72, "Paint", "Blend of the 12-band tempo-swept spectral paint matrix", fmt_pct, live_accent, palette, scale);
+                                slot_changed |= ofv_float_knob(ui, dither_surface, id_base.with("tel"), &mut p.telecom_amt, 0.0, 1.0, 0.25, "Tel", "Band-limited telephone/radio codec coloration", fmt_pct, live_accent, palette, scale);
+                                slot_changed |= ofv_float_knob(ui, dither_surface, id_base.with("loss"), &mut p.telecom_loss, 0.0, 1.0, 0.10, "Loss", "Random packet dropout glitches inside the telecom stage", fmt_pct, live_accent, palette, scale);
+                                slot_changed |= ofv_float_knob(ui, dither_surface, id_base.with("dec"), &mut p.decimate, 0.0, 1.0, 0.18, "Dec", "Sample-rate decimation for crisp aliasing grit", fmt_pct, live_accent, palette, scale);
+                            });
+                            card_ui.add_space(3.0 * scale);
+                            card_ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = kgap;
+                                slot_changed |= ofv_float_knob(ui, dither_surface, id_base.with("bc"), &mut p.bitcrush, 0.0, 1.0, 0.18, "Crush", "Bit-depth quantization for raw digital crunch", fmt_pct, live_accent, palette, scale);
+                                slot_changed |= ofv_float_knob(ui, dither_surface, id_base.with("fut"), &mut p.futility, 0.0, 1.0, 0.14, "Futil", "Dynamic envelope-driven bitcrush collapse", fmt_pct, live_accent, palette, scale);
+                                slot_changed |= ofv_float_knob(ui, dither_surface, id_base.with("rot"), &mut p.bitrot, 0.0, 1.0, 0.12, "Rot", "Random buffer skips & corrupted cassette dropouts", fmt_pct, live_accent, palette, scale);
+                                slot_changed |= ofv_float_knob(ui, dither_surface, id_base.with("pit"), &mut p.pitch_st, -12.0, 12.0, 0.0, "Pitch", "Shift pitch inside Databend in semitones", fmt_st, live_accent, palette, scale);
+                            });
+                        }
+                        FxSlotParams::Furnace(p) => {
+                            let lvl = telemetry.furnace_in_level.load(Ordering::Relaxed);
+                            ofv_furnace_curve_preview(
+                                &mut card_ui,
+                                dither_surface,
+                                p.mode,
+                                p.drive,
+                                p.bias,
+                                lvl,
+                                live_accent,
+                                palette,
+                                egui::vec2(inner_w, 66.0 * scale),
+                                scale,
+                            );
+                            card_ui.add_space(10.0 * scale);
+                            card_ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 6.0 * scale;
+                                slot_changed |= ofv_raw_enum_combo::<FurnaceMode>(ui, id_base.with("fm"), &mut p.mode, 114.0, "MODE", "Select waveshaping algorithm (tube, tape, fuzz, fold, warp)", live_accent, palette, scale);
+                                slot_changed |= ofv_raw_enum_combo::<FurnaceBand>(ui, id_base.with("fb"), &mut p.band, 74.0, "BAND", "Target full signal, lows, mids, or highs for saturation", live_accent, palette, scale);
+                            });
+                            card_ui.add_space(14.0 * scale);
+                            let kgap = ((inner_w - 3.0 * KNOB_SLOT_W * scale) / 2.0).max(4.0 * scale);
+                            card_ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = kgap;
+                                slot_changed |= ofv_float_knob(ui, dither_surface, id_base.with("drv"), &mut p.drive, 0.0, 1.0, 0.42, "Drive", "Push input level into the waveshaper for richer harmonics", fmt_pct, live_accent, palette, scale);
+                                slot_changed |= ofv_float_knob(ui, dither_surface, id_base.with("bias"), &mut p.bias, -1.0, 1.0, 0.0, "Bias", "Asymmetric DC offset adding even-order tube harmonics", fmt_spct, live_accent, palette, scale);
+                                slot_changed |= ofv_float_knob(ui, dither_surface, id_base.with("ffbk"), &mut p.feedback, 0.0, 0.72, 0.0, "Fdbk", "Resonant distortion feedback loop for aggressive growl", fmt_pct, live_accent, palette, scale);
+                            });
+                        }
+                        FxSlotParams::Shaper(p) => {
+                            let phase = telemetry.shaper_phase.load(Ordering::Relaxed);
+                            if ofv_shaper_curve_editor(
+                                &mut card_ui,
+                                &mut p.curve,
+                                phase,
+                                live_accent,
+                                palette,
+                                egui::vec2(inner_w, 52.0 * scale),
+                                scale,
+                            ) {
+                                slot_changed = true;
+                            }
+                            card_ui.add_space(8.0 * scale);
+                            card_ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 4.0 * scale;
+                                slot_changed |= ofv_raw_enum_combo::<ShaperRate>(ui, id_base.with("sr"), &mut p.rate, 56.0, "RATE", "Tempo-synced loop length (use 1/2 or 1 Bar for Half-Time)", live_accent, palette, scale);
+                                slot_changed |= ofv_raw_enum_combo::<ShaperTarget>(ui, id_base.with("st"), &mut p.target, 88.0, "MODE", "Vol, Half-Time, Time Warp, Reverse, Tape Stop, LP/HP/BP Filter, Pan, Width, or V+F", live_accent, palette, scale);
+                                slot_changed |= ofv_raw_enum_combo::<FurnaceBand>(ui, id_base.with("sb"), &mut p.band, 60.0, "BAND", "Apply Shaper to Full signal, Highs, Mids, or Lows only", live_accent, palette, scale);
+                            });
+                            card_ui.add_space(10.0 * scale);
+                            let (extra_lbl, extra_hint) = match p.target {
+                                ShaperTarget::Filter
+                                | ShaperTarget::FilterHp
+                                | ShaperTarget::FilterBp
+                                | ShaperTarget::VolFilter => (
+                                    "Res",
+                                    "Filter resonance emphasizing the cutoff frequency sweep",
+                                ),
+                                ShaperTarget::TapeStop => (
+                                    "Shape",
+                                    "Tape deceleration curve curvature (gentle to abrupt stop)",
+                                ),
+                                ShaperTarget::HalfTime
+                                | ShaperTarget::TimeWarp
+                                | ShaperTarget::Reverse => (
+                                    "Tone",
+                                    "Tilt EQ darkening or brightening the time-manipulated layer",
+                                ),
+                                _ => ("Tone", "Subtle tilt EQ coloration on the shaped signal"),
+                            };
+                            let kgap = ((inner_w - 3.0 * KNOB_SLOT_W * scale) / 2.0).max(4.0 * scale);
+                            card_ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = kgap;
+                                slot_changed |= ofv_float_knob(ui, dither_surface, id_base.with("sdp"), &mut p.depth, 0.0, 1.0, 0.72, "Depth", "Intensity / wet mix of the Shaper mode", fmt_pct, live_accent, palette, scale);
+                                slot_changed |= ofv_float_knob(ui, dither_surface, id_base.with("ssm"), &mut p.smooth, 0.0, 1.0, 0.22, "Smooth", "Curve smoothing and Half-Time / Reverse crossfade length", fmt_pct, live_accent, palette, scale);
+                                slot_changed |= ofv_float_knob(ui, dither_surface, id_base.with("srt"), &mut p.res_tone, 0.0, 1.0, 0.25, extra_lbl, extra_hint, fmt_pct, live_accent, palette, scale);
+                            });
+                        }
+                        FxSlotParams::Reverb(p) => {
+                            card_ui.add_space(18.0 * scale);
+                            let kgap = ((inner_w - 3.0 * KNOB_SLOT_W * scale) / 2.0).max(4.0 * scale);
+                            card_ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = kgap;
+                                slot_changed |= ofv_float_knob(ui, dither_surface, id_base.with("rsz"), &mut p.size, 0.1, 1.0, 0.68, "Size", "Virtual room scale of the 8-line FDN reverb", fmt_pct, live_accent, palette, scale);
+                                slot_changed |= ofv_float_knob(ui, dither_surface, id_base.with("rdc"), &mut p.decay, 0.1, 1.0, 0.62, "Decay", "Length of the reverberant tail", fmt_pct, live_accent, palette, scale);
+                                slot_changed |= ofv_float_knob(ui, dither_surface, id_base.with("rdm"), &mut p.damp, 0.0, 1.0, 0.42, "Damp", "High-frequency absorption inside the reverb tank", fmt_pct, live_accent, palette, scale);
+                            });
+                            card_ui.add_space(16.0 * scale);
+                            card_ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = kgap;
+                                slot_changed |= ofv_float_knob(ui, dither_surface, id_base.with("rsh"), &mut p.shimmer, 0.0, 1.0, 0.22, "Shim", "Blend crystalline pitch-shifted shimmer into the tail", fmt_pct, live_accent, palette, scale);
+                                slot_changed |= ofv_float_knob(ui, dither_surface, id_base.with("rmd"), &mut p.modulation, 0.0, 1.0, 0.35, "Mod", "Chorus-like delay-line modulation to avoid metallic ring", fmt_pct, live_accent, palette, scale);
+                                slot_changed |= ofv_float_knob(ui, dither_surface, id_base.with("rpr"), &mut p.predelay_ms, 0.0, 120.0, 18.0, "Pre", "Delay before reverb onset to preserve dry transient clarity", fmt_ms, live_accent, palette, scale);
+                            });
+                        }
+                        FxSlotParams::Delay(p) => {
+                            card_ui.add_space(4.0 * scale);
+                            card_ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 6.0 * scale;
+                                ui.label(
+                                    egui::RichText::new("SYNC")
+                                        .font(font_micro(scale))
+                                        .color(palette.text_muted),
+                                );
+                                slot_changed |= ofv_raw_enum_combo::<SyncDiv>(ui, id_base.with("ds"), &mut p.sync, 112.0, "SYNC", "Lock delay time to host BPM division or use free ms", live_accent, palette, scale);
+                            });
+                            card_ui.add_space(12.0 * scale);
+                            let kgap = ((inner_w - 3.0 * KNOB_SLOT_W * scale) / 2.0).max(4.0 * scale);
+                            card_ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = kgap;
+                                slot_changed |= ofv_float_knob(ui, dither_surface, id_base.with("dtm"), &mut p.time_ms, 20.0, 1200.0, 375.0, "Time", "Free delay time in milliseconds (when Sync is Free)", fmt_ms, live_accent, palette, scale);
+                                slot_changed |= ofv_float_knob(ui, dither_surface, id_base.with("dfb"), &mut p.feedback, 0.0, 0.94, 0.48, "Fdbk", "Amount of delayed signal fed back for more repeats", fmt_pct, live_accent, palette, scale);
+                                slot_changed |= ofv_float_knob(ui, dither_surface, id_base.with("dpp"), &mut p.pingpong, 0.0, 1.0, 0.65, "P-P", "Cross-feed echoes alternately between Left and Right", fmt_pct, live_accent, palette, scale);
+                            });
+                            card_ui.add_space(12.0 * scale);
+                            card_ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = kgap;
+                                slot_changed |= ofv_float_knob(ui, dither_surface, id_base.with("ddm"), &mut p.damp, 0.0, 1.0, 0.38, "Damp", "Darken successive echoes with a warm low-pass filter", fmt_pct, live_accent, palette, scale);
+                                slot_changed |= ofv_float_knob(ui, dither_surface, id_base.with("dww"), &mut p.wow, 0.0, 1.0, 0.25, "Wow", "Analog tape pitch wobble applied to echoes", fmt_pct, live_accent, palette, scale);
+                                slot_changed |= ofv_float_knob(ui, dither_surface, id_base.with("ddk"), &mut p.duck, 0.0, 1.0, 0.20, "Duck", "Automatically lower echoes while dry audio plays", fmt_pct, live_accent, palette, scale);
+                            });
+                        }
+                        FxSlotParams::GrainDelay(p) => {
+                            card_ui.add_space(4.0 * scale);
+                            card_ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 6.0 * scale;
+                                ui.label(
+                                    egui::RichText::new("SYNC")
+                                        .font(font_micro(scale))
+                                        .color(palette.text_muted),
+                                );
+                                slot_changed |= ofv_raw_enum_combo::<SyncDiv>(ui, id_base.with("gds"), &mut p.sync, 112.0, "SYNC", "Lock grain delay time to host tempo division", live_accent, palette, scale);
+                            });
+                            card_ui.add_space(12.0 * scale);
+                            let kgap = ((inner_w - 3.0 * KNOB_SLOT_W * scale) / 2.0).max(4.0 * scale);
+                            card_ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = kgap;
+                                slot_changed |= ofv_float_knob(ui, dither_surface, id_base.with("gdt"), &mut p.time_ms, 20.0, 1000.0, 260.0, "Time", "Base delay offset in milliseconds for grain echoes", fmt_ms, live_accent, palette, scale);
+                                slot_changed |= ofv_float_knob(ui, dither_surface, id_base.with("gdz"), &mut p.size_ms, 15.0, 280.0, 90.0, "Size", "Duration of each delayed grain slice", fmt_ms, live_accent, palette, scale);
+                                slot_changed |= ofv_float_knob(ui, dither_surface, id_base.with("gdp"), &mut p.pitch, -24.0, 24.0, 12.0, "Pitch", "Transpose delayed grains in semitones", fmt_st, live_accent, palette, scale);
+                            });
+                            card_ui.add_space(12.0 * scale);
+                            card_ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = kgap;
+                                slot_changed |= ofv_float_knob(ui, dither_surface, id_base.with("gdf"), &mut p.feedback, 0.0, 0.86, 0.36, "Fdbk", "Recycle pitched grains back into the delay buffer", fmt_pct, live_accent, palette, scale);
+                                slot_changed |= ofv_float_knob(ui, dither_surface, id_base.with("gsc"), &mut p.scatter, 0.0, 1.0, 0.55, "Scat", "Randomize grain timing scatter for lush diffusion", fmt_pct, live_accent, palette, scale);
+                                slot_changed |= ofv_float_knob(ui, dither_surface, id_base.with("grv"), &mut p.reverse, 0.0, 1.0, 0.25, "Rev", "Chance each delayed grain plays backwards", fmt_pct, live_accent, palette, scale);
+                            });
+                        }
+                        FxSlotParams::ModSpace(p) => {
+                            card_ui.add_space(4.0 * scale);
+                            card_ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 6.0 * scale;
+                                ui.label(
+                                    egui::RichText::new("MODE")
+                                        .font(font_micro(scale))
+                                        .color(palette.text_muted),
+                                );
+                                slot_changed |= ofv_raw_enum_combo::<ModMode>(ui, id_base.with("mm"), &mut p.mode, 122.0, "MODE", "Choose Chorus, Ensemble, Flanger, Phaser, or Haas Wide", live_accent, palette, scale);
+                            });
+                            card_ui.add_space(12.0 * scale);
+                            let kgap = ((inner_w - 3.0 * KNOB_SLOT_W * scale) / 2.0).max(4.0 * scale);
+                            card_ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = kgap;
+                                slot_changed |= ofv_float_knob(ui, dither_surface, id_base.with("mr"), &mut p.rate, 0.05, 8.0, 0.75, "Rate", "LFO modulation speed in Hz", fmt_hz, live_accent, palette, scale);
+                                slot_changed |= ofv_float_knob(ui, dither_surface, id_base.with("md"), &mut p.depth, 0.0, 1.0, 0.52, "Depth", "Sweep range of the modulation effect", fmt_pct, live_accent, palette, scale);
+                                slot_changed |= ofv_float_knob(ui, dither_surface, id_base.with("mf"), &mut p.feedback, 0.0, 0.85, 0.28, "Fdbk", "Resonance feedback for jet flanging & deep phasing", fmt_pct, live_accent, palette, scale);
+                            });
+                            card_ui.add_space(12.0 * scale);
+                            let side_pad = ((inner_w - 2.0 * KNOB_SLOT_W * scale - 22.0 * scale) * 0.5).max(0.0);
+                            card_ui.horizontal(|ui| {
+                                ui.add_space(side_pad);
+                                ui.spacing_mut().item_spacing.x = 22.0 * scale;
+                                slot_changed |= ofv_float_knob(ui, dither_surface, id_base.with("mt"), &mut p.tone, -1.0, 1.0, 0.08, "Tone", "Tilt EQ shaping the brightness of the modulated signal", fmt_spct, live_accent, palette, scale);
+                                slot_changed |= ofv_float_knob(ui, dither_surface, id_base.with("mw"), &mut p.width, 0.0, 2.0, 1.25, "Width", "Mid/side stereo spread multiplier", fmt_pct, live_accent, palette, scale);
+                            });
+                        }
+                    }
+
+                    if slot_changed {
+                        updated_slots.push(slot.clone());
+                        dirty_persist = true;
+                    }
+                }
+
+                // ===== TRAILING `+ ADD FX` FEATHERED CARD (smooth animated expand/collapse) =====
+                let target_add_w = (if picker_open {
+                    174.0
+                } else if slots.is_empty() {
+                    160.0
+                } else {
+                    84.0
+                }) * scale;
+                let add_w = ui.ctx().animate_value_with_time(
+                    egui::Id::new("fx_add_w"),
+                    target_add_w,
+                    anim_time(ui.ctx(), 0.18),
+                );
+                let (add_rect, add_resp) = ui.allocate_exact_size(
+                    egui::vec2(add_w, card_h),
+                    if picker_open {
+                        Sense::hover()
+                    } else {
+                        Sense::click()
+                    },
+                );
+                if add_resp.hovered() && !picker_open {
+                    set_hover_hint(ui.ctx(), "ADD FX", "Append a new effect card to the serial chain");
+                }
+                let ah = ui.ctx().animate_bool_with_time(
+                    egui::Id::new("fx_add_hover"),
+                    add_resp.hovered(),
+                    anim_time(ui.ctx(), 0.12),
+                );
+                let add_fill = lerp_color(palette.surface_fill, palette.bg_elevated, ah * 0.65);
+                let p = ui.painter_at(add_rect);
+                dither_surface.paint_surface(ui.ctx(), &p, add_rect, add_fill, feather_cell);
+
+                if !picker_open {
+                    let plus_col = lerp_color(
+                        palette.text_secondary,
+                        accent_color(fallback_accent, 255),
+                        ah,
+                    );
+                    let c = add_rect.center();
+                    if ah > 0.03 {
+                        paint_square_radial_dither(
+                            &p,
+                            egui::pos2(c.x, c.y - 10.0 * scale),
+                            28.0 * scale,
+                            accent_color(fallback_accent, (ah * 85.0) as u8),
+                            scale,
+                        );
+                    }
+                    let arm = 10.0 * scale;
+                    let stroke = egui::Stroke::new(2.2 * scale, plus_col);
+                    p.line_segment(
+                        [
+                            egui::pos2(c.x - arm, c.y - 10.0 * scale),
+                            egui::pos2(c.x + arm, c.y - 10.0 * scale),
+                        ],
+                        stroke,
+                    );
+                    p.line_segment(
+                        [
+                            egui::pos2(c.x, c.y - 10.0 * scale - arm),
+                            egui::pos2(c.x, c.y - 10.0 * scale + arm),
+                        ],
+                        stroke,
+                    );
+                    p.text(
+                        egui::pos2(c.x, c.y + 18.0 * scale),
+                        egui::Align2::CENTER_CENTER,
+                        tr_ctx(ui.ctx(), "ADD FX", "AÑADIR FX"),
+                        font_control(scale),
+                        lerp_color(palette.text_muted, palette.text_primary, ah),
+                    );
+                    if add_resp.clicked() {
+                        picker_open = true;
+                        ui.data_mut(|d| d.insert_temp(picker_open_key, true));
+                    }
+                } else {
+                    let mut pk_ui = ui.new_child(
+                        egui::UiBuilder::new()
+                            .max_rect(add_rect.shrink2(egui::vec2(14.0 * scale, 12.0 * scale)))
+                            .layout(egui::Layout::top_down(egui::Align::LEFT)),
+                    );
+                    pk_ui.spacing_mut().item_spacing.y = 5.0 * scale;
+                    pk_ui.horizontal(|ui| {
+                        ui.label(
+                            egui::RichText::new(tr_ctx(ui.ctx(), "ADD EFFECT", "AÑADIR EFECTO"))
+                                .font(font_section(scale))
+                                .color(palette.text_primary),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            let (xr, xresp) = ui.allocate_exact_size(
+                                egui::vec2(18.0 * scale, 18.0 * scale),
+                                Sense::click(),
+                            );
+                            ui.painter().text(
+                                xr.center(),
+                                egui::Align2::CENTER_CENTER,
+                                "x",
+                                font_control(scale),
+                                palette.text_secondary,
+                            );
+                            if xresp.clicked() {
+                                picker_open = false;
+                                ui.data_mut(|d| d.insert_temp(picker_open_key, false));
+                            }
+                        });
+                    });
+                    for kind in FxKind::ALL {
+                        let ka = accent_for_theme(kind.accent_rgb(), palette.is_dark);
+                        if ofv_pill_button(
+                            &mut pk_ui,
+                            dither_surface,
+                            kind.display_name(),
+                            false,
+                            ka,
+                            palette,
+                            21.0,
+                            scale,
+                            false,
+                        )
+                        .clicked()
+                        {
+                            pending_add = Some(kind);
+                            picker_open = false;
+                            ui.data_mut(|d| d.insert_temp(picker_open_key, false));
+                        }
+                    }
+                }
+            });
+        });
+
+    if let Some(drag_id) = dragging_slot_id {
+        let from_opt = slots.iter().position(|s| s.id == drag_id);
+        let pointer_pos = ui.input(|i| i.pointer.latest_pos());
+        let pointer_down = ui.input(|i| i.pointer.primary_down());
+        if let (Some(from), Some(pos)) = (from_opt, pointer_pos) {
+            let mut insert_pos = card_rects.len();
+            let mut line_x = card_rects
+                .last()
+                .map(|r| r.max.x + 6.0 * scale)
+                .unwrap_or(scroll_out.inner_rect.min.x);
+            for (i, r) in card_rects.iter().enumerate() {
+                if pos.x < r.center().x {
+                    insert_pos = i;
+                    line_x = r.min.x - 6.0 * scale;
+                    break;
+                }
+            }
+            let anim_line_x = ui.ctx().animate_value_with_time(
+                egui::Id::new("fx_drop_x"),
+                line_x,
+                anim_time(ui.ctx(), 0.07),
+            );
+            let painter = ui.painter();
+            let bar_y0 = scroll_out.inner_rect.min.y + 8.0 * scale;
+            let bar_y1 = scroll_out.inner_rect.max.y - 8.0 * scale;
+            let bar_col = accent_color(fallback_accent, 255);
+            painter.rect_filled(
+                Rect::from_min_max(
+                    egui::pos2(anim_line_x - 1.5 * scale, bar_y0),
+                    egui::pos2(anim_line_x + 1.5 * scale, bar_y1),
+                ),
+                scale,
+                bar_col,
+            );
+            let cap = (5.0 * scale).round().max(4.0);
+            painter.rect_filled(
+                Rect::from_center_size(egui::pos2(anim_line_x, bar_y0), egui::vec2(cap, cap)),
+                0.0,
+                bar_col,
+            );
+            painter.rect_filled(
+                Rect::from_center_size(egui::pos2(anim_line_x, bar_y1), egui::vec2(cap, cap)),
+                0.0,
+                bar_col,
+            );
+
+            // Subtle floating card ghost centered at cursor X for unmistakable feedback
+            let ghost_w = card_rects.get(from).map(|r| r.width()).unwrap_or(218.0 * scale);
+            let gx = pos
+                .x
+                .clamp(scroll_out.inner_rect.min.x + ghost_w * 0.25, scroll_out.inner_rect.max.x - ghost_w * 0.25);
+            let ghost_rect = Rect::from_min_max(
+                egui::pos2(gx - ghost_w * 0.5, bar_y0 + 4.0 * scale),
+                egui::pos2(gx + ghost_w * 0.5, bar_y1 - 4.0 * scale),
+            );
+            dither_surface.paint_surface(
+                ui.ctx(),
+                painter,
+                ghost_rect,
+                accent_color(fallback_accent, 34),
+                (1.5 * scale).round().max(1.0),
+            );
+
+            if !pointer_down {
+                if let Some(to) = compute_reorder_target(from, insert_pos, slots.len()) {
+                    pending_move = Some((from, to));
+                }
+                ui.data_mut(|d| d.remove::<u64>(drag_id_key));
+            }
+        } else if !pointer_down || from_opt.is_none() {
+            ui.data_mut(|d| d.remove::<u64>(drag_id_key));
+        }
+    }
+
+    for s in updated_slots {
+        rack_bridge.update_slot(&s);
+    }
+    if let Some((from, to)) = pending_move {
+        rack_bridge.move_slot(from, to);
+        dirty_persist = true;
+    }
+    if let Some(id) = pending_remove {
+        rack_bridge.remove_slot(id);
+        dirty_persist = true;
+    }
+    if let Some(kind) = pending_add {
+        rack_bridge.add_slot(kind, true);
+        dirty_persist = true;
+    }
+    if dirty_persist {
+        if let Ok(mut j) = fx_rack_json.lock() {
+            *j = rack_bridge.serialize_json();
+        }
+    }
+}

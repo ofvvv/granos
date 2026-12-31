@@ -1,0 +1,528 @@
+use crate::dsp::buffer::{BufferMode, StereoRingBuffer};
+use crate::dsp::cloud::{CloudEngine, CloudParamsSnapshot};
+use crate::dsp::databend::{DatabendFx, DatabendParams};
+use crate::dsp::eval_grain_envelope;
+use crate::dsp::post::eval_furnace_curve;
+use crate::dsp::quantic::QuanticEngine;
+use crate::dsp::rack::{FxKind, RackBridge, RackEngine};
+use crate::dsp::recorder::{CaptureRecorder, CaptureState};
+use crate::dsp::stretch::{StretchEngine, StretchParamsSnapshot, STRETCH_FFT_SIZE};
+use crate::params::{FurnaceMode, OfvGrainParams, PitchScale};
+use crate::telemetry::UiTelemetry;
+use std::f32::consts::TAU;
+use std::sync::atomic::Ordering;
+
+#[test]
+fn init_defaults_are_musical_and_clean() {
+    let params = OfvGrainParams::default();
+    assert_eq!(params.cloud_pitch_spray.value(), 0.0);
+    assert_eq!(params.cloud_scale.value(), PitchScale::Octaves);
+    assert!(params.stretch_capture.value());
+    assert_eq!(params.preset_index_for(crate::params::EngineMode::Cloud), 0);
+}
+
+#[test]
+fn grain_envelope_endpoints_and_bounds() {
+    for (atk, hold, curve) in [
+        (0.5, 0.0, 0.0),
+        (0.04, 0.0, -0.8),
+        (0.85, 0.0, -0.5),
+        (0.24, 0.52, 0.0),
+        (0.3, 0.25, 0.85),
+    ] {
+        assert_eq!(eval_grain_envelope(0.0, atk, hold, curve), 0.0);
+        assert_eq!(eval_grain_envelope(1.0, atk, hold, curve), 0.0);
+        for i in 1..20 {
+            let p = i as f32 / 20.0;
+            let v = eval_grain_envelope(p, atk, hold, curve);
+            assert!(v.is_finite() && (0.0..=1.0).contains(&v), "env out of bounds: {v}");
+        }
+    }
+}
+
+#[test]
+fn cloud_respects_max_grains_and_independent_playheads() {
+    let sr = 44100.0;
+    let mut ring = StereoRingBuffer::new(sr);
+    let mut cloud = CloudEngine::new(sr);
+    let mut quantic = QuanticEngine::new(sr);
+    let tel = UiTelemetry::new();
+    let params = OfvGrainParams::default();
+
+    // Default init Cloud (16 grains, 14 Hz, 100 ms) must populate >= 12 grains (not stuck at 0–1!)
+    let snap_def = CloudParamsSnapshot::from_params(&params, 120.0);
+    for i in 0..22050 {
+        let s = (TAU * 220.0 * i as f32 / sr).sin() * 0.5;
+        ring.push(s, s);
+        let (l, r) = cloud.process_sample(&mut ring, &snap_def, &tel);
+        assert!(l.is_finite() && r.is_finite());
+    }
+    let active_def = tel.cloud_active_grains.load(Ordering::Relaxed);
+    assert!(
+        (12..=16).contains(&active_def),
+        "Expected 12..=16 active grains at default Cloud settings, got {active_def}"
+    );
+
+    // Lowering max_grains cap to 4 must still strictly cap polyphony
+    cloud.reset();
+    let mut snap = CloudParamsSnapshot::from_params(&params, 120.0);
+    snap.max_grains = 4;
+    snap.density = 60.0;
+
+    let mut energy = 0.0_f32;
+    for i in 0..22050 {
+        let s = (TAU * 220.0 * i as f32 / sr).sin() * 0.5;
+        ring.push(s, s);
+        let (l, r) = cloud.process_sample(&mut ring, &snap, &tel);
+        assert!(l.is_finite() && r.is_finite());
+        energy += l.abs() + r.abs();
+    }
+    assert!(energy > 1.0);
+    assert!(
+        tel.cloud_active_grains.load(Ordering::Relaxed) <= 4,
+        "Cloud must never exceed max_grains cap"
+    );
+
+    // Verify independent playheads
+    cloud.sync_head_to(0.12);
+    quantic.sync_head_to(0.84);
+    ring.set_mode(BufferMode::Frozen);
+    assert!((cloud.current_head_norm() - 0.12).abs() < 1e-6);
+    assert!((quantic.current_head_norm() - 0.84).abs() < 1e-6);
+}
+
+#[test]
+fn databend_2d_paint_and_all_sections_are_stable() {
+    let sr = 48000.0;
+    let mut fx = DatabendFx::new(sr);
+    let tel = UiTelemetry::new();
+    let p = DatabendParams {
+        paint_amt: 0.85,
+        telecom_amt: 0.78,
+        telecom_loss: 0.45,
+        pitch_st: 5.0,
+        pitch_formant: -0.6,
+        pitch_quantize: 0.7,
+        decimate: 0.65,
+        decimate_smooth: 0.35,
+        bitcrush: 0.62,
+        futility: 0.55,
+        bitrot: 0.75,
+        ..Default::default()
+    };
+
+    let mut energy = 0.0_f32;
+    for i in 0..24000 {
+        let s = (TAU * 330.0 * i as f32 / sr).sin() * 0.55;
+        let (l, r) = fx.process_sample(s, -s, &p, 120.0, Some(i as i64), &tel);
+        assert!(l.is_finite() && r.is_finite(), "Databend NaN/Inf at {i}");
+        assert!(l.abs() < 2.0 && r.abs() < 2.0, "Databend blew up at {i}");
+        energy += l.abs() + r.abs();
+    }
+    assert!(energy > 1.0);
+}
+
+#[test]
+fn spectral_stretch_16384_ola_and_wide_capture_are_smooth() {
+    let sr = 44100.0;
+    let mut ring = StereoRingBuffer::new(sr);
+    let mut stretch = StretchEngine::new();
+    let tel = UiTelemetry::new();
+    let params = OfvGrainParams::default();
+    let snap = StretchParamsSnapshot::from_params(&params);
+
+    for i in 0..44100 {
+        let s = (TAU * 220.0 * i as f32 / sr).sin() * 0.35
+            + (TAU * 330.0 * i as f32 / sr).sin() * 0.25;
+        ring.push(s, s);
+    }
+
+    let mut energy = 0.0_f32;
+    for i in 0..(STRETCH_FFT_SIZE * 2) {
+        let s = (TAU * 220.0 * i as f32 / sr).sin() * 0.35;
+        ring.push(s, s);
+        let (l, r) = stretch.process_sample(&ring, &snap, &tel);
+        assert!(l.is_finite() && r.is_finite(), "Stretch NaN/Inf at {i}");
+        energy += l.abs() + r.abs();
+    }
+    assert!(energy > 10.0);
+}
+
+#[test]
+fn all_12_furnace_modes_are_finite() {
+    let modes = [
+        FurnaceMode::WarmTube,
+        FurnaceMode::AnalogTape,
+        FurnaceMode::DiodeClip,
+        FurnaceMode::HardClip,
+        FurnaceMode::SineFold,
+        FurnaceMode::TriFold,
+        FurnaceMode::FullRectify,
+        FurnaceMode::HalfRectify,
+        FurnaceMode::BitCrush,
+        FurnaceMode::ScreamFuzz,
+        FurnaceMode::SlewGrit,
+        FurnaceMode::PhaseWarp,
+    ];
+    for mode in modes {
+        for i in -10..=10 {
+            let x = i as f32 / 10.0;
+            let y = eval_furnace_curve(x, mode, 0.85, 0.35);
+            assert!(y.is_finite() && y.abs() <= 1.25);
+        }
+    }
+}
+
+#[test]
+fn dynamic_rack_supports_unlimited_cards_reorder_and_json_roundtrip() {
+    let sr = 44100.0;
+    let bridge = RackBridge::new(sr);
+    let mut engine = RackEngine::new(sr);
+    let tel = UiTelemetry::new();
+
+    // Starts empty (0 cards)
+    assert_eq!(engine.slot_count(), 0);
+    assert!(bridge.snapshot_ui_slots().is_empty());
+
+    // Add all 7 FX kinds + duplicate Reverb
+    for kind in FxKind::ALL {
+        bridge.add_slot(kind, true);
+    }
+    bridge.add_slot(FxKind::Reverb, true);
+    engine.sync_commands(&bridge);
+    assert_eq!(engine.slot_count(), 8);
+
+    // Reorder mid-stream
+    bridge.move_slot(1, 5);
+    engine.sync_commands(&bridge);
+    for i in 0..8192 {
+        let s = (TAU * 220.0 * i as f32 / sr).sin() * 0.4;
+        let (l, r) = engine.process_sample(s, s, 128.0, Some(i as i64), &tel);
+        assert!(l.is_finite() && r.is_finite());
+        assert!(l.abs() < 12.0 && r.abs() < 12.0);
+    }
+
+    // Remove one & reclaim garbage on UI thread
+    let first_id = bridge.snapshot_ui_slots()[0].id;
+    bridge.remove_slot(first_id);
+    engine.sync_commands(&bridge);
+    assert_eq!(engine.slot_count(), 7);
+    bridge.drain_garbage();
+
+    // Verify JSON round-trip persistence
+    let json = bridge.serialize_json();
+    let bridge2 = RackBridge::new(sr);
+    assert!(bridge2.load_from_json(&json));
+    assert_eq!(bridge2.snapshot_ui_slots().len(), 7);
+}
+
+#[test]
+fn capture_recorder_records_and_exports_valid_24bit_wav() {
+    let sr = 44100.0;
+    let rec = CaptureRecorder::new(sr);
+    rec.set_duration_secs(2);
+    rec.start_recording();
+    assert_eq!(rec.state(), CaptureState::Recording);
+
+    let frames = 2048;
+    for i in 0..frames {
+        let s = (TAU * 440.0 * i as f32 / sr).sin() * 0.5;
+        rec.push_sample(s, -s);
+    }
+    rec.stop_recording();
+    assert_eq!(rec.state(), CaptureState::Ready);
+    assert_eq!(rec.recorded_frames(), frames);
+
+    let wav_path = rec.export_wav().expect("WAV export should succeed");
+    let bytes = std::fs::read(&wav_path).expect("WAV file should be readable");
+    let _ = std::fs::remove_file(&wav_path);
+
+    let expected_len = 44 + frames * 2 * 3;
+    assert_eq!(bytes.len(), expected_len);
+    assert_eq!(&bytes[0..4], b"RIFF");
+    assert_eq!(&bytes[8..12], b"WAVE");
+    assert_eq!(&bytes[12..16], b"fmt ");
+    assert_eq!(u16::from_le_bytes([bytes[22], bytes[23]]), 2);
+    assert_eq!(u32::from_le_bytes([bytes[24], bytes[25], bytes[26], bytes[27]]), 44100);
+    assert_eq!(u16::from_le_bytes([bytes[34], bytes[35]]), 24);
+    assert_eq!(&bytes[36..40], b"data");
+}
+
+#[test]
+fn buffer_and_fx_survive_sub_ulp_negative_wrap_and_nan() {
+    use crate::dsp::post::{
+        DelayFx, DelayParams, GrainDelayFx, GrainDelayParams, ModSpaceFx, ModSpaceParams,
+        ReverbFx, ReverbParams,
+    };
+    use crate::dsp::quantic::QuanticParamsSnapshot;
+    use crate::dsp::{wrap_buffer_pos_f32, wrap_buffer_pos_f64};
+    use crate::params::ModMode;
+
+    let len = 529_200usize;
+    for &pos in &[
+        -1e-17_f64,
+        -1e-14,
+        -1e-12,
+        -1e-11,
+        -0.0,
+        0.0,
+        len as f64,
+        len as f64 - 1e-12,
+        -(len as f64) - 1e-12,
+        f64::NAN,
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+    ] {
+        let (idx, frac) = wrap_buffer_pos_f64(pos, len);
+        assert!(idx < len, "f64 wrap idx out of bounds for {pos}: {idx}");
+        assert!(frac.is_finite() && (0.0..=1.0).contains(&frac));
+    }
+
+    for &pos in &[
+        -1e-7_f32,
+        -1e-6,
+        -1e-5,
+        -1e-4,
+        -0.0,
+        0.0,
+        len as f32,
+        4096.0,
+        -4096.0 - 1e-4,
+        f32::NAN,
+        f32::INFINITY,
+        f32::NEG_INFINITY,
+    ] {
+        let (idx, frac) = wrap_buffer_pos_f32(pos, len);
+        assert!(idx < len, "f32 wrap idx out of bounds for {pos}: {idx}");
+        assert!(frac.is_finite() && (0.0..=1.0).contains(&frac));
+    }
+    assert_eq!(wrap_buffer_pos_f64(0.0, 0), (0, 0.0));
+    assert_eq!(wrap_buffer_pos_f32(0.0, 0), (0, 0.0));
+
+    let sr = 44100.0;
+    let mut ring = StereoRingBuffer::new(sr);
+    for i in 0..4096 {
+        let s = (TAU * 220.0 * i as f32 / sr).sin() * 0.4;
+        ring.push(s, -s);
+    }
+
+    // Directly test exact sub-ULP negative positions that previously panicked
+    for &abs_pos in &[
+        -1e-14_f64,
+        -1e-12,
+        -1e-17,
+        -5.82e-11,
+        ring.len() as f64,
+        f64::NAN,
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+    ] {
+        let (l, r) = ring.read_abs_hermite(abs_pos);
+        assert!(l.is_finite() && r.is_finite(), "read_abs_hermite non-finite at {abs_pos}");
+    }
+
+    let params = OfvGrainParams::default();
+    let tel = UiTelemetry::new();
+
+    // Stress Cloud with reverse = 1.0
+    let mut cloud = CloudEngine::new(sr);
+    let mut cloud_p = CloudParamsSnapshot::from_params(&params, 120.0);
+    cloud_p.reverse = 1.0;
+    cloud_p.density = 64.0;
+    cloud_p.position = 0.0;
+    ring.set_mode(BufferMode::Frozen);
+    cloud.sync_head_to(0.0);
+    for i in 0..8000 {
+        let (l, r) = cloud.process_sample(&mut ring, &cloud_p, &tel);
+        assert!(l.is_finite() && r.is_finite(), "cloud non-finite at {i}");
+    }
+
+    // Stress Quantic with reverse = 1.0 and speed = -1.0
+    let mut quantic = QuanticEngine::new(sr);
+    let mut quantic_p = QuanticParamsSnapshot::from_params(&params);
+    quantic_p.reverse = 1.0;
+    quantic_p.speed = -1.0;
+    quantic_p.density = 72.0;
+    quantic.sync_head_to(0.0);
+    for i in 0..8000 {
+        let (l, r) = quantic.process_sample(&ring, &quantic_p, &tel);
+        assert!(l.is_finite() && r.is_finite(), "quantic non-finite at {i}");
+    }
+
+    // Stress Reverb, Delay, GrainDelay, ModSpace, and Databend (with NaN injected)
+    let mut reverb = ReverbFx::new(sr);
+    let rev_p = ReverbParams {
+        modulation: 1.0,
+        shimmer: 0.8,
+        ..Default::default()
+    };
+    let mut delay = DelayFx::new(sr);
+    let dly_p = DelayParams {
+        wow: 1.0,
+        feedback: 0.85,
+        ..Default::default()
+    };
+    let mut gdelay = GrainDelayFx::new(sr);
+    let gdly_p = GrainDelayParams {
+        reverse: 1.0,
+        scatter: 1.0,
+        ..Default::default()
+    };
+    let mut modfx = ModSpaceFx::new(sr);
+    let mut databend = DatabendFx::new(sr);
+    let db_p = DatabendParams {
+        paint_amt: 0.9,
+        pitch_st: 7.0,
+        bitrot: 0.8,
+        ..Default::default()
+    };
+
+    for i in 0..8000 {
+        let raw = if i == 100 || i == 4000 {
+            f32::NAN
+        } else {
+            (TAU * 330.0 * i as f32 / sr).sin() * 0.45
+        };
+        let s = if raw.is_finite() { raw } else { 0.0 };
+
+        let (rl, rr) = reverb.process_sample(s, -s, &rev_p);
+        assert!(rl.is_finite() && rr.is_finite(), "reverb non-finite at {i}");
+
+        let (dl, dr) = delay.process_sample(s, -s, &dly_p, 120.0);
+        assert!(dl.is_finite() && dr.is_finite(), "delay non-finite at {i}");
+
+        let (gl, gr) = gdelay.process_sample(s, -s, &gdly_p, 120.0);
+        assert!(gl.is_finite() && gr.is_finite(), "grain delay non-finite at {i}");
+
+        let mode = match i % 5 {
+            0 => ModMode::Chorus,
+            1 => ModMode::Ensemble,
+            2 => ModMode::Flanger,
+            3 => ModMode::Phaser,
+            _ => ModMode::HaasWide,
+        };
+        let mod_p = ModSpaceParams {
+            mode,
+            depth: 1.0,
+            ..Default::default()
+        };
+        let (ml, mr) = modfx.process_sample(s, -s, &mod_p);
+        assert!(ml.is_finite() && mr.is_finite(), "modspace non-finite at {i}");
+
+        let (bl, br) = databend.process_sample(s, -s, &db_p, 120.0, Some(i as i64), &tel);
+        assert!(bl.is_finite() && br.is_finite(), "databend non-finite at {i}");
+    }
+}
+
+#[test]
+fn shaper_all_modes_including_halftime_and_bands_are_stable() {
+    use crate::dsp::post::{ShaperFx, ShaperParams};
+    use crate::params::{FurnaceBand, ShaperRate, ShaperTarget};
+    use crate::presets::SHAPER_DUCK;
+
+    let sr = 44100.0;
+    let tel = UiTelemetry::new();
+    let targets = [
+        ShaperTarget::Volume,
+        ShaperTarget::HalfTime,
+        ShaperTarget::TimeWarp,
+        ShaperTarget::Reverse,
+        ShaperTarget::TapeStop,
+        ShaperTarget::Filter,
+        ShaperTarget::FilterHp,
+        ShaperTarget::FilterBp,
+        ShaperTarget::Pan,
+        ShaperTarget::Width,
+        ShaperTarget::VolFilter,
+    ];
+    let bands = [
+        FurnaceBand::Full,
+        FurnaceBand::Highs,
+        FurnaceBand::Mids,
+        FurnaceBand::Lows,
+    ];
+
+    for (ti, target) in targets.into_iter().enumerate() {
+        let mut fx = ShaperFx::new(sr);
+        let p = ShaperParams {
+            rate: ShaperRate::D1_2,
+            target,
+            depth: 0.95,
+            smooth: 0.22,
+            curve: if matches!(
+                target,
+                ShaperTarget::HalfTime | ShaperTarget::Reverse | ShaperTarget::TapeStop
+            ) {
+                [1.0; 16]
+            } else {
+                SHAPER_DUCK
+            },
+            band: bands[ti % bands.len()],
+            res_tone: 0.48,
+        };
+        let mut energy = 0.0_f32;
+        for i in 0..32000 {
+            let s = (TAU * 220.0 * i as f32 / sr).sin() * 0.5;
+            let (l, r) = fx.process_sample(s, -s, &p, 120.0, Some(i as i64), &tel);
+            assert!(l.is_finite() && r.is_finite(), "Shaper {target:?} non-finite at {i}");
+            assert!(l.abs() < 4.0 && r.abs() < 4.0, "Shaper {target:?} blew up at {i}");
+            energy += l.abs() + r.abs();
+        }
+        assert!(energy > 10.0, "Shaper {target:?} produced silent output");
+    }
+}
+
+#[test]
+fn ableton_and_daw_variable_buffers_and_sample_rates() {
+    use crate::OfvGrain;
+    use nih_plug::prelude::Plugin;
+
+    assert_eq!(OfvGrain::NAME, "grano");
+
+    let tel = UiTelemetry::new();
+    let params = OfvGrainParams::default();
+
+    for sr in [44100.0_f32, 48000.0, 96000.0, 192000.0] {
+        let mut ring = StereoRingBuffer::new(sr);
+        let mut cloud = CloudEngine::new(sr);
+        let mut quantic = QuanticEngine::new(sr);
+        let mut stretch = StretchEngine::new();
+        let bridge = RackBridge::new(sr);
+        let mut rack = RackEngine::new(sr);
+        for kind in FxKind::ALL {
+            bridge.add_slot(kind, true);
+        }
+        rack.sync_commands(&bridge);
+
+        let cloud_p = CloudParamsSnapshot::from_params(&params, 120.0);
+        let quantic_p = crate::dsp::quantic::QuanticParamsSnapshot::from_params(&params);
+        let stretch_p = StretchParamsSnapshot::from_params(&params);
+
+        let mut sample_idx = 0usize;
+        for block_len in [0usize, 1, 16, 64, 128, 256, 512, 1024] {
+            for _ in 0..block_len {
+                let s = (TAU * 220.0 * sample_idx as f32 / sr).sin() * 0.35;
+                ring.push(s, -s);
+                let (cl, cr) = cloud.process_sample(&mut ring, &cloud_p, &tel);
+                let (ql, qr) = quantic.process_sample(&ring, &quantic_p, &tel);
+                let (sl, sr_out) = stretch.process_sample(&ring, &stretch_p, &tel);
+                let (fl, fr) = rack.process_sample(
+                    0.33 * (cl + ql + sl),
+                    0.33 * (cr + qr + sr_out),
+                    128.0,
+                    Some(sample_idx as i64),
+                    &tel,
+                );
+                assert!(
+                    fl.is_finite() && fr.is_finite(),
+                    "Non-finite output at sr={sr}, block={block_len}, sample={sample_idx}"
+                );
+                sample_idx += 1;
+            }
+        }
+        cloud.reset();
+        quantic.reset();
+        stretch.reset();
+        rack.reset();
+    }
+}

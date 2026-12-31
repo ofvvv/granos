@@ -1,0 +1,640 @@
+use nih_plug::prelude::*;
+use crate::ui::editor::AspectWindowState;
+use serde::{Deserialize, Serialize};
+use std::sync::{Arc, Mutex};
+
+pub const DEFAULT_WIDTH: u32 = 1400;
+pub const DEFAULT_HEIGHT: u32 = 1050;
+
+#[derive(Enum, PartialEq, Eq, Clone, Copy, Debug, Serialize, Deserialize)]
+pub enum EngineMode {
+    #[id = "cloud"]
+    #[name = "CLOUD"]
+    Cloud,
+    #[id = "quantic"]
+    #[name = "QUANTIC"]
+    Quantic,
+    #[id = "stretch"]
+    #[name = "STRETCH"]
+    Stretch,
+}
+
+#[derive(Enum, PartialEq, Eq, Clone, Copy, Debug, Serialize, Deserialize)]
+pub enum GrainEnvPreset {
+    #[id = "hann"]
+    #[name = "Hann"]
+    Hann,
+    #[id = "tukey"]
+    #[name = "Tukey"]
+    Tukey,
+    #[id = "triangle"]
+    #[name = "Tri"]
+    Triangle,
+    #[id = "pluck"]
+    #[name = "Pluck"]
+    Pluck,
+    #[id = "swell"]
+    #[name = "Swell"]
+    Swell,
+    #[id = "perc"]
+    #[name = "Perc"]
+    Perc,
+    #[id = "custom"]
+    #[name = "Custom"]
+    Custom,
+}
+
+#[derive(Enum, PartialEq, Eq, Clone, Copy, Debug, Serialize, Deserialize)]
+pub enum PitchScale {
+    #[id = "free"]
+    #[name = "Free"]
+    Free,
+    #[id = "octaves"]
+    #[name = "Oct"]
+    Octaves,
+    #[id = "fifths"]
+    #[name = "5ths"]
+    Fifths,
+    #[id = "major"]
+    #[name = "Maj"]
+    Major,
+    #[id = "minor"]
+    #[name = "Min"]
+    Minor,
+    #[id = "dorian"]
+    #[name = "Dor"]
+    Dorian,
+    #[id = "pentatonic"]
+    #[name = "Pent"]
+    Pentatonic,
+    #[id = "lydian"]
+    #[name = "Lyd"]
+    Lydian,
+    #[id = "chromatic"]
+    #[name = "Chrom"]
+    Chromatic,
+}
+
+#[derive(Enum, PartialEq, Eq, Clone, Copy, Debug, Serialize, Deserialize)]
+pub enum SyncDiv {
+    #[id = "free"]
+    #[name = "Free"]
+    Free,
+    #[id = "1_64"]
+    #[name = "1/64"]
+    D1_64,
+    #[id = "1_32"]
+    #[name = "1/32"]
+    D1_32,
+    #[id = "1_32t"]
+    #[name = "1/32T"]
+    D1_32T,
+    #[id = "1_16"]
+    #[name = "1/16"]
+    D1_16,
+    #[id = "1_16t"]
+    #[name = "1/16T"]
+    D1_16T,
+    #[id = "1_8"]
+    #[name = "1/8"]
+    D1_8,
+    #[id = "1_8t"]
+    #[name = "1/8T"]
+    D1_8T,
+    #[id = "1_4"]
+    #[name = "1/4"]
+    D1_4,
+    #[id = "1_2"]
+    #[name = "1/2"]
+    D1_2,
+    #[id = "1_1"]
+    #[name = "1/1"]
+    D1_1,
+}
+
+#[derive(Enum, PartialEq, Eq, Clone, Copy, Debug, Serialize, Deserialize)]
+pub enum ShaperRate {
+    #[id = "1_16"]
+    #[name = "1/16"]
+    D1_16,
+    #[id = "1_8"]
+    #[name = "1/8"]
+    D1_8,
+    #[id = "1_4"]
+    #[name = "1/4"]
+    D1_4,
+    #[id = "1_2"]
+    #[name = "1/2"]
+    D1_2,
+    #[id = "1_bar"]
+    #[name = "1 Bar"]
+    Bar1,
+    #[id = "2_bar"]
+    #[name = "2 Bar"]
+    Bar2,
+}
+
+#[derive(Enum, PartialEq, Eq, Clone, Copy, Debug, Serialize, Deserialize)]
+pub enum ShaperTarget {
+    #[id = "volume"]
+    #[name = "Vol"]
+    Volume,
+    #[id = "halftime"]
+    #[name = "Half-Time"]
+    HalfTime,
+    #[id = "time_warp"]
+    #[name = "Time Warp"]
+    TimeWarp,
+    #[id = "reverse"]
+    #[name = "Reverse"]
+    Reverse,
+    #[id = "tape_stop"]
+    #[name = "Tape Stop"]
+    TapeStop,
+    #[id = "filter"]
+    #[name = "LP Filt"]
+    Filter,
+    #[id = "filter_hp"]
+    #[name = "HP Filt"]
+    FilterHp,
+    #[id = "filter_bp"]
+    #[name = "BP Filt"]
+    FilterBp,
+    #[id = "pan"]
+    #[name = "Pan"]
+    Pan,
+    #[id = "width"]
+    #[name = "Width"]
+    Width,
+    #[id = "vol_filter"]
+    #[name = "V+F"]
+    VolFilter,
+}
+
+/// 12 multi-topology distortion / waveshaping algorithms for the Furnace module.
+#[derive(Enum, PartialEq, Eq, Clone, Copy, Debug, Serialize, Deserialize)]
+pub enum FurnaceMode {
+    #[id = "warm_tube"]
+    #[name = "Warm Tube"]
+    WarmTube,
+    #[id = "analog_tape"]
+    #[name = "Analog Tape"]
+    AnalogTape,
+    #[id = "diode_clip"]
+    #[name = "Diode Clip"]
+    DiodeClip,
+    #[id = "hard_clip"]
+    #[name = "Hard Clip"]
+    HardClip,
+    #[id = "sine_fold"]
+    #[name = "Sine Fold"]
+    SineFold,
+    #[id = "tri_fold"]
+    #[name = "Tri Fold"]
+    TriFold,
+    #[id = "full_rect"]
+    #[name = "Full Rect"]
+    FullRectify,
+    #[id = "half_rect"]
+    #[name = "Half Rect"]
+    HalfRectify,
+    #[id = "bit_crush"]
+    #[name = "Bit Crush"]
+    BitCrush,
+    #[id = "scream_fuzz"]
+    #[name = "Scream Fuzz"]
+    ScreamFuzz,
+    #[id = "slew_grit"]
+    #[name = "Slew Grit"]
+    SlewGrit,
+    #[id = "phase_warp"]
+    #[name = "Phase Warp"]
+    PhaseWarp,
+}
+
+#[derive(Enum, PartialEq, Eq, Clone, Copy, Debug, Serialize, Deserialize)]
+pub enum FurnaceBand {
+    #[id = "full"]
+    #[name = "Full"]
+    Full,
+    #[id = "highs"]
+    #[name = "Highs"]
+    Highs,
+    #[id = "mids"]
+    #[name = "Mids"]
+    Mids,
+    #[id = "lows"]
+    #[name = "Lows"]
+    Lows,
+}
+
+#[derive(Enum, PartialEq, Eq, Clone, Copy, Debug, Serialize, Deserialize)]
+pub enum ModMode {
+    #[id = "chorus"]
+    #[name = "Chorus"]
+    Chorus,
+    #[id = "ensemble"]
+    #[name = "Ensemble"]
+    Ensemble,
+    #[id = "flanger"]
+    #[name = "Flanger"]
+    Flanger,
+    #[id = "phaser"]
+    #[name = "Phaser"]
+    Phaser,
+    #[id = "haas_wide"]
+    #[name = "Haas Wide"]
+    HaasWide,
+}
+
+fn pct_formatter() -> Arc<dyn Fn(f32) -> String + Send + Sync> {
+    Arc::new(|v| format!("{:.0}%", v * 100.0))
+}
+
+fn pct_parser() -> Arc<dyn Fn(&str) -> Option<f32> + Send + Sync> {
+    Arc::new(|s| {
+        s.trim()
+            .trim_end_matches('%')
+            .parse::<f32>()
+            .ok()
+            .map(|v| (v / 100.0).clamp(0.0, 1.0))
+    })
+}
+
+fn signed_pct_formatter() -> Arc<dyn Fn(f32) -> String + Send + Sync> {
+    Arc::new(|v| format!("{:+.0}%", v * 100.0))
+}
+
+fn st_formatter() -> Arc<dyn Fn(f32) -> String + Send + Sync> {
+    Arc::new(|v| format!("{:+.1} st", v))
+}
+
+fn ms_formatter() -> Arc<dyn Fn(f32) -> String + Send + Sync> {
+    Arc::new(|v| format!("{:.0} ms", v))
+}
+
+fn db_formatter() -> Arc<dyn Fn(f32) -> String + Send + Sync> {
+    Arc::new(|v| format!("{:+.1} dB", v))
+}
+
+fn speed_formatter() -> Arc<dyn Fn(f32) -> String + Send + Sync> {
+    Arc::new(|v| {
+        if v.abs() < 0.01 {
+            "HOLD".to_string()
+        } else {
+            format!("{:+.2}×", v)
+        }
+    })
+}
+
+fn stretch_factor_formatter() -> Arc<dyn Fn(f32) -> String + Send + Sync> {
+    Arc::new(|v| {
+        if v >= 99.5 {
+            "∞ MAX".to_string()
+        } else {
+            format!("{:.1}×", v)
+        }
+    })
+}
+
+#[derive(Params)]
+pub struct OfvGrainParams {
+    #[persist = "editor-state"]
+    pub editor_state: Arc<AspectWindowState>,
+
+    #[persist = "ui-dark"]
+    pub ui_dark: Mutex<bool>,
+
+    #[persist = "preset-idx-cloud"]
+    pub preset_idx_cloud: Mutex<usize>,
+
+    #[persist = "preset-idx-quantic"]
+    pub preset_idx_quantic: Mutex<usize>,
+
+    #[persist = "preset-idx-stretch"]
+    pub preset_idx_stretch: Mutex<usize>,
+
+    #[persist = "preset-name"]
+    pub active_preset_name: Mutex<String>,
+
+    /// Persisted JSON for the unlimited dynamic vertical FX card rack.
+    #[persist = "fx-rack-json"]
+    pub fx_rack_json: Mutex<String>,
+
+    // ===== GLOBAL =====
+    #[id = "engine"]
+    pub engine: EnumParam<EngineMode>,
+
+    /// 0.0 = 100% CLOUD, 1.0 = 100% QUANTIC (parallel 0-latency morph)
+    #[id = "engine_morph"]
+    pub engine_morph: FloatParam,
+
+    #[id = "freeze"]
+    pub freeze: BoolParam,
+
+    /// Independent Wet/Dry for the granular / stretch engine ONLY
+    #[id = "mix"]
+    pub grain_mix: FloatParam,
+
+    /// Independent Wet/Dry for the bottom dynamic FX card rack
+    #[id = "post_mix"]
+    pub post_mix: FloatParam,
+
+    #[id = "output_db"]
+    pub output_db: FloatParam,
+
+    // ===== SHARED GRAPHICAL GRAIN ENVELOPE (CLOUD & QUANTIC) =====
+    #[id = "grain_env_preset"]
+    pub grain_env_preset: EnumParam<GrainEnvPreset>,
+
+    #[id = "grain_env_attack"]
+    pub grain_env_attack: FloatParam,
+
+    #[id = "grain_env_hold"]
+    pub grain_env_hold: FloatParam,
+
+    #[id = "grain_env_curve"]
+    pub grain_env_curve: FloatParam,
+
+    // ===== CLOUD ENGINE (0 latency, independent playhead) =====
+    #[id = "cloud_max_grains"]
+    pub cloud_max_grains: IntParam,
+
+    #[id = "cloud_size_ms"]
+    pub cloud_size_ms: FloatParam,
+
+    #[id = "cloud_sync"]
+    pub cloud_sync: EnumParam<SyncDiv>,
+
+    #[id = "cloud_density"]
+    pub cloud_density: FloatParam,
+
+    #[id = "cloud_position"]
+    pub cloud_position: FloatParam,
+
+    #[id = "cloud_spray"]
+    pub cloud_spray: FloatParam,
+
+    #[id = "cloud_pitch"]
+    pub cloud_pitch: FloatParam,
+
+    #[id = "cloud_scale"]
+    pub cloud_scale: EnumParam<PitchScale>,
+
+    #[id = "cloud_pitch_spray"]
+    pub cloud_pitch_spray: FloatParam,
+
+    #[id = "cloud_reverse"]
+    pub cloud_reverse: FloatParam,
+
+    #[id = "cloud_spread"]
+    pub cloud_spread: FloatParam,
+
+    #[id = "cloud_feedback"]
+    pub cloud_feedback: FloatParam,
+
+    #[id = "cloud_tone"]
+    pub cloud_tone: FloatParam,
+
+    // ===== QUANTIC ENGINE (0 latency — independent static playhead scrubbing) =====
+    #[id = "quantic_playhead"]
+    pub quantic_playhead: FloatParam,
+
+    #[id = "quantic_speed"]
+    pub quantic_speed: FloatParam,
+
+    #[id = "quantic_size_ms"]
+    pub quantic_size_ms: FloatParam,
+
+    #[id = "quantic_density"]
+    pub quantic_density: FloatParam,
+
+    #[id = "quantic_jitter"]
+    pub quantic_jitter: FloatParam,
+
+    #[id = "quantic_pitch"]
+    pub quantic_pitch: FloatParam,
+
+    #[id = "quantic_pitch_jitter"]
+    pub quantic_pitch_jitter: FloatParam,
+
+    #[id = "quantic_reverse"]
+    pub quantic_reverse: FloatParam,
+
+    #[id = "quantic_spread"]
+    pub quantic_spread: FloatParam,
+
+    #[id = "quantic_tone"]
+    pub quantic_tone: FloatParam,
+
+    // ===== STRETCH ENGINE (Windowed Spectral Stretch, N=16384, HOP=8192) =====
+    #[id = "stretch_capture"]
+    pub stretch_capture: BoolParam,
+
+    #[id = "stretch_smear"]
+    pub stretch_factor: FloatParam,
+
+    #[id = "stretch_pos"]
+    pub stretch_position: FloatParam,
+
+    #[id = "stretch_blur"]
+    pub stretch_blur: FloatParam,
+
+    #[id = "stretch_shift"]
+    pub stretch_shift: FloatParam,
+
+    #[id = "stretch_shimmer"]
+    pub stretch_shimmer: FloatParam,
+
+    #[id = "stretch_gate"]
+    pub stretch_gate: FloatParam,
+
+    #[id = "stretch_tilt"]
+    pub stretch_tilt: FloatParam,
+
+    #[id = "stretch_width"]
+    pub stretch_width: FloatParam,
+}
+
+impl Default for OfvGrainParams {
+    fn default() -> Self {
+        Self {
+            editor_state: AspectWindowState::from_scale(crate::ui::user_store::load_saved_scale()),
+            ui_dark: Mutex::new(crate::ui::user_store::load_saved_dark()),
+            preset_idx_cloud: Mutex::new(0),
+            preset_idx_quantic: Mutex::new(0),
+            preset_idx_stretch: Mutex::new(0),
+            active_preset_name: Mutex::new("00. Init Cloud".to_string()),
+            fx_rack_json: Mutex::new(String::new()),
+
+            // Global
+            engine: EnumParam::new("Engine", EngineMode::Cloud),
+            engine_morph: FloatParam::new("Engine Morph", 0.0, FloatRange::Linear { min: 0.0, max: 1.0 })
+                .with_smoother(SmoothingStyle::Linear(15.0))
+                .with_value_to_string(pct_formatter())
+                .with_string_to_value(pct_parser()),
+            freeze: BoolParam::new("Freeze", false),
+            grain_mix: FloatParam::new("Grain Mix", 0.50, FloatRange::Linear { min: 0.0, max: 1.0 })
+                .with_smoother(SmoothingStyle::Linear(12.0))
+                .with_value_to_string(pct_formatter())
+                .with_string_to_value(pct_parser()),
+            post_mix: FloatParam::new("Post Mix", 1.0, FloatRange::Linear { min: 0.0, max: 1.0 })
+                .with_smoother(SmoothingStyle::Linear(12.0))
+                .with_value_to_string(pct_formatter())
+                .with_string_to_value(pct_parser()),
+            output_db: FloatParam::new("Output", 0.0, FloatRange::Linear { min: -24.0, max: 12.0 })
+                .with_smoother(SmoothingStyle::Linear(10.0))
+                .with_value_to_string(db_formatter()),
+
+            // Shared graphical grain envelope
+            grain_env_preset: EnumParam::new("Grain Env", GrainEnvPreset::Hann),
+            grain_env_attack: FloatParam::new("Env Attack", 0.50, FloatRange::Linear { min: 0.02, max: 0.95 })
+                .with_value_to_string(pct_formatter()),
+            grain_env_hold: FloatParam::new("Env Hold", 0.0, FloatRange::Linear { min: 0.0, max: 0.90 })
+                .with_value_to_string(pct_formatter()),
+            grain_env_curve: FloatParam::new("Env Curve", 0.0, FloatRange::Linear { min: -1.0, max: 1.0 })
+                .with_value_to_string(signed_pct_formatter()),
+
+            // Cloud — clean, musical Init defaults (P.Spray = 0%, Scale = Octaves)
+            cloud_max_grains: IntParam::new("Grains", 16, IntRange::Linear { min: 1, max: 64 }),
+            cloud_size_ms: FloatParam::new(
+                "Grain Size",
+                100.0,
+                FloatRange::Skewed {
+                    min: 8.0,
+                    max: 500.0,
+                    factor: FloatRange::skew_factor(-1.5),
+                },
+            )
+            .with_smoother(SmoothingStyle::Linear(20.0))
+            .with_value_to_string(ms_formatter()),
+            cloud_sync: EnumParam::new("Grain Sync", SyncDiv::Free),
+            cloud_density: FloatParam::new(
+                "Density",
+                14.0,
+                FloatRange::Skewed {
+                    min: 1.0,
+                    max: 64.0,
+                    factor: FloatRange::skew_factor(-1.2),
+                },
+            )
+            .with_value_to_string(Arc::new(|v| format!("{:.1} Hz", v))),
+            cloud_position: FloatParam::new("Position", 0.15, FloatRange::Linear { min: 0.0, max: 1.0 })
+                .with_smoother(SmoothingStyle::Linear(18.0))
+                .with_value_to_string(pct_formatter())
+                .with_string_to_value(pct_parser()),
+            cloud_spray: FloatParam::new("Spray", 0.12, FloatRange::Linear { min: 0.0, max: 1.0 })
+                .with_value_to_string(pct_formatter())
+                .with_string_to_value(pct_parser()),
+            cloud_pitch: FloatParam::new("Pitch", 0.0, FloatRange::Linear { min: -24.0, max: 24.0 })
+                .with_value_to_string(st_formatter()),
+            cloud_scale: EnumParam::new("Scale", PitchScale::Octaves),
+            cloud_pitch_spray: FloatParam::new("Pitch Spray", 0.0, FloatRange::Linear { min: 0.0, max: 1.0 })
+                .with_value_to_string(pct_formatter())
+                .with_string_to_value(pct_parser()),
+            cloud_reverse: FloatParam::new("Reverse", 0.0, FloatRange::Linear { min: 0.0, max: 1.0 })
+                .with_value_to_string(pct_formatter())
+                .with_string_to_value(pct_parser()),
+            cloud_spread: FloatParam::new("Spread", 0.48, FloatRange::Linear { min: 0.0, max: 1.0 })
+                .with_value_to_string(pct_formatter())
+                .with_string_to_value(pct_parser()),
+            cloud_feedback: FloatParam::new("Feedback", 0.15, FloatRange::Linear { min: 0.0, max: 0.92 })
+                .with_smoother(SmoothingStyle::Linear(18.0))
+                .with_value_to_string(pct_formatter()),
+            cloud_tone: FloatParam::new("Tone", 0.0, FloatRange::Linear { min: -1.0, max: 1.0 })
+                .with_value_to_string(signed_pct_formatter()),
+
+            // Quantic
+            quantic_playhead: FloatParam::new("Playhead", 0.25, FloatRange::Linear { min: 0.0, max: 1.0 })
+                .with_smoother(SmoothingStyle::Linear(12.0))
+                .with_value_to_string(pct_formatter())
+                .with_string_to_value(pct_parser()),
+            quantic_speed: FloatParam::new("Head Speed", 0.0, FloatRange::Linear { min: -2.0, max: 2.0 })
+                .with_value_to_string(speed_formatter()),
+            quantic_size_ms: FloatParam::new(
+                "Q Size",
+                95.0,
+                FloatRange::Skewed {
+                    min: 6.0,
+                    max: 500.0,
+                    factor: FloatRange::skew_factor(-1.6),
+                },
+            )
+            .with_smoother(SmoothingStyle::Linear(18.0))
+            .with_value_to_string(ms_formatter()),
+            quantic_density: FloatParam::new(
+                "Q Density",
+                24.0,
+                FloatRange::Skewed {
+                    min: 2.0,
+                    max: 80.0,
+                    factor: FloatRange::skew_factor(-1.2),
+                },
+            )
+            .with_value_to_string(Arc::new(|v| format!("{:.1} Hz", v))),
+            quantic_jitter: FloatParam::new("Q Jitter", 0.08, FloatRange::Linear { min: 0.0, max: 1.0 })
+                .with_value_to_string(pct_formatter()),
+            quantic_pitch: FloatParam::new("Q Pitch", 0.0, FloatRange::Linear { min: -24.0, max: 24.0 })
+                .with_value_to_string(st_formatter()),
+            quantic_pitch_jitter: FloatParam::new("Q Pitch Jit", 0.0, FloatRange::Linear { min: 0.0, max: 1.0 })
+                .with_value_to_string(pct_formatter()),
+            quantic_reverse: FloatParam::new("Q Reverse", 0.0, FloatRange::Linear { min: 0.0, max: 1.0 })
+                .with_value_to_string(pct_formatter()),
+            quantic_spread: FloatParam::new("Q Spread", 0.55, FloatRange::Linear { min: 0.0, max: 1.0 })
+                .with_value_to_string(pct_formatter()),
+            quantic_tone: FloatParam::new("Q Tone", 0.0, FloatRange::Linear { min: -1.0, max: 1.0 })
+                .with_value_to_string(signed_pct_formatter()),
+
+            // Spectral Stretch (Wide Capture ON by default)
+            stretch_capture: BoolParam::new("Wide Capture", true),
+            stretch_factor: FloatParam::new(
+                "Stretch Factor",
+                24.0,
+                FloatRange::Skewed {
+                    min: 2.0,
+                    max: 100.0,
+                    factor: FloatRange::skew_factor(-1.8),
+                },
+            )
+            .with_value_to_string(stretch_factor_formatter()),
+            stretch_position: FloatParam::new("Stretch Pos", 0.25, FloatRange::Linear { min: 0.0, max: 1.0 })
+                .with_smoother(SmoothingStyle::Linear(20.0))
+                .with_value_to_string(pct_formatter())
+                .with_string_to_value(pct_parser()),
+            stretch_blur: FloatParam::new("Freq Blur", 0.38, FloatRange::Linear { min: 0.0, max: 1.0 })
+                .with_value_to_string(pct_formatter()),
+            stretch_shift: FloatParam::new("Spec Shift", 0.0, FloatRange::Linear { min: -12.0, max: 12.0 })
+                .with_value_to_string(st_formatter()),
+            stretch_shimmer: FloatParam::new("Shimmer", 0.25, FloatRange::Linear { min: -1.0, max: 1.0 })
+                .with_value_to_string(signed_pct_formatter()),
+            stretch_gate: FloatParam::new("Spec Gate", 0.10, FloatRange::Linear { min: 0.0, max: 1.0 })
+                .with_value_to_string(pct_formatter()),
+            stretch_tilt: FloatParam::new("Spec Tilt", 0.08, FloatRange::Linear { min: -1.0, max: 1.0 })
+                .with_value_to_string(signed_pct_formatter()),
+            stretch_width: FloatParam::new("Stereo Width", 0.96, FloatRange::Linear { min: 0.0, max: 1.0 })
+                .with_value_to_string(pct_formatter()),
+        }
+    }
+}
+
+impl OfvGrainParams {
+    pub fn preset_index_for(&self, engine: EngineMode) -> usize {
+        let m = match engine {
+            EngineMode::Cloud => &self.preset_idx_cloud,
+            EngineMode::Quantic => &self.preset_idx_quantic,
+            EngineMode::Stretch => &self.preset_idx_stretch,
+        };
+        m.lock().map(|g| *g).unwrap_or(0)
+    }
+
+    pub fn set_preset_index_for(&self, engine: EngineMode, idx: usize) {
+        let m = match engine {
+            EngineMode::Cloud => &self.preset_idx_cloud,
+            EngineMode::Quantic => &self.preset_idx_quantic,
+            EngineMode::Stretch => &self.preset_idx_stretch,
+        };
+        if let Ok(mut g) = m.lock() {
+            *g = idx;
+        }
+    }
+}

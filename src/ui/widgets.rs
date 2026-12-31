@@ -1,0 +1,2353 @@
+use crate::dsp::databend::{
+    paint_grid_bands, paint_grid_checker, paint_grid_diag, paint_grid_full, paint_grid_wave,
+    PaintGrid,
+};
+use crate::dsp::post::eval_furnace_curve;
+use crate::dsp::recorder::{captures_dir, CaptureRecorder, CaptureState, CAPTURE_PEAKS};
+use crate::dsp::{eval_grain_envelope, grain_env_preset_values};
+use crate::params::{EngineMode, FurnaceMode, GrainEnvPreset};
+use crate::presets::{
+    SHAPER_CHOP, SHAPER_DUCK, SHAPER_GATE, SHAPER_HALF, SHAPER_SAW, SHAPER_SWELL,
+};
+use crate::telemetry::{PAINT_COLS, PAINT_ROWS, SHAPER_POINTS};
+use crate::ui::drag_drop;
+use crate::ui::editor::AspectWindowState;
+use crate::ui::i18n::{anim_time, is_reduce_motion, tr_ctx};
+use crate::ui::surface::{
+    paint_proximity_knob_dither, paint_square_h_dither_fade, paint_square_radial_dither,
+    push_solid_quad, DitherSurfacePainter,
+};
+use crate::ui::theme::{
+    accent_color, font_control, font_knob_label, font_knob_value, font_micro, font_section,
+    lerp_color, set_hover_hint, ThemePalette, KNOB_DIAMETER, KNOB_SLOT_H, KNOB_SLOT_W,
+};
+use nih_plug::prelude::*;
+use nih_plug_egui::egui::{
+    self, Color32, ColorImage, CursorIcon, Rect, Sense, Stroke, TextureFilter, TextureHandle,
+    TextureOptions, TextureWrapMode,
+};
+use std::f32::consts::PI;
+use std::path::PathBuf;
+use std::sync::atomic::Ordering;
+
+const BAYER_2X2: [[u8; 2]; 2] = [[0, 2], [3, 1]];
+const BAYER_4X4: [f32; 16] = [
+    0.5 / 16.0, 8.5 / 16.0, 2.5 / 16.0, 10.5 / 16.0,
+    12.5 / 16.0, 4.5 / 16.0, 14.5 / 16.0, 6.5 / 16.0,
+    3.5 / 16.0, 11.5 / 16.0, 1.5 / 16.0, 9.5 / 16.0,
+    15.5 / 16.0, 7.5 / 16.0, 13.5 / 16.0, 5.5 / 16.0,
+];
+
+/// Draw a Bayer-dithered filled rectangle (solid core tapering into checkerboard edge).
+pub fn paint_bayer_bar(
+    painter: &egui::Painter,
+    rect: Rect,
+    color: Color32,
+    cell: f32,
+    fade_top: bool,
+) {
+    let cell = cell.max(1.0);
+    let cols = (rect.width() / cell).ceil().max(1.0) as usize;
+    let rows = (rect.height() / cell).ceil().max(1.0) as usize;
+    for r in 0..rows {
+        let fy = if fade_top {
+            r as f32 / rows.max(1) as f32
+        } else {
+            1.0
+        };
+        let py = rect.min.y + r as f32 * cell;
+        let h = cell.min(rect.max.y - py).max(0.5);
+        for c in 0..cols {
+            let px = rect.min.x + c as f32 * cell;
+            let w = cell.min(rect.max.x - px).max(0.5);
+            let thresh = BAYER_2X2[r & 1][c & 1] as f32 / 4.0;
+            if fy > thresh * 0.65 || r >= 2 {
+                painter.rect_filled(
+                    Rect::from_min_size(egui::pos2(px, py), egui::vec2(w, h)),
+                    0.0,
+                    color,
+                );
+            }
+        }
+    }
+}
+
+/// Convert linear amplitude to dBFS (clamped cleanly to [-60, +6]).
+#[inline]
+pub fn linear_to_db(amp: f32) -> f32 {
+    if amp <= 0.00001 {
+        -60.0
+    } else {
+        (20.0 * amp.log10()).clamp(-60.0, 6.0)
+    }
+}
+
+/// Map dBFS in [-60, +3] to normalized meter position in [0.0, 1.0] (IEC-inspired curve).
+#[inline]
+pub fn db_to_meter_norm(db: f32) -> f32 {
+    let d = db.clamp(-60.0, 3.0);
+    if d >= 0.0 {
+        0.92 + (d / 3.0) * 0.08
+    } else if d >= -12.0 {
+        0.64 + ((d + 12.0) / 12.0) * 0.28
+    } else if d >= -24.0 {
+        0.40 + ((d + 24.0) / 12.0) * 0.24
+    } else {
+        ((d + 60.0) / 36.0) * 0.40
+    }
+}
+
+/// Uniform rotary arc knob visual: solid clean dial at rest + real-time
+/// world-grid-aligned 1:1 square-pixel Bayer 4x4 proximity dither overlay.
+#[allow(clippy::too_many_arguments)]
+fn paint_animated_knob_visual(
+    ui: &egui::Ui,
+    rect: Rect,
+    id: egui::Id,
+    norm: f32,
+    label: &str,
+    readout: &str,
+    hovered: bool,
+    dragging: bool,
+    accent: [f32; 3],
+    palette: &ThemePalette,
+    scale: f32,
+) {
+    let diameter = KNOB_DIAMETER * scale;
+    let active = hovered || dragging;
+    let reduce = is_reduce_motion(ui.ctx());
+    let hover_t = ui.ctx().animate_bool_with_time(id.with("h"), active, anim_time(ui.ctx(), 0.14));
+    let drag_t = ui.ctx().animate_bool_with_time(id.with("d"), dragging, anim_time(ui.ctx(), 0.10));
+    let anim_norm = ui
+        .ctx()
+        .animate_value_with_time(id.with("v"), norm.clamp(0.0, 1.0), anim_time(ui.ctx(), 0.06));
+    let time = ui.input(|i| i.time) as f32;
+
+    let painter = ui.painter();
+    let center = egui::pos2(rect.center().x, rect.min.y + diameter * 0.5 + 1.0 * scale);
+    let radius = diameter * 0.43;
+
+    // Clean solid dial body at rest (no baked static micro-dots)
+    let body_col = lerp_color(palette.well_fill, palette.bg_elevated, hover_t * 0.55);
+    painter.circle_filled(center, radius - 2.0 * scale, body_col);
+
+    let start_ang = 0.75 * PI;
+    let sweep = 1.50 * PI;
+    draw_arc(
+        painter,
+        center,
+        radius,
+        start_ang,
+        start_ang + sweep,
+        Stroke::new(2.3 * scale, palette.border_strong),
+        22,
+    );
+
+    let val_end = start_ang + sweep * anim_norm;
+    draw_arc(
+        painter,
+        center,
+        radius,
+        start_ang,
+        val_end,
+        Stroke::new((2.5 + hover_t * 0.8 + drag_t * 0.5) * scale, accent_color(accent, 255)),
+        24,
+    );
+
+    // Circular knob handle dot with smooth hover/drag lift
+    let dot_pulse = if reduce { 0.0 } else { 0.16 * (time * 9.0).sin().abs() };
+    let dot_r = (2.1 + hover_t * 0.65 + drag_t * (0.45 + dot_pulse)) * scale;
+    let dot_pos = egui::pos2(
+        center.x + val_end.cos() * (radius - 5.8 * scale),
+        center.y + val_end.sin() * (radius - 5.8 * scale),
+    );
+    painter.circle_filled(
+        dot_pos,
+        dot_r,
+        lerp_color(accent_color(accent, 255), palette.text_primary, (hover_t * 0.75 + drag_t * 0.25).min(1.0)),
+    );
+
+    // Real-time square-pixel Bayer 4x4 proximity overlay rendered OVER & around the knob
+    let pointer_pos = ui.input(|i| i.pointer.hover_pos().or_else(|| i.pointer.latest_pos()));
+    paint_proximity_knob_dither(painter, center, radius, pointer_pos, dragging, accent, scale);
+
+    // Crisp unified JetBrains Mono label & tabular readout
+    painter.text(
+        egui::pos2(rect.center().x, rect.min.y + 40.5 * scale),
+        egui::Align2::CENTER_CENTER,
+        label,
+        font_knob_label(scale),
+        lerp_color(palette.text_secondary, palette.text_primary, hover_t),
+    );
+
+    painter.text(
+        egui::pos2(rect.center().x, rect.min.y + 51.0 * scale),
+        egui::Align2::CENTER_CENTER,
+        readout,
+        font_knob_value(scale),
+        lerp_color(palette.text_muted, accent_color(accent, 255), hover_t * 0.65),
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn ofv_knob<P: Param>(
+    ui: &mut egui::Ui,
+    _dither_surface: &mut DitherSurfacePainter,
+    param: &P,
+    setter: &ParamSetter,
+    label: &str,
+    hint: &str,
+    accent: [f32; 3],
+    palette: &ThemePalette,
+    scale: f32,
+) {
+    let readout = param.to_string();
+    ofv_knob_readout(ui, _dither_surface, param, setter, label, &readout, hint, accent, palette, scale);
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn ofv_knob_readout<P: Param>(
+    ui: &mut egui::Ui,
+    _dither_surface: &mut DitherSurfacePainter,
+    param: &P,
+    setter: &ParamSetter,
+    label: &str,
+    readout: &str,
+    hint: &str,
+    accent: [f32; 3],
+    palette: &ThemePalette,
+    scale: f32,
+) {
+    let total_w = KNOB_SLOT_W * scale;
+    let total_h = KNOB_SLOT_H * scale;
+    let (rect, response) =
+        ui.allocate_exact_size(egui::vec2(total_w, total_h), Sense::click_and_drag());
+
+    let norm = param.modulated_normalized_value();
+    let default_norm = param.default_normalized_value();
+
+    if response.drag_started() {
+        setter.begin_set_parameter(param);
+    }
+    if response.dragged() {
+        let delta_y = response.drag_delta().y;
+        if delta_y.abs() > 0.0 {
+            let fine = ui.input(|i| i.modifiers.shift);
+            let sens = if fine { 0.0016 } else { 0.0055 };
+            let next = (norm - delta_y * sens).clamp(0.0, 1.0);
+            setter.set_parameter_normalized(param, next);
+        }
+    }
+    if response.drag_stopped() {
+        setter.end_set_parameter(param);
+    }
+    if response.double_clicked() {
+        setter.begin_set_parameter(param);
+        setter.set_parameter_normalized(param, default_norm);
+        setter.end_set_parameter(param);
+    }
+    if response.hovered() {
+        let scroll = ui.input(|i| i.smooth_scroll_delta.y);
+        if scroll.abs() > 0.1 {
+            setter.begin_set_parameter(param);
+            let next = (norm + scroll * 0.0018).clamp(0.0, 1.0);
+            setter.set_parameter_normalized(param, next);
+            setter.end_set_parameter(param);
+        }
+    }
+
+    let hovered = response.hovered();
+    let dragging = response.dragged();
+    if (hovered || dragging) && !hint.is_empty() {
+        set_hover_hint(ui.ctx(), label, hint);
+    }
+
+    paint_animated_knob_visual(
+        ui,
+        rect,
+        response.id,
+        norm,
+        label,
+        readout,
+        hovered,
+        dragging,
+        accent,
+        palette,
+        scale,
+    );
+}
+
+/// Uniform rotary arc knob for dynamic FX card raw `f32` values. Returns `true` when changed.
+#[allow(clippy::too_many_arguments)]
+pub fn ofv_float_knob(
+    ui: &mut egui::Ui,
+    _dither_surface: &mut DitherSurfacePainter,
+    id: egui::Id,
+    value: &mut f32,
+    min: f32,
+    max: f32,
+    default: f32,
+    label: &str,
+    hint: &str,
+    fmt: fn(f32) -> String,
+    accent: [f32; 3],
+    palette: &ThemePalette,
+    scale: f32,
+) -> bool {
+    let total_w = KNOB_SLOT_W * scale;
+    let total_h = KNOB_SLOT_H * scale;
+    let (rect, response) =
+        ui.allocate_exact_size(egui::vec2(total_w, total_h), Sense::click_and_drag());
+
+    let span = (max - min).max(1e-5);
+    let norm = ((*value - min) / span).clamp(0.0, 1.0);
+    let mut changed = false;
+
+    if response.dragged() {
+        let dy = response.drag_delta().y;
+        if dy.abs() > 0.0 {
+            let fine = ui.input(|i| i.modifiers.shift);
+            let sens = if fine { 0.0016 } else { 0.006 };
+            let next_n = (norm - dy * sens).clamp(0.0, 1.0);
+            *value = min + next_n * span;
+            changed = true;
+        }
+    }
+    if response.double_clicked() {
+        *value = default.clamp(min, max);
+        changed = true;
+    }
+    if response.hovered() {
+        let scroll = ui.input(|i| i.smooth_scroll_delta.y);
+        if scroll.abs() > 0.1 {
+            let next_n = (norm + scroll * 0.0018).clamp(0.0, 1.0);
+            *value = min + next_n * span;
+            changed = true;
+        }
+    }
+
+    let hovered = response.hovered();
+    let dragging = response.dragged();
+    if (hovered || dragging) && !hint.is_empty() {
+        set_hover_hint(ui.ctx(), label, hint);
+    }
+
+    let final_val = *value;
+    let final_norm = ((final_val - min) / span).clamp(0.0, 1.0);
+    let readout = fmt(final_val);
+    paint_animated_knob_visual(
+        ui,
+        rect,
+        id,
+        final_norm,
+        label,
+        &readout,
+        hovered,
+        dragging,
+        accent,
+        palette,
+        scale,
+    );
+    changed
+}
+
+fn draw_arc(
+    painter: &egui::Painter,
+    center: egui::Pos2,
+    radius: f32,
+    start: f32,
+    end: f32,
+    stroke: Stroke,
+    max_segs: usize,
+) {
+    let span = end - start;
+    if span.abs() < 0.01 {
+        return;
+    }
+    let segs = ((span.abs() / (1.5 * PI) * max_segs as f32).ceil() as usize).max(2);
+    let mut pts = Vec::with_capacity(segs + 1);
+    for i in 0..=segs {
+        let a = start + span * (i as f32 / segs as f32);
+        pts.push(egui::pos2(center.x + a.cos() * radius, center.y + a.sin() * radius));
+    }
+    painter.add(egui::Shape::line(pts, stroke));
+}
+
+/// Pill button using Bayer-feathered dissolve (`!bordered`) or crisp 1px stroke (`bordered`).
+#[allow(clippy::too_many_arguments)]
+pub fn ofv_pill_button(
+    ui: &mut egui::Ui,
+    dither_surface: &mut DitherSurfacePainter,
+    text: &str,
+    active: bool,
+    accent: [f32; 3],
+    palette: &ThemePalette,
+    height: f32,
+    scale: f32,
+    bordered: bool,
+) -> egui::Response {
+    let font = font_control(scale);
+    let galley = ui
+        .painter()
+        .layout_no_wrap(text.to_string(), font.clone(), palette.text_primary);
+    let pad_x = if bordered { 16.0 } else { 20.0 };
+    let min_w = if bordered { 26.0 } else { 30.0 };
+    let width = (galley.size().x + pad_x * scale).max(min_w * scale);
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(width, height * scale), Sense::click());
+
+    let hover_t = ui
+        .ctx()
+        .animate_bool_with_time(resp.id.with("h"), resp.hovered(), anim_time(ui.ctx(), 0.12));
+    let active_t = ui
+        .ctx()
+        .animate_bool_with_time(resp.id.with("a"), active, anim_time(ui.ctx(), 0.16));
+    let press_t = ui.ctx().animate_bool_with_time(
+        resp.id.with("p"),
+        resp.is_pointer_button_down_on(),
+        anim_time(ui.ctx(), 0.06),
+    );
+
+    let idle_fill = lerp_color(palette.well_fill, palette.bg_elevated, hover_t);
+    let fill = lerp_color(idle_fill, accent_color(accent, 238), active_t);
+    let text_col = lerp_color(
+        lerp_color(palette.text_secondary, palette.text_primary, hover_t),
+        Color32::WHITE,
+        active_t,
+    );
+
+    let draw_rect = rect.translate(egui::vec2(0.0, press_t * 0.9 * scale));
+    let painter = ui.painter();
+    if bordered {
+        let rounding = 2.5 * scale;
+        painter.rect_filled(draw_rect, rounding, fill);
+        let stroke_col = if active_t > 0.05 {
+            accent_color(accent, 255)
+        } else {
+            lerp_color(palette.border_strong, accent_color(accent, 190), hover_t)
+        };
+        painter.rect_stroke(
+            draw_rect,
+            rounding,
+            Stroke::new(1.0 * scale, stroke_col),
+            egui::StrokeKind::Inside,
+        );
+    } else {
+        let cell = (1.25 * scale).round().max(1.0);
+        dither_surface.paint_pill_surface(ui.ctx(), painter, draw_rect, fill, cell);
+    }
+    painter.text(draw_rect.center(), egui::Align2::CENTER_CENTER, text, font, text_col);
+    resp
+}
+
+/// Crisp geometric vector theme toggle button (sun / moon).
+pub fn ofv_theme_toggle_button(
+    ui: &mut egui::Ui,
+    is_dark: bool,
+    accent: [f32; 3],
+    palette: &ThemePalette,
+    height: f32,
+    scale: f32,
+) -> egui::Response {
+    let sz = height * scale;
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(sz + 4.0 * scale, sz), Sense::click());
+    if resp.hovered() {
+        set_hover_hint(
+            ui.ctx(),
+            tr_ctx(ui.ctx(), "THEME", "TEMA"),
+            tr_ctx(
+                ui.ctx(),
+                "Switch between Dark and Light modes",
+                "Alterna entre modo claro y oscuro",
+            ),
+        );
+    }
+    let hover_t = ui
+        .ctx()
+        .animate_bool_with_time(resp.id.with("h"), resp.hovered(), anim_time(ui.ctx(), 0.12));
+    let painter = ui.painter();
+    painter.rect_filled(
+        rect,
+        2.5 * scale,
+        lerp_color(palette.well_fill, palette.bg_elevated, hover_t),
+    );
+    let col = lerp_color(palette.text_secondary, accent_color(accent, 255), hover_t);
+    let c = rect.center();
+    if is_dark {
+        painter.circle_filled(c, 3.6 * scale, col);
+        for i in 0..8 {
+            let ang = i as f32 * PI * 0.25;
+            let p0 = egui::pos2(c.x + ang.cos() * 5.2 * scale, c.y + ang.sin() * 5.2 * scale);
+            let p1 = egui::pos2(c.x + ang.cos() * 7.2 * scale, c.y + ang.sin() * 7.2 * scale);
+            painter.line_segment([p0, p1], Stroke::new(1.3 * scale, col));
+        }
+    } else {
+        painter.circle_filled(c, 5.4 * scale, col);
+        painter.circle_filled(
+            egui::pos2(c.x + 2.4 * scale, c.y - 1.8 * scale),
+            4.5 * scale,
+            lerp_color(palette.well_fill, palette.bg_elevated, hover_t),
+        );
+    }
+    resp
+}
+
+/// Borderless Bayer-feathered Freeze toggle button with crisp vector diamond indicator.
+pub fn ofv_freeze_button(
+    ui: &mut egui::Ui,
+    dither_surface: &mut DitherSurfacePainter,
+    is_frozen: bool,
+    accent: [f32; 3],
+    palette: &ThemePalette,
+    height: f32,
+    scale: f32,
+) -> egui::Response {
+    let label = if is_frozen {
+        tr_ctx(ui.ctx(), "FROZEN", "CONGELADO")
+    } else {
+        tr_ctx(ui.ctx(), "FREEZE", "CONGELAR")
+    };
+    let font = font_control(scale);
+    let galley = ui
+        .painter()
+        .layout_no_wrap(label.to_string(), font.clone(), palette.text_primary);
+    let w = galley.size().x + 32.0 * scale;
+    let h = height * scale;
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(w, h), Sense::click());
+    if resp.hovered() {
+        set_hover_hint(
+            ui.ctx(),
+            tr_ctx(ui.ctx(), "FREEZE", "CONGELAR"),
+            tr_ctx(
+                ui.ctx(),
+                "Lock the 12s buffer so incoming audio won't overwrite it",
+                "Bloquea el buffer de 12s para que no se sobrescriba",
+            ),
+        );
+    }
+
+    let hover_t = ui
+        .ctx()
+        .animate_bool_with_time(resp.id.with("h"), resp.hovered(), anim_time(ui.ctx(), 0.12));
+    let active_t = ui
+        .ctx()
+        .animate_bool_with_time(resp.id.with("a"), is_frozen, anim_time(ui.ctx(), 0.16));
+    let press_t = ui.ctx().animate_bool_with_time(
+        resp.id.with("p"),
+        resp.is_pointer_button_down_on(),
+        anim_time(ui.ctx(), 0.06),
+    );
+    let fill = lerp_color(
+        lerp_color(palette.well_fill, palette.bg_elevated, hover_t),
+        accent_color(accent, 238),
+        active_t,
+    );
+    let fg = lerp_color(
+        lerp_color(palette.text_secondary, palette.text_primary, hover_t),
+        Color32::WHITE,
+        active_t,
+    );
+
+    let draw_rect = rect.translate(egui::vec2(0.0, press_t * 0.9 * scale));
+    let painter = ui.painter();
+    let cell = (1.25 * scale).round().max(1.0);
+    dither_surface.paint_pill_surface(ui.ctx(), painter, draw_rect, fill, cell);
+
+    let dc = egui::pos2(draw_rect.min.x + 13.0 * scale, draw_rect.center().y);
+    let d = 3.8 * scale;
+    painter.add(egui::Shape::convex_polygon(
+        vec![
+            egui::pos2(dc.x, dc.y - d),
+            egui::pos2(dc.x + d, dc.y),
+            egui::pos2(dc.x, dc.y + d),
+            egui::pos2(dc.x - d, dc.y),
+        ],
+        if is_frozen {
+            Color32::WHITE
+        } else {
+            accent_color(accent, 220)
+        },
+        Stroke::NONE,
+    ));
+
+    painter.text(
+        egui::pos2(draw_rect.min.x + 22.0 * scale, draw_rect.center().y),
+        egui::Align2::LEFT_CENTER,
+        label,
+        font,
+        fg,
+    );
+    resp
+}
+
+/// Dynamic 1:1 square-pixel 4x4 Bayer ordered-dither Morph ribbon texture.
+/// Color blooms strongly at the selected handle and fades via Bayer dither to neutral gray
+/// toward the opposite end(s), never stretching texels horizontally.
+pub struct MorphVisual {
+    texture: Option<TextureHandle>,
+    pixels: Vec<Color32>,
+    last_size: [usize; 2],
+    last_val: f32,
+    last_paused: bool,
+    last_dark: bool,
+}
+
+impl Default for MorphVisual {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl MorphVisual {
+    pub fn new() -> Self {
+        Self {
+            texture: None,
+            pixels: Vec::new(),
+            last_size: [0, 0],
+            last_val: -1.0,
+            last_paused: false,
+            last_dark: true,
+        }
+    }
+
+    pub fn invalidate_texture(&mut self) {
+        self.texture = None;
+        self.last_size = [0, 0];
+        self.last_val = -1.0;
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw(
+        &mut self,
+        ui: &mut egui::Ui,
+        dither_surface: &mut DitherSurfacePainter,
+        morph_param: &FloatParam,
+        active_engine: EngineMode,
+        setter: &ParamSetter,
+        cloud_rgb: [f32; 3],
+        quantic_rgb: [f32; 3],
+        palette: &ThemePalette,
+        scale: f32,
+    ) {
+        let val = morph_param.modulated_normalized_value().clamp(0.0, 1.0);
+        let paused = active_engine == EngineMode::Stretch;
+        let sel_rgb = [
+            cloud_rgb[0] + (quantic_rgb[0] - cloud_rgb[0]) * val,
+            cloud_rgb[1] + (quantic_rgb[1] - cloud_rgb[1]) * val,
+            cloud_rgb[2] + (quantic_rgb[2] - cloud_rgb[2]) * val,
+        ];
+        let gray_rgb = if palette.is_dark {
+            [116.0_f32, 124.0, 140.0]
+        } else {
+            [134.0_f32, 142.0, 158.0]
+        };
+
+        let btn_c_acc = [
+            gray_rgb[0] + (cloud_rgb[0] - gray_rgb[0]) * (1.0 - val * 0.85),
+            gray_rgb[1] + (cloud_rgb[1] - gray_rgb[1]) * (1.0 - val * 0.85),
+            gray_rgb[2] + (cloud_rgb[2] - gray_rgb[2]) * (1.0 - val * 0.85),
+        ];
+        let btn_q_acc = [
+            gray_rgb[0] + (quantic_rgb[0] - gray_rgb[0]) * (0.15 + val * 0.85),
+            gray_rgb[1] + (quantic_rgb[1] - gray_rgb[1]) * (0.15 + val * 0.85),
+            gray_rgb[2] + (quantic_rgb[2] - gray_rgb[2]) * (0.15 + val * 0.85),
+        ];
+
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 8.0 * scale;
+
+            let bc = ofv_pill_button(
+                ui,
+                dither_surface,
+                "CLOUD",
+                !paused && val < 0.06,
+                btn_c_acc,
+                palette,
+                22.0,
+                scale,
+                false,
+            );
+            if bc.hovered() {
+                set_hover_hint(
+                    ui.ctx(),
+                    "CLOUD",
+                    tr_ctx(
+                        ui.ctx(),
+                        "Snap Morph to 100% Cloud engine (0 ms)",
+                        "Fija Morph al 100% en Cloud (0 ms)",
+                    ),
+                );
+            }
+            if bc.clicked() {
+                setter.begin_set_parameter(morph_param);
+                setter.set_parameter_normalized(morph_param, 0.0);
+                setter.end_set_parameter(morph_param);
+            }
+
+            let pct_q = (val * 100.0).round() as i32;
+            let pct_c = 100 - pct_q;
+            let status_txt = if paused {
+                format!("{} {pct_c}/{pct_q}", tr_ctx(ui.ctx(), "PAUSED", "PAUSA"))
+            } else {
+                format!("MORPH {pct_c:>3}/{pct_q:<3}")
+            };
+            let q_btn_w = 68.0 * scale;
+            let status_w = 90.0 * scale;
+            let reserve = q_btn_w + status_w + 16.0 * scale;
+            let track_w = (ui.available_width() - reserve).max(100.0 * scale);
+
+            let (rect, resp) =
+                ui.allocate_exact_size(egui::vec2(track_w, 22.0 * scale), Sense::click_and_drag());
+            if resp.drag_started() || resp.clicked() {
+                setter.begin_set_parameter(morph_param);
+            }
+            if resp.dragged() || resp.clicked() {
+                if let Some(pos) = resp.interact_pointer_pos() {
+                    let next = ((pos.x - rect.min.x) / rect.width().max(1.0)).clamp(0.0, 1.0);
+                    setter.set_parameter_normalized(morph_param, next);
+                }
+            }
+            if resp.drag_stopped() || resp.clicked() {
+                setter.end_set_parameter(morph_param);
+            }
+            if resp.double_clicked() {
+                setter.begin_set_parameter(morph_param);
+                setter.set_parameter_normalized(morph_param, 0.5);
+                setter.end_set_parameter(morph_param);
+            }
+            let hovered = resp.hovered() || resp.dragged();
+            if hovered {
+                set_hover_hint(
+                    ui.ctx(),
+                    "MORPH",
+                    tr_ctx(
+                        ui.ctx(),
+                        "0-ms parallel crossfade between Cloud and Quantic (double-click = 50/50)",
+                        "Crossfade paralelo 0 ms entre Cloud y Quantic (doble clic = 50/50)",
+                    ),
+                );
+            }
+
+            let ribbon_rect = rect.shrink2(egui::vec2(3.0 * scale, 3.0 * scale));
+            let cell = (2.5 * scale).round().max(2.0);
+            let tex_w = ((ribbon_rect.width() / cell).round() as usize).clamp(32, 640);
+            let tex_h = ((ribbon_rect.height() / cell).round() as usize).clamp(4, 32);
+            let size_changed = self.last_size != [tex_w, tex_h];
+
+            if self.texture.is_none()
+                || size_changed
+                || (val - self.last_val).abs() > 0.002
+                || paused != self.last_paused
+                || palette.is_dark != self.last_dark
+            {
+                if size_changed {
+                    self.last_size = [tex_w, tex_h];
+                    self.pixels.resize(tex_w * tex_h, Color32::TRANSPARENT);
+                }
+                self.last_val = val;
+                self.last_paused = paused;
+                self.last_dark = palette.is_dark;
+                let mid = (tex_h as f32 - 1.0) * 0.5;
+                let dim = if paused { 0.42 } else { 1.0 };
+
+                for y in 0..tex_h {
+                    let yd = if mid > 0.0 {
+                        (y as f32 - mid).abs() / mid
+                    } else {
+                        0.0
+                    };
+                    let y_cov = (1.0 - yd.powf(1.8)).clamp(0.0, 1.0);
+                    for x in 0..tex_w {
+                        let u = x as f32 / (tex_w - 1).max(1) as f32;
+                        let dist = (u - val).abs();
+                        let raw_str = (1.0 - dist / 0.54).clamp(0.0, 1.0);
+                        let color_str = raw_str.powf(1.35) * dim;
+                        let thr = BAYER_4X4[((y & 3) << 2) + (x & 3)];
+
+                        let edge_cov = (0.34 + color_str * 0.66) * y_cov;
+                        if edge_cov <= thr {
+                            self.pixels[y * tex_w + x] = Color32::TRANSPARENT;
+                        } else {
+                            let use_color = color_str > thr * 0.92;
+                            let rgb = if use_color {
+                                [
+                                    gray_rgb[0]
+                                        + (sel_rgb[0] - gray_rgb[0]) * (0.28 + 0.72 * color_str),
+                                    gray_rgb[1]
+                                        + (sel_rgb[1] - gray_rgb[1]) * (0.28 + 0.72 * color_str),
+                                    gray_rgb[2]
+                                        + (sel_rgb[2] - gray_rgb[2]) * (0.28 + 0.72 * color_str),
+                                ]
+                            } else {
+                                gray_rgb
+                            };
+                            let alpha = if use_color {
+                                ((110.0 + color_str * 145.0) * dim) as u8
+                            } else {
+                                ((60.0 + (1.0 - dist).clamp(0.0, 1.0) * 60.0) * dim) as u8
+                            };
+                            self.pixels[y * tex_w + x] = accent_color(rgb, alpha);
+                        }
+                    }
+                }
+                let img = ColorImage {
+                    size: [tex_w, tex_h],
+                    pixels: self.pixels.clone(),
+                };
+                let opts = TextureOptions {
+                    magnification: TextureFilter::Nearest,
+                    minification: TextureFilter::Nearest,
+                    wrap_mode: TextureWrapMode::ClampToEdge,
+                    ..Default::default()
+                };
+                if size_changed || self.texture.is_none() {
+                    self.texture = Some(ui.ctx().load_texture("ofv_morph_dither", img, opts));
+                } else if let Some(tex) = &mut self.texture {
+                    tex.set(img, opts);
+                }
+            }
+
+            let hover_t = ui
+                .ctx()
+                .animate_bool_with_time(resp.id.with("h"), hovered, anim_time(ui.ctx(), 0.14));
+            let painter = ui.painter();
+            painter.rect_filled(rect, 2.5 * scale, palette.well_fill);
+
+            if let Some(tex) = &self.texture {
+                painter.image(
+                    tex.id(),
+                    ribbon_rect,
+                    Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                    Color32::WHITE,
+                );
+            }
+
+            let anim_val = ui.ctx().animate_value_with_time(
+                resp.id.with("mv"),
+                val,
+                if resp.dragged() { 0.0 } else { anim_time(ui.ctx(), 0.09) },
+            );
+            let tx = rect.min.x + 3.0 * scale + anim_val * (rect.width() - 6.0 * scale);
+            let tc = egui::pos2(tx, rect.center().y);
+            if !paused {
+                paint_square_radial_dither(
+                    painter,
+                    tc,
+                    (10.0 + hover_t * 4.0) * scale,
+                    accent_color(sel_rgb, (95.0 + hover_t * 95.0) as u8),
+                    scale,
+                );
+            }
+            let tw = (4.0 + hover_t * 1.5) * scale;
+            let th = (16.0 + hover_t * 2.0) * scale;
+            painter.rect_filled(
+                Rect::from_center_size(tc, egui::vec2(tw, th)),
+                scale,
+                if paused {
+                    palette.text_muted
+                } else {
+                    palette.text_primary
+                },
+            );
+
+            let bq = ofv_pill_button(
+                ui,
+                dither_surface,
+                "QUANTIC",
+                !paused && val > 0.94,
+                btn_q_acc,
+                palette,
+                22.0,
+                scale,
+                false,
+            );
+            if bq.hovered() {
+                set_hover_hint(
+                    ui.ctx(),
+                    "QUANTIC",
+                    tr_ctx(
+                        ui.ctx(),
+                        "Snap Morph to 100% Quantic engine (0 ms)",
+                        "Fija Morph al 100% en Quantic (0 ms)",
+                    ),
+                );
+            }
+            if bq.clicked() {
+                setter.begin_set_parameter(morph_param);
+                setter.set_parameter_normalized(morph_param, 1.0);
+                setter.end_set_parameter(morph_param);
+            }
+
+            let (srect, _) =
+                ui.allocate_exact_size(egui::vec2(status_w, 22.0 * scale), Sense::hover());
+            ui.painter().text(
+                egui::pos2(srect.max.x, srect.center().y),
+                egui::Align2::RIGHT_CENTER,
+                status_txt,
+                font_control(scale),
+                palette.text_secondary,
+            );
+        });
+    }
+}
+
+/// Compact borderless dropdown selector for `EnumParam`s.
+#[allow(clippy::too_many_arguments)]
+pub fn ofv_enum_combo<T: Enum + PartialEq + 'static>(
+    ui: &mut egui::Ui,
+    id: &str,
+    label: &str,
+    hint: &str,
+    param: &EnumParam<T>,
+    setter: &ParamSetter,
+    width: f32,
+    accent: [f32; 3],
+    palette: &ThemePalette,
+    scale: f32,
+) {
+    let current = param.value();
+    let idx = current.to_index();
+    let variants = T::variants();
+    let cur_name = variants.get(idx).copied().unwrap_or("-");
+
+    ui.vertical(|ui| {
+        ui.spacing_mut().item_spacing.y = 2.0 * scale;
+        if !label.is_empty() {
+            ui.label(
+                egui::RichText::new(label)
+                    .font(font_knob_label(scale))
+                    .color(palette.text_muted),
+            );
+        }
+        let cb = egui::ComboBox::from_id_salt(id)
+            .selected_text(
+                egui::RichText::new(cur_name)
+                    .font(font_control(scale))
+                    .color(palette.text_primary),
+            )
+            .width(width * scale)
+            .height(220.0 * scale)
+            .show_ui(ui, |ui| {
+                for (vi, &vname) in variants.iter().enumerate() {
+                    let selected = vi == idx;
+                    let text = egui::RichText::new(vname)
+                        .font(font_control(scale))
+                        .color(if selected {
+                            accent_color(accent, 255)
+                        } else {
+                            palette.text_primary
+                        });
+                    if ui.selectable_label(selected, text).clicked() {
+                        setter.begin_set_parameter(param);
+                        setter.set_parameter(param, T::from_index(vi));
+                        setter.end_set_parameter(param);
+                    }
+                }
+            });
+        if cb.response.hovered() && !hint.is_empty() {
+            set_hover_hint(ui.ctx(), label, hint);
+        }
+    });
+}
+
+/// Compact borderless dropdown selector for raw enum values inside FX cards.
+#[allow(clippy::too_many_arguments)]
+pub fn ofv_raw_enum_combo<T: Enum + PartialEq + Copy + 'static>(
+    ui: &mut egui::Ui,
+    id: egui::Id,
+    value: &mut T,
+    width: f32,
+    hint_title: &str,
+    hint: &str,
+    accent: [f32; 3],
+    palette: &ThemePalette,
+    scale: f32,
+) -> bool {
+    let idx = value.to_index();
+    let variants = T::variants();
+    let cur_name = variants.get(idx).copied().unwrap_or("-");
+    let mut changed = false;
+    let cb = egui::ComboBox::from_id_salt(id)
+        .selected_text(
+            egui::RichText::new(cur_name)
+                .font(font_control(scale))
+                .color(palette.text_primary),
+        )
+        .width(width * scale)
+        .height(220.0 * scale)
+        .show_ui(ui, |ui| {
+            for (vi, &vname) in variants.iter().enumerate() {
+                let selected = vi == idx;
+                let text = egui::RichText::new(vname)
+                    .font(font_control(scale))
+                    .color(if selected {
+                        accent_color(accent, 255)
+                    } else {
+                        palette.text_primary
+                    });
+                if ui.selectable_label(selected, text).clicked() {
+                    *value = T::from_index(vi);
+                    changed = true;
+                }
+            }
+        });
+    if cb.response.hovered() && !hint.is_empty() {
+        set_hover_hint(ui.ctx(), hint_title, hint);
+    }
+    changed
+}
+
+/// Fill beneath a curve using dense 4x4 Bayer ordered dithering (batched into 1 Mesh).
+fn paint_bayer_curve_fill(
+    painter: &egui::Painter,
+    rect: Rect,
+    eval_y: impl Fn(f32) -> f32,
+    accent: [f32; 3],
+    scale: f32,
+    base_alpha: f32,
+) {
+    let cell = (2.2 * scale).round().max(2.0);
+    let cols = ((rect.width() / cell).floor() as usize).max(2);
+    let bot = rect.max.y;
+    let sz = egui::vec2(cell, cell);
+    let mut mesh = egui::Mesh::default();
+    for c in 0..cols {
+        let t = c as f32 / (cols - 1) as f32;
+        let x = rect.min.x + c as f32 * cell;
+        let top_y = eval_y(t).clamp(rect.min.y, bot);
+        let span = (bot - top_y).max(1.0);
+        let rows = (span / cell).floor() as usize;
+        for r in 0..rows {
+            let y = top_y + r as f32 * cell;
+            let f = 1.0 - (r as f32 / rows.max(1) as f32);
+            let cov = 0.14 + f * f * 0.86;
+            let thr = BAYER_4X4[((r & 3) << 2) + (c & 3)];
+            if cov > thr {
+                let alpha = (base_alpha * (0.35 + f * 0.65)).clamp(16.0, 220.0) as u8;
+                push_solid_quad(
+                    &mut mesh,
+                    Rect::from_min_size(egui::pos2(x, y), sz),
+                    accent_color(accent, alpha),
+                );
+            }
+        }
+    }
+    if !mesh.indices.is_empty() {
+        painter.add(egui::Shape::mesh(mesh));
+    }
+}
+
+/// Borderless interactive graphical Grain Envelope editor with dense Bayer 4x4 dithered fill.
+#[allow(clippy::too_many_arguments)]
+pub fn ofv_grain_envelope_editor(
+    ui: &mut egui::Ui,
+    _dither_surface: &mut DitherSurfacePainter,
+    preset_param: &EnumParam<GrainEnvPreset>,
+    attack_param: &FloatParam,
+    hold_param: &FloatParam,
+    curve_param: &FloatParam,
+    setter: &ParamSetter,
+    accent: [f32; 3],
+    palette: &ThemePalette,
+    size: egui::Vec2,
+    scale: f32,
+) {
+    ui.vertical(|ui| {
+        ui.spacing_mut().item_spacing.y = 0.0;
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 6.0 * scale;
+            ui.label(
+                egui::RichText::new(tr_ctx(ui.ctx(), "GRAIN SHAPE", "FORMA GRANO"))
+                    .font(font_section(scale))
+                    .color(palette.text_secondary),
+            );
+            let cur_preset = preset_param.value();
+            let cur_idx = cur_preset.to_index();
+            let variants = GrainEnvPreset::variants();
+            let cur_name = variants.get(cur_idx).copied().unwrap_or("Hann");
+            egui::ComboBox::from_id_salt("grain_env_preset_cb")
+                .selected_text(
+                    egui::RichText::new(cur_name)
+                        .font(font_control(scale))
+                        .color(palette.text_primary),
+                )
+                .width(74.0 * scale)
+                .height(190.0 * scale)
+                .show_ui(ui, |ui| {
+                    for (vi, &vname) in variants.iter().enumerate() {
+                        let p = GrainEnvPreset::from_index(vi);
+                        if ui
+                            .selectable_label(
+                                vi == cur_idx,
+                                egui::RichText::new(vname).font(font_control(scale)),
+                            )
+                            .clicked()
+                        {
+                            setter.begin_set_parameter(preset_param);
+                            setter.set_parameter(preset_param, p);
+                            setter.end_set_parameter(preset_param);
+                            if p != GrainEnvPreset::Custom {
+                                let (a, h, c) = grain_env_preset_values(p);
+                                setter.begin_set_parameter(attack_param);
+                                setter.set_parameter(attack_param, a);
+                                setter.end_set_parameter(attack_param);
+                                setter.begin_set_parameter(hold_param);
+                                setter.set_parameter(hold_param, h);
+                                setter.end_set_parameter(hold_param);
+                                setter.begin_set_parameter(curve_param);
+                                setter.set_parameter(curve_param, c);
+                                setter.end_set_parameter(curve_param);
+                            }
+                        }
+                    }
+                });
+        });
+        ui.add_space(4.0 * scale);
+
+        let (rect, resp) = ui.allocate_exact_size(size, Sense::click_and_drag());
+        let mut atk = attack_param.value();
+        let mut hold = hold_param.value();
+        let mut curve = curve_param.value();
+
+        if resp.hovered() || resp.dragged() {
+            set_hover_hint(
+                ui.ctx(),
+                tr_ctx(ui.ctx(), "GRAIN SHAPE", "FORMA DEL GRANO"),
+                tr_ctx(
+                    ui.ctx(),
+                    "Drag handles/canvas to sculpt grain attack, hold plateau, and slope curve",
+                    "Arrastra los nodos para moldear ataque, sostén y curva del grano",
+                ),
+            );
+        }
+
+        if resp.dragged() {
+            if let Some(pos) = resp.interact_pointer_pos() {
+                let nx = ((pos.x - rect.min.x) / rect.width().max(1.0)).clamp(0.0, 1.0);
+                let ny = (1.0 - (pos.y - rect.min.y) / rect.height().max(1.0)).clamp(0.0, 1.0);
+                if ny > 0.68 {
+                    let avail = (1.0 - hold).max(0.06);
+                    let a_end = atk * avail;
+                    if (nx - (a_end + hold)).abs() < (nx - a_end).abs() && nx > a_end {
+                        hold = (nx - a_end).clamp(0.0, 0.90);
+                    } else {
+                        atk = (nx / avail).clamp(0.02, 0.95);
+                    }
+                } else {
+                    atk =
+                        (atk + resp.drag_delta().x / rect.width().max(1.0) * 1.4).clamp(0.02, 0.95);
+                    curve = (curve - resp.drag_delta().y / rect.height().max(1.0) * 2.2)
+                        .clamp(-1.0, 1.0);
+                }
+
+                setter.begin_set_parameter(preset_param);
+                setter.set_parameter(preset_param, GrainEnvPreset::Custom);
+                setter.end_set_parameter(preset_param);
+                setter.begin_set_parameter(attack_param);
+                setter.set_parameter(attack_param, atk);
+                setter.end_set_parameter(attack_param);
+                setter.begin_set_parameter(hold_param);
+                setter.set_parameter(hold_param, hold);
+                setter.end_set_parameter(hold_param);
+                setter.begin_set_parameter(curve_param);
+                setter.set_parameter(curve_param, curve);
+                setter.end_set_parameter(curve_param);
+            }
+        }
+
+        let hover_t = ui.ctx().animate_bool_with_time(
+            resp.id.with("h"),
+            resp.hovered() || resp.dragged(),
+            anim_time(ui.ctx(), 0.14),
+        );
+        let painter = ui.painter_at(rect);
+        painter.rect_filled(rect, 3.0 * scale, palette.well_fill);
+
+        let pad = 5.0 * scale;
+        let inner = rect.shrink2(egui::vec2(pad, pad));
+        paint_bayer_curve_fill(
+            &painter,
+            inner,
+            |t| {
+                let v = eval_grain_envelope(t, atk, hold, curve);
+                inner.max.y - v * inner.height()
+            },
+            accent,
+            scale,
+            115.0 + hover_t * 50.0,
+        );
+
+        let segs = 36usize;
+        let mut pts = Vec::with_capacity(segs + 1);
+        for i in 0..=segs {
+            let t = i as f32 / segs as f32;
+            let v = eval_grain_envelope(t, atk, hold, curve);
+            pts.push(egui::pos2(
+                inner.min.x + t * inner.width(),
+                inner.max.y - v * inner.height(),
+            ));
+        }
+        painter.add(egui::Shape::line(
+            pts,
+            Stroke::new(2.0 * scale, accent_color(accent, 255)),
+        ));
+
+        let avail = (1.0 - hold).max(0.04);
+        let a_end = (atk * avail).clamp(0.01, avail - 0.01);
+        let d_start = (a_end + hold).clamp(a_end, 0.99);
+        let p1 = egui::pos2(inner.min.x + a_end * inner.width(), inner.min.y);
+        let p2 = egui::pos2(inner.min.x + d_start * inner.width(), inner.min.y);
+        if hover_t > 0.02 {
+            paint_square_radial_dither(
+                &painter,
+                p1,
+                9.0 * scale,
+                accent_color(accent, (hover_t * 115.0) as u8),
+                scale,
+            );
+        }
+        painter.rect_filled(
+            Rect::from_center_size(p1, egui::vec2(5.5 * scale, 5.5 * scale)),
+            0.0,
+            palette.text_primary,
+        );
+        if hold > 0.02 {
+            painter.rect_filled(
+                Rect::from_center_size(p2, egui::vec2(5.5 * scale, 5.5 * scale)),
+                0.0,
+                palette.text_primary,
+            );
+        }
+    });
+}
+
+/// Borderless 2D pixel-art Spectral Paint Canvas (`24x12`) with concise non-clipping tool row.
+#[allow(clippy::too_many_arguments)]
+pub fn ofv_spectral_paint_canvas(
+    ui: &mut egui::Ui,
+    dither_surface: &mut DitherSurfacePainter,
+    id: egui::Id,
+    grid: &mut PaintGrid,
+    scan_phase: f32,
+    accent: [f32; 3],
+    palette: &ThemePalette,
+    size: egui::Vec2,
+    scale: f32,
+) -> bool {
+    let mut changed = false;
+    let erase_id = id.with("erase_tool");
+    let mut erase_mode = ui.data_mut(|d| d.get_temp::<bool>(erase_id).unwrap_or(false));
+
+    ui.allocate_ui(egui::vec2(size.x, size.y + 19.0 * scale), |ui| {
+        ui.set_width(size.x);
+        ui.vertical(|ui| {
+            ui.spacing_mut().item_spacing.y = 0.0;
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 3.0 * scale;
+                let bw = ((size.x - 18.0 * scale) / 7.0).max(24.0 * scale);
+                let bh = 16.0 * scale;
+                let tools: [(&str, bool, Option<fn() -> PaintGrid>, Option<[f32; 3]>); 7] = [
+                    ("DRW", !erase_mode, None, None),
+                    ("ERS", erase_mode, None, Some([226.0, 86.0, 96.0])),
+                    ("WV", false, Some(paint_grid_wave), None),
+                    ("DG", false, Some(paint_grid_diag), None),
+                    ("CK", false, Some(paint_grid_checker), None),
+                    ("FL", false, Some(paint_grid_full), None),
+                    ("CL", false, None, None),
+                ];
+                let _ = paint_grid_bands;
+                for (ti, (lbl, act, gen, custom_acc)) in tools.into_iter().enumerate() {
+                    let (brect, bresp) =
+                        ui.allocate_exact_size(egui::vec2(bw, bh), Sense::click());
+                    let ht = ui.ctx().animate_bool_with_time(
+                        bresp.id.with("h"),
+                        bresp.hovered(),
+                        anim_time(ui.ctx(), 0.12),
+                    );
+                    let a_rgb = custom_acc.unwrap_or(accent);
+                    let fill = if act {
+                        accent_color(a_rgb, 232)
+                    } else {
+                        lerp_color(palette.well_fill, palette.bg_elevated, ht)
+                    };
+                    let fg = if act {
+                        Color32::WHITE
+                    } else {
+                        lerp_color(palette.text_secondary, palette.text_primary, ht)
+                    };
+                    ui.painter().rect_filled(brect, 2.0 * scale, fill);
+                    ui.painter().text(
+                        brect.center(),
+                        egui::Align2::CENTER_CENTER,
+                        lbl,
+                        font_micro(scale),
+                        fg,
+                    );
+                    if bresp.hovered() {
+                        set_hover_hint(
+                            ui.ctx(),
+                            "PAINT TOOLS",
+                            "Draw/Erase pixels or stamp Wave, Diagonal, Checker, Full, or Clear",
+                        );
+                    }
+                    if bresp.clicked() {
+                        match ti {
+                            0 => erase_mode = false,
+                            1 => erase_mode = true,
+                            6 => {
+                                *grid = [[false; PAINT_COLS]; PAINT_ROWS];
+                                changed = true;
+                            }
+                            _ => {
+                                if let Some(f) = gen {
+                                    *grid = f();
+                                    changed = true;
+                                }
+                            }
+                        }
+                    }
+                }
+            });
+            ui.add_space(3.0 * scale);
+
+            let (rect, resp) = ui.allocate_exact_size(size, Sense::click_and_drag());
+            if resp.hovered() || resp.dragged() {
+                set_hover_hint(
+                    ui.ctx(),
+                    "SPECTRAL PAINT",
+                    "Left-drag to paint active frequency bands, right-drag to erase",
+                );
+            }
+            let cw = rect.width() / PAINT_COLS as f32;
+            let rh = rect.height() / PAINT_ROWS as f32;
+
+            let right_down = ui.input(|i| i.pointer.secondary_down());
+            if resp.clicked() || resp.dragged() || (resp.hovered() && right_down) {
+                if let Some(pos) = resp
+                    .interact_pointer_pos()
+                    .or_else(|| ui.input(|i| i.pointer.latest_pos()))
+                {
+                    let c = (((pos.x - rect.min.x) / cw) as isize)
+                        .clamp(0, PAINT_COLS as isize - 1) as usize;
+                    let r = (((pos.y - rect.min.y) / rh) as isize)
+                        .clamp(0, PAINT_ROWS as isize - 1) as usize;
+                    let next = !(erase_mode || right_down);
+                    if grid[r][c] != next {
+                        grid[r][c] = next;
+                        changed = true;
+                    }
+                }
+            }
+
+            let painter = ui.painter_at(rect);
+            painter.rect_filled(rect, 2.5 * scale, palette.well_fill);
+
+            // Recessed background checkerboard strictly on 1:1 square pixels (1 textured quad!)
+            dither_surface.paint_square_checkerboard(
+                ui.ctx(),
+                &painter,
+                rect,
+                Color32::from_rgba_unmultiplied(128, 136, 152, 22),
+                (3.0 * scale).round().max(2.0),
+            );
+
+            let active_col = ((scan_phase.clamp(0.0, 0.9999) * PAINT_COLS as f32) as usize)
+                .min(PAINT_COLS - 1);
+
+            // Subtle scanhead column tint
+            painter.rect_filled(
+                Rect::from_min_size(
+                    egui::pos2(rect.min.x + active_col as f32 * cw, rect.min.y),
+                    egui::vec2(cw, rect.height()),
+                ),
+                0.0,
+                accent_color(accent, 42),
+            );
+
+            let mut cells_mesh = egui::Mesh::default();
+            for r in 0..PAINT_ROWS {
+                for c in 0..PAINT_COLS {
+                    if !grid[r][c] {
+                        continue;
+                    }
+                    let cell = Rect::from_min_size(
+                        egui::pos2(
+                            rect.min.x + c as f32 * cw + 0.5 * scale,
+                            rect.min.y + r as f32 * rh + 0.5 * scale,
+                        ),
+                        egui::vec2((cw - scale).max(1.0), (rh - scale).max(1.0)),
+                    );
+                    let is_head = c == active_col;
+                    let col = if is_head {
+                        palette.text_primary
+                    } else {
+                        let bright = 175.0 + (1.0 - r as f32 / PAINT_ROWS as f32) * 80.0;
+                        accent_color(accent, bright as u8)
+                    };
+                    push_solid_quad(&mut cells_mesh, cell, col);
+                }
+            }
+            if !cells_mesh.indices.is_empty() {
+                painter.add(egui::Shape::mesh(cells_mesh));
+            }
+        });
+    });
+
+    ui.data_mut(|d| d.insert_temp(erase_id, erase_mode));
+    changed
+}
+
+/// Borderless live waveshaper transfer curve visualizer with Bayer 4x4 fill & radial signal glow.
+#[allow(clippy::too_many_arguments)]
+pub fn ofv_furnace_curve_preview(
+    ui: &mut egui::Ui,
+    _dither_surface: &mut DitherSurfacePainter,
+    mode: FurnaceMode,
+    drive: f32,
+    bias: f32,
+    in_level: f32,
+    accent: [f32; 3],
+    palette: &ThemePalette,
+    size: egui::Vec2,
+    scale: f32,
+) {
+    let (rect, resp) = ui.allocate_exact_size(size, Sense::hover());
+    if resp.hovered() {
+        set_hover_hint(
+            ui.ctx(),
+            "TRANSFER CURVE",
+            "Live waveshaper curve showing input-to-output harmonic distortion",
+        );
+    }
+    let painter = ui.painter_at(rect);
+    painter.rect_filled(rect, 3.0 * scale, palette.well_fill);
+
+    let c = rect.center();
+    let pad = 6.0 * scale;
+    let inner = rect.shrink2(egui::vec2(pad, pad));
+    let iw = inner.width();
+    let ih = inner.height() * 0.48;
+
+    // Dense Bayer 4x4 shaded area between curve and center axis (batched into 1 Mesh)
+    let cell = (2.2 * scale).round().max(2.0);
+    let cols = ((iw / cell).floor() as usize).max(2);
+    let sz = egui::vec2(cell, cell);
+    let shade_col = accent_color(accent, 96);
+    let mut mesh = egui::Mesh::default();
+    for col in 0..cols {
+        let u = col as f32 / (cols - 1) as f32;
+        let x = -1.0 + 2.0 * u;
+        let yv = eval_furnace_curve(x, mode, drive, bias).clamp(-1.05, 1.05);
+        let px = inner.min.x + col as f32 * cell;
+        let py = c.y - yv * ih;
+        let (y0, y1) = if py < c.y { (py, c.y) } else { (c.y, py) };
+        let rows = ((y1 - y0) / cell).floor() as usize;
+        for r in 0..rows {
+            let yy = y0 + r as f32 * cell;
+            let dist_curve = (yy - py).abs() / (y1 - y0).max(1.0);
+            let cov = (0.12 + (1.0 - dist_curve) * 0.65).clamp(0.0, 0.85);
+            if cov > BAYER_4X4[((r & 3) << 2) + (col & 3)] {
+                push_solid_quad(&mut mesh, Rect::from_min_size(egui::pos2(px, yy), sz), shade_col);
+            }
+        }
+    }
+    if !mesh.indices.is_empty() {
+        painter.add(egui::Shape::mesh(mesh));
+    }
+
+    painter.line_segment(
+        [egui::pos2(inner.min.x, c.y), egui::pos2(inner.max.x, c.y)],
+        Stroke::new(scale.max(0.8), palette.border),
+    );
+    painter.line_segment(
+        [egui::pos2(c.x, inner.min.y), egui::pos2(c.x, inner.max.y)],
+        Stroke::new(scale.max(0.8), palette.border),
+    );
+
+    let segs = 48usize;
+    let mut pts = Vec::with_capacity(segs + 1);
+    for i in 0..=segs {
+        let x = -1.0 + 2.0 * (i as f32 / segs as f32);
+        let y = eval_furnace_curve(x, mode, drive, bias).clamp(-1.05, 1.05);
+        pts.push(egui::pos2(inner.min.x + (x * 0.5 + 0.5) * iw, c.y - y * ih));
+    }
+    painter.add(egui::Shape::line(
+        pts,
+        Stroke::new(2.0 * scale, accent_color(accent, 255)),
+    ));
+
+    let sx = in_level.clamp(0.0, 1.0);
+    let sy = eval_furnace_curve(sx, mode, drive, bias).clamp(-1.05, 1.05);
+    let dot = egui::pos2(inner.min.x + (sx * 0.5 + 0.5) * iw, c.y - sy * ih);
+    paint_square_radial_dither(
+        &painter,
+        dot,
+        12.0 * scale,
+        accent_color(accent, 165),
+        scale,
+    );
+    painter.circle_filled(dot, 3.2 * scale, palette.text_primary);
+}
+
+/// Borderless interactive 16-point curve editor with dense Bayer 4x4 fill & dithered scanhead wake.
+#[allow(clippy::too_many_arguments)]
+pub fn ofv_shaper_curve_editor(
+    ui: &mut egui::Ui,
+    curve: &mut [f32; SHAPER_POINTS],
+    phase: f32,
+    accent: [f32; 3],
+    palette: &ThemePalette,
+    size: egui::Vec2,
+    scale: f32,
+) -> bool {
+    let mut changed = false;
+    ui.allocate_ui(egui::vec2(size.x, size.y + 19.0 * scale), |ui| {
+        ui.set_width(size.x);
+        ui.vertical(|ui| {
+            ui.spacing_mut().item_spacing.y = 0.0;
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 3.0 * scale;
+                let bw = ((size.x - 15.0 * scale) / 6.0).max(22.0 * scale);
+                let bh = 16.0 * scale;
+                for (name, preset) in [
+                    ("CHP", SHAPER_CHOP),
+                    ("SWL", SHAPER_SWELL),
+                    ("SAW", SHAPER_SAW),
+                    ("GTE", SHAPER_GATE),
+                    ("DCK", SHAPER_DUCK),
+                    ("1/2", SHAPER_HALF),
+                ] {
+                    let (brect, bresp) =
+                        ui.allocate_exact_size(egui::vec2(bw, bh), Sense::click());
+                    let ht = ui
+                        .ctx()
+                        .animate_bool_with_time(bresp.id.with("h"), bresp.hovered(), 0.12);
+                    ui.painter().rect_filled(
+                        brect,
+                        2.0 * scale,
+                        lerp_color(palette.well_fill, palette.bg_elevated, ht),
+                    );
+                    ui.painter().text(
+                        brect.center(),
+                        egui::Align2::CENTER_CENTER,
+                        name,
+                        font_micro(scale),
+                        lerp_color(palette.text_secondary, palette.text_primary, ht),
+                    );
+                    if bresp.hovered() {
+                        set_hover_hint(
+                            ui.ctx(),
+                            "SHAPER PRESET",
+                            "Load Chop, Swell, Saw, Gate, Sidechain Duck, or flat 1/2 Half-Time curve",
+                        );
+                    }
+                    if bresp.clicked() {
+                        *curve = preset;
+                        changed = true;
+                    }
+                }
+            });
+            ui.add_space(3.0 * scale);
+
+            let (rect, response) = ui.allocate_exact_size(size, Sense::click_and_drag());
+            if response.hovered() || response.dragged() {
+                set_hover_hint(
+                    ui.ctx(),
+                    "SHAPER CURVE",
+                    "Click or drag across the 16 steps to draw tempo-synced modulation",
+                );
+            }
+            if response.dragged() || response.clicked() {
+                if let Some(pos) = response.interact_pointer_pos() {
+                    let idx = (((pos.x - rect.min.x) / rect.width().max(1.0)
+                        * SHAPER_POINTS as f32) as isize)
+                        .clamp(0, SHAPER_POINTS as isize - 1) as usize;
+                    let val = (1.0 - (pos.y - rect.min.y) / rect.height().max(1.0)).clamp(0.0, 1.0);
+                    curve[idx] = val;
+                    changed = true;
+                }
+            }
+
+            let painter = ui.painter_at(rect);
+            painter.rect_filled(rect, 3.0 * scale, palette.well_fill);
+
+            let inner = rect.shrink2(egui::vec2(2.0 * scale, 4.0 * scale));
+            let eval_v = |t: f32| -> f32 {
+                let scaled = t.clamp(0.0, 0.9999) * SHAPER_POINTS as f32;
+                let i0 = (scaled as usize).min(SHAPER_POINTS - 1);
+                let i1 = (i0 + 1) % SHAPER_POINTS;
+                let f = scaled - i0 as f32;
+                let ease = 0.5 - 0.5 * (f * PI).cos();
+                curve[i0] + (curve[i1] - curve[i0]) * ease
+            };
+
+            paint_bayer_curve_fill(
+                &painter,
+                inner,
+                |t| inner.max.y - eval_v(t) * inner.height(),
+                accent,
+                scale,
+                122.0,
+            );
+
+            // Soft Bayer-dithered trailing wake behind moving playhead (batched into 1 Mesh)
+            let ph = phase.clamp(0.0, 1.0);
+            let wake_w = 22.0 * scale;
+            let hx = rect.min.x + ph * rect.width();
+            let cell = (2.5 * scale).round().max(2.0);
+            let wcols = (wake_w / cell).floor() as usize;
+            let wrows = (rect.height() / cell).floor() as usize;
+            let wsz = egui::vec2(cell, cell);
+            let mut wake_mesh = egui::Mesh::default();
+            for c in 0..wcols {
+                let f = 1.0 - (c as f32 / wcols.max(1) as f32);
+                let x = hx - (c + 1) as f32 * cell;
+                if x < rect.min.x {
+                    break;
+                }
+                let col = accent_color(accent, (f * 95.0) as u8);
+                for r in 0..wrows {
+                    if f * 0.65 > BAYER_4X4[((r & 3) << 2) + (c & 3)] {
+                        push_solid_quad(
+                            &mut wake_mesh,
+                            Rect::from_min_size(egui::pos2(x, rect.min.y + r as f32 * cell), wsz),
+                            col,
+                        );
+                    }
+                }
+            }
+            if !wake_mesh.indices.is_empty() {
+                painter.add(egui::Shape::mesh(wake_mesh));
+            }
+
+            let segs = 36usize;
+            let mut pts = Vec::with_capacity(segs + 1);
+            for i in 0..=segs {
+                let t = i as f32 / segs as f32;
+                let v = eval_v(t);
+                pts.push(egui::pos2(
+                    inner.min.x + t * inner.width(),
+                    inner.max.y - v * inner.height(),
+                ));
+            }
+            painter.add(egui::Shape::line(
+                pts,
+                Stroke::new(2.0 * scale, accent_color(accent, 255)),
+            ));
+
+            painter.rect_filled(
+                Rect::from_min_size(
+                    egui::pos2(hx - scale, rect.min.y + 2.0 * scale),
+                    egui::vec2(2.0 * scale, rect.height() - 4.0 * scale),
+                ),
+                0.0,
+                palette.text_primary,
+            );
+        });
+    });
+    changed
+}
+
+/// Cached dynamic 1:1 square-pixel Bayer 4x4 stereo dBFS meter.
+/// Uses the exact same `BAYER_4X4` ordered-dither halftone algorithm as Waveform, Morph,
+/// and surfaces — rendering each channel in 1 single textured quad instead of ~1,000 rects.
+pub struct MeterVisual {
+    tex_l: Option<TextureHandle>,
+    tex_r: Option<TextureHandle>,
+    pixels_l: Vec<Color32>,
+    pixels_r: Vec<Color32>,
+    tex_size: [usize; 2],
+    last_key: [i32; 8],
+}
+
+impl Default for MeterVisual {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl MeterVisual {
+    pub fn new() -> Self {
+        Self {
+            tex_l: None,
+            tex_r: None,
+            pixels_l: Vec::new(),
+            pixels_r: Vec::new(),
+            tex_size: [0, 0],
+            last_key: [-1; 8],
+        }
+    }
+
+    pub fn invalidate_texture(&mut self) {
+        self.tex_l = None;
+        self.tex_r = None;
+        self.tex_size = [0, 0];
+        self.last_key = [-1; 8];
+    }
+
+    fn fill_channel_bayer(
+        pixels: &mut [Color32],
+        tex_w: usize,
+        tex_h: usize,
+        pk_norm: f32,
+        rms_norm: f32,
+        accent: [f32; 3],
+    ) {
+        let amber = [244.0_f32, 186.0, 74.0];
+        let red = [242.0_f32, 74.0, 82.0];
+        let mid = (tex_h as f32 - 1.0) * 0.5;
+        let inv_mid = if mid > 0.0 { 1.0 / mid } else { 0.0 };
+        let aura_end = (pk_norm + 0.025).min(1.0);
+        let peak_span = (pk_norm - rms_norm).max(0.01);
+
+        for y in 0..tex_h {
+            let yd = (y as f32 - mid).abs() * inv_mid;
+            let y_cov = 1.0 - 0.25 * yd * yd;
+            let b_row = (y & 3) << 2;
+            let row_off = y * tex_w;
+            for x in 0..tex_w {
+                let frac = (x as f32 + 0.5) / tex_w as f32;
+                if frac > aura_end || pk_norm <= 0.005 {
+                    pixels[row_off + x] = Color32::TRANSPARENT;
+                    continue;
+                }
+                let rgb = if frac > 0.90 {
+                    red
+                } else if frac > 0.78 {
+                    amber
+                } else {
+                    accent
+                };
+                let thr = BAYER_4X4[b_row + (x & 3)];
+                pixels[row_off + x] = if frac <= rms_norm {
+                    let cov = 0.92 * y_cov;
+                    if cov > thr {
+                        accent_color(rgb, 242)
+                    } else {
+                        accent_color(rgb, 130)
+                    }
+                } else if frac <= pk_norm {
+                    let t = (frac - rms_norm) / peak_span;
+                    let cov = (0.78 - 0.62 * t) * y_cov;
+                    if cov > thr {
+                        accent_color(rgb, (220.0 - 65.0 * t) as u8)
+                    } else {
+                        Color32::TRANSPARENT
+                    }
+                } else {
+                    let t = (frac - pk_norm) / 0.025;
+                    let cov = (1.0 - t) * 0.28 * y_cov;
+                    if cov > thr {
+                        accent_color(rgb, 115)
+                    } else {
+                        Color32::TRANSPARENT
+                    }
+                };
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw(
+        &mut self,
+        ui: &mut egui::Ui,
+        peak_l: f32,
+        peak_r: f32,
+        rms_l: f32,
+        rms_r: f32,
+        hold_l: f32,
+        hold_r: f32,
+        limiter_hit: f32,
+        accent: [f32; 3],
+        palette: &ThemePalette,
+        size: egui::Vec2,
+        scale: f32,
+    ) {
+        let (rect, resp) = ui.allocate_exact_size(size, Sense::hover());
+        if resp.hovered() {
+            set_hover_hint(
+                ui.ctx(),
+                tr_ctx(ui.ctx(), "OUTPUT METER", "MEDIDOR DE SALIDA"),
+                tr_ctx(
+                    ui.ctx(),
+                    "True stereo dBFS meter: Bayer 4x4 RMS body, halftone peak & peak-hold",
+                    "Medidor estéreo dBFS real: RMS, pico halftone Bayer y retención",
+                ),
+            );
+        }
+
+        let readout_w = 56.0 * scale;
+        let label_w = 14.0 * scale;
+        let track_x0 = rect.min.x + label_w;
+        let track_x1 = (rect.max.x - readout_w - 6.0 * scale).max(track_x0 + 40.0 * scale);
+        let track_w = (track_x1 - track_x0).max(40.0 * scale);
+        let ruler_h = 14.0 * scale;
+        let bars_h = (rect.height() - ruler_h - 4.0 * scale).max(16.0 * scale);
+        let gap = 4.0 * scale;
+        let bar_h = ((bars_h - gap) * 0.5).max(6.0 * scale);
+
+        let pk_nl = db_to_meter_norm(linear_to_db(peak_l));
+        let pk_nr = db_to_meter_norm(linear_to_db(peak_r));
+        let rms_nl = db_to_meter_norm(linear_to_db(rms_l));
+        let rms_nr = db_to_meter_norm(linear_to_db(rms_r));
+        let hold_nl = db_to_meter_norm(linear_to_db(hold_l));
+        let hold_nr = db_to_meter_norm(linear_to_db(hold_r));
+
+        let cell = (2.0 * scale).round().max(2.0);
+        let tex_w = ((track_w / cell).round() as usize).clamp(32, 480);
+        let tex_h = ((bar_h / cell).round() as usize).clamp(4, 20);
+        let size_changed = self.tex_size != [tex_w, tex_h];
+
+        let key = [
+            (pk_nl * 255.0).round() as i32,
+            (pk_nr * 255.0).round() as i32,
+            (rms_nl * 255.0).round() as i32,
+            (rms_nr * 255.0).round() as i32,
+            accent[0].round() as i32,
+            accent[1].round() as i32,
+            accent[2].round() as i32,
+            if palette.is_dark { 1 } else { 0 },
+        ];
+
+        if self.tex_l.is_none() || self.tex_r.is_none() || size_changed || key != self.last_key {
+            self.last_key = key;
+            if size_changed {
+                self.tex_size = [tex_w, tex_h];
+                self.pixels_l.resize(tex_w * tex_h, Color32::TRANSPARENT);
+                self.pixels_r.resize(tex_w * tex_h, Color32::TRANSPARENT);
+            }
+            Self::fill_channel_bayer(&mut self.pixels_l, tex_w, tex_h, pk_nl, rms_nl, accent);
+            Self::fill_channel_bayer(&mut self.pixels_r, tex_w, tex_h, pk_nr, rms_nr, accent);
+
+            let opts = TextureOptions {
+                magnification: TextureFilter::Nearest,
+                minification: TextureFilter::Nearest,
+                wrap_mode: TextureWrapMode::ClampToEdge,
+                ..Default::default()
+            };
+            let img_l = ColorImage {
+                size: [tex_w, tex_h],
+                pixels: self.pixels_l.clone(),
+            };
+            let img_r = ColorImage {
+                size: [tex_w, tex_h],
+                pixels: self.pixels_r.clone(),
+            };
+            if size_changed || self.tex_l.is_none() || self.tex_r.is_none() {
+                self.tex_l = Some(ui.ctx().load_texture("ofv_meter_l", img_l, opts));
+                self.tex_r = Some(ui.ctx().load_texture("ofv_meter_r", img_r, opts));
+            } else {
+                if let Some(t) = &mut self.tex_l {
+                    t.set(img_l, opts);
+                }
+                if let Some(t) = &mut self.tex_r {
+                    t.set(img_r, opts);
+                }
+            }
+        }
+
+        let painter = ui.painter_at(rect);
+        let red = [242.0_f32, 74.0, 82.0];
+        let uv_full = Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
+
+        for (ch, (ch_lbl, hold_norm, tex_opt)) in [
+            ("L", hold_nl, &self.tex_l),
+            ("R", hold_nr, &self.tex_r),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let by = rect.min.y + ch as f32 * (bar_h + gap);
+            let bar_rect =
+                Rect::from_min_size(egui::pos2(track_x0, by), egui::vec2(track_w, bar_h));
+            painter.rect_filled(bar_rect, 2.0 * scale, palette.well_fill);
+            painter.text(
+                egui::pos2(rect.min.x + 2.0 * scale, bar_rect.center().y),
+                egui::Align2::LEFT_CENTER,
+                ch_lbl,
+                font_micro(scale),
+                palette.text_muted,
+            );
+            if let Some(tex) = tex_opt {
+                painter.image(tex.id(), bar_rect, uv_full, Color32::WHITE);
+            }
+            if hold_norm > 0.02 {
+                let hx = track_x0 + hold_norm * track_w;
+                let hcol = if hold_norm > 0.91 || limiter_hit > 0.08 {
+                    accent_color(red, 255)
+                } else {
+                    palette.text_primary
+                };
+                painter.rect_filled(
+                    Rect::from_min_size(
+                        egui::pos2(hx - scale, by),
+                        egui::vec2(2.2 * scale, bar_h),
+                    ),
+                    0.0,
+                    hcol,
+                );
+            }
+        }
+
+        let ruler_y = rect.min.y + bars_h + 2.0 * scale;
+        for &(db, lbl) in &[
+            (-48.0_f32, "-48"),
+            (-36.0, "-36"),
+            (-24.0, "-24"),
+            (-12.0, "-12"),
+            (-6.0, "-6"),
+            (-3.0, "-3"),
+            (0.0, "0"),
+        ] {
+            let n = db_to_meter_norm(db);
+            let tx = track_x0 + n * track_w;
+            painter.rect_filled(
+                Rect::from_min_size(
+                    egui::pos2(tx, rect.min.y),
+                    egui::vec2(scale.max(0.8), bars_h),
+                ),
+                0.0,
+                palette.border,
+            );
+            painter.text(
+                egui::pos2(tx, ruler_y + ruler_h * 0.5),
+                egui::Align2::CENTER_CENTER,
+                lbl,
+                font_micro(scale),
+                if db == 0.0 {
+                    Color32::from_rgb(244, 92, 92)
+                } else {
+                    palette.text_muted
+                },
+            );
+        }
+
+        let max_db = linear_to_db(hold_l.max(hold_r));
+        let txt = if limiter_hit > 0.08 || max_db >= -0.05 {
+            "CLIP".to_string()
+        } else if max_db <= -59.5 {
+            "-inf dB".to_string()
+        } else {
+            format!("{max_db:+.1} dB")
+        };
+        let txt_col = if limiter_hit > 0.08 || max_db >= -0.05 {
+            Color32::from_rgb(248, 86, 86)
+        } else {
+            palette.text_primary
+        };
+        painter.text(
+            egui::pos2(rect.max.x - 2.0 * scale, rect.min.y + bars_h * 0.5),
+            egui::Align2::RIGHT_CENTER,
+            txt,
+            font_control(scale),
+            txt_col,
+        );
+    }
+}
+
+/// Bottom Capture & Drag-to-Playlist WAV export bar (bordered exception #2).
+#[allow(clippy::too_many_arguments)]
+pub fn ofv_capture_bar(
+    ui: &mut egui::Ui,
+    dither_surface: &mut DitherSurfacePainter,
+    recorder: &CaptureRecorder,
+    cached_wav_path: &mut Option<PathBuf>,
+    cached_capture_gen: &mut u64,
+    drag_status: &mut String,
+    accent: [f32; 3],
+    palette: &ThemePalette,
+    scale: f32,
+) {
+    let time = ui.input(|i| i.time) as f32;
+    let cap_state = recorder.state();
+    let rec_rgb = [238.0_f32, 72.0, 84.0];
+    let dur_secs = recorder.duration_secs();
+    let cur_gen = recorder.capture_gen();
+
+    if *cached_capture_gen != cur_gen {
+        *cached_capture_gen = cur_gen;
+        *cached_wav_path = None;
+        drag_status.clear();
+    }
+
+    if cap_state == CaptureState::Ready && cached_wav_path.is_none() {
+        match recorder.export_wav() {
+            Ok(p) => {
+                *cached_wav_path = Some(p);
+                drag_status.clear();
+            }
+            Err(e) => {
+                *drag_status = e;
+            }
+        }
+    }
+
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 6.0 * scale;
+
+        let is_rec = cap_state == CaptureState::Recording;
+        let rec_lbl = if is_rec {
+            tr_ctx(ui.ctx(), "STOP", "PARAR")
+        } else {
+            tr_ctx(ui.ctx(), "REC", "GRAB")
+        };
+        let (rec_rect, rec_resp) =
+            ui.allocate_exact_size(egui::vec2(64.0 * scale, 26.0 * scale), Sense::click());
+        if rec_resp.hovered() {
+            set_hover_hint(
+                ui.ctx(),
+                tr_ctx(ui.ctx(), "REC / STOP", "GRABAR / PARAR"),
+                tr_ctx(
+                    ui.ctx(),
+                    "Capture plugin output to a 24-bit WAV file for instant drag-and-drop",
+                    "Graba la salida en WAV 24-bit para arrastrarla al playlist",
+                ),
+            );
+        }
+        let r_ht = ui.ctx().animate_bool_with_time(
+            rec_resp.id.with("h"),
+            rec_resp.hovered(),
+            anim_time(ui.ctx(), 0.12),
+        );
+        let r_at = ui.ctx().animate_bool_with_time(
+            rec_resp.id.with("a"),
+            is_rec,
+            anim_time(ui.ctx(), 0.16),
+        );
+        let r_fill = lerp_color(
+            lerp_color(palette.well_fill, palette.bg_elevated, r_ht),
+            accent_color(rec_rgb, 236),
+            r_at,
+        );
+        let r_border = lerp_color(palette.border_strong, accent_color(rec_rgb, 255), r_at.max(r_ht));
+        let rp = ui.painter();
+        rp.rect_filled(rec_rect, 2.5 * scale, r_fill);
+        rp.rect_stroke(
+            rec_rect,
+            2.5 * scale,
+            Stroke::new(scale, r_border),
+            egui::StrokeKind::Inside,
+        );
+        let ic = egui::pos2(rec_rect.min.x + 13.0 * scale, rec_rect.center().y);
+        if is_rec {
+            rp.rect_filled(
+                Rect::from_center_size(ic, egui::vec2(7.0 * scale, 7.0 * scale)),
+                scale,
+                Color32::WHITE,
+            );
+        } else {
+            rp.circle_filled(ic, 3.8 * scale, accent_color(rec_rgb, 255));
+        }
+        rp.text(
+            egui::pos2(rec_rect.min.x + 24.0 * scale, rec_rect.center().y),
+            egui::Align2::LEFT_CENTER,
+            rec_lbl,
+            font_control(scale),
+            if is_rec {
+                Color32::WHITE
+            } else {
+                palette.text_primary
+            },
+        );
+        if rec_resp.clicked() {
+            if is_rec {
+                recorder.stop_recording();
+            } else {
+                recorder.start_recording();
+            }
+        }
+
+        for secs in [4u32, 8u32, 16u32] {
+            let lbl = format!("{secs}s");
+            let br = ofv_pill_button(ui, dither_surface, &lbl, dur_secs == secs, accent, palette, 26.0, scale, true);
+            if br.hovered() {
+                set_hover_hint(ui.ctx(), "CAPTURE LENGTH", "Set max WAV capture duration (4s, 8s, or 16s)");
+            }
+            if br.clicked() {
+                recorder.set_duration_secs(secs);
+            }
+        }
+
+        let right_controls_w = 278.0 * scale;
+        let wf_w = (ui.available_width() - right_controls_w).max(100.0 * scale);
+        let (wf_rect, _) = ui.allocate_exact_size(egui::vec2(wf_w, 26.0 * scale), Sense::hover());
+        let painter = ui.painter_at(wf_rect);
+        painter.rect_filled(wf_rect, 2.5 * scale, palette.well_fill);
+        painter.rect_stroke(
+            wf_rect,
+            2.5 * scale,
+            Stroke::new(scale, palette.border_strong),
+            egui::StrokeKind::Inside,
+        );
+
+        let rec_secs = recorder.recorded_seconds();
+        let target_f = recorder.target_frames() as f32;
+        let rec_f = recorder.recorded_frames() as f32;
+        let progress = (rec_f / target_f.max(1.0)).clamp(0.0, 1.0);
+
+        if is_rec {
+            let prog_rect = Rect::from_min_size(
+                wf_rect.min,
+                egui::vec2(wf_rect.width() * progress, wf_rect.height()),
+            );
+            let pulse = 32.0 + 18.0 * (time * 6.0).sin().abs();
+            paint_bayer_bar(
+                &painter,
+                prog_rect,
+                accent_color(rec_rgb, pulse as u8),
+                3.0 * scale,
+                false,
+            );
+        }
+
+        let mid_y = wf_rect.center().y;
+        let step = (wf_rect.width() - 8.0 * scale) / CAPTURE_PEAKS as f32;
+        let bar_w = (step - scale).max(1.2 * scale);
+        let max_half = wf_rect.height() * 0.42;
+        for i in 0..CAPTURE_PEAKS {
+            let amp = recorder.peaks[i].load(Ordering::Relaxed).clamp(0.0, 1.0);
+            if amp < 0.01 {
+                continue;
+            }
+            let x = wf_rect.min.x + 4.0 * scale + i as f32 * step;
+            let h = (amp * max_half).max(1.5 * scale);
+            let col = if is_rec {
+                accent_color(rec_rgb, 225)
+            } else {
+                accent_color(accent, 230)
+            };
+            painter.rect_filled(
+                Rect::from_min_size(egui::pos2(x, mid_y - h), egui::vec2(bar_w, h * 2.0)),
+                0.0,
+                col,
+            );
+        }
+
+        let status_txt = if !drag_status.is_empty() {
+            drag_status.clone()
+        } else {
+            match cap_state {
+                CaptureState::Idle => format!(
+                    "{} · {dur_secs}s",
+                    tr_ctx(ui.ctx(), "IDLE · CAPTURE", "EN ESPERA · CAPTURA")
+                ),
+                CaptureState::Recording => format!("REC {rec_secs:.1}s / {dur_secs}s"),
+                CaptureState::Ready => format!(
+                    "{} · {rec_secs:.1}s WAV 24-BIT",
+                    tr_ctx(ui.ctx(), "READY", "LISTO")
+                ),
+            }
+        };
+        painter.text(
+            wf_rect.center(),
+            egui::Align2::CENTER_CENTER,
+            status_txt,
+            font_control(scale),
+            palette.text_primary,
+        );
+
+        let ready = cap_state == CaptureState::Ready && cached_wav_path.is_some();
+        let drag_w = 186.0 * scale;
+        let (drag_rect, drag_resp) = ui.allocate_exact_size(
+            egui::vec2(drag_w, 26.0 * scale),
+            if ready { Sense::drag() } else { Sense::hover() },
+        );
+        if drag_resp.hovered() {
+            set_hover_hint(
+                ui.ctx(),
+                "DRAG TO PLAYLIST",
+                "Drag captured 24-bit WAV directly onto the FL Studio playlist",
+            );
+        }
+        let hover_t = ui.ctx().animate_bool_with_time(
+            drag_resp.id.with("h"),
+            ready && drag_resp.hovered(),
+            anim_time(ui.ctx(), 0.12),
+        );
+        let drag_fill = if ready {
+            lerp_color(accent_color(accent, 215), accent_color(accent, 255), hover_t)
+        } else {
+            palette.well_fill
+        };
+        let p = ui.painter();
+        p.rect_filled(drag_rect, 2.5 * scale, drag_fill);
+        if ready && !is_reduce_motion(ui.ctx()) {
+            let shimmer = 0.5 + 0.5 * (time * 3.4).sin();
+            paint_square_h_dither_fade(
+                p,
+                Rect::from_min_size(
+                    drag_rect.min,
+                    egui::vec2(drag_rect.width() * (0.45 + 0.35 * shimmer), drag_rect.height()),
+                ),
+                Color32::from_rgba_unmultiplied(255, 255, 255, (28.0 + shimmer * 32.0) as u8),
+                scale,
+            );
+        }
+        p.rect_stroke(
+            drag_rect,
+            2.5 * scale,
+            Stroke::new(
+                scale,
+                if ready {
+                    palette.text_primary
+                } else {
+                    palette.border_strong
+                },
+            ),
+            egui::StrokeKind::Inside,
+        );
+
+        let grip_col = if ready {
+            Color32::WHITE
+        } else {
+            palette.text_muted
+        };
+        for row in 0..3 {
+            for col in 0..2 {
+                let gx = drag_rect.min.x + (14.0 + col as f32 * 4.5) * scale;
+                let gy = drag_rect.center().y + (row as f32 - 1.0) * 4.2 * scale;
+                p.rect_filled(
+                    Rect::from_center_size(
+                        egui::pos2(gx, gy),
+                        egui::vec2(2.2 * scale, 2.2 * scale),
+                    ),
+                    0.0,
+                    grip_col,
+                );
+            }
+        }
+        p.text(
+            egui::pos2(drag_rect.center().x + 8.0 * scale, drag_rect.center().y),
+            egui::Align2::CENTER_CENTER,
+            if ready {
+                tr_ctx(ui.ctx(), "DRAG TO PLAYLIST", "ARRASTRA AL PLAYLIST")
+            } else {
+                tr_ctx(ui.ctx(), "RECORD FIRST", "GRABA PRIMERO")
+            },
+            font_control(scale),
+            grip_col,
+        );
+
+        if ready && drag_resp.drag_started() {
+            if let Some(wav_path) = cached_wav_path.as_ref() {
+                if let Err(e) = drag_drop::start_wav_file_drag(wav_path) {
+                    *drag_status = format!("DRAG ERR: {e}");
+                }
+            }
+        }
+
+        let dir_b = ofv_pill_button(ui, dither_surface, "DIR", false, accent, palette, 26.0, scale, true);
+        if dir_b.hovered() {
+            set_hover_hint(ui.ctx(), "DIR", "Open the captured WAV files folder in Explorer");
+        }
+        if dir_b.clicked() {
+            drag_drop::open_folder(&captures_dir());
+        }
+        let clr_b = ofv_pill_button(ui, dither_surface, "x", false, accent, palette, 26.0, scale, true);
+        if clr_b.hovered() {
+            set_hover_hint(ui.ctx(), "CLEAR", "Discard the current captured audio clip");
+        }
+        if clr_b.clicked() {
+            recorder.clear();
+            *cached_wav_path = None;
+            drag_status.clear();
+        }
+    });
+}
+
+/// Strictly 4:3 aspect-ratio-locked resize handles on right edge, bottom edge, and bottom-right corner.
+pub fn ofv_aspect_resize_handles(
+    ctx: &egui::Context,
+    window_state: &AspectWindowState,
+    accent: [f32; 3],
+    palette: &ThemePalette,
+    scale: f32,
+) {
+    use crate::ui::editor::{BASE_HEIGHT, BASE_WIDTH};
+
+    let screen = ctx.screen_rect();
+    let edge = 10.0 * scale;
+    let corner = 24.0 * scale;
+
+    egui::Area::new(egui::Id::new("ofv_aspect_resize_handles"))
+        .order(egui::Order::Foreground)
+        .fixed_pos(screen.min)
+        .interactable(true)
+        .show(ctx, |ui| {
+            let r_rect = Rect::from_min_max(
+                egui::pos2(screen.max.x - edge, screen.min.y + edge),
+                egui::pos2(screen.max.x, screen.max.y - corner),
+            );
+            let r_resp = ui.interact(r_rect, egui::Id::new("rsz_right"), Sense::drag());
+            if r_resp.hovered() || r_resp.dragged() {
+                ctx.set_cursor_icon(CursorIcon::ResizeHorizontal);
+            }
+            if r_resp.dragged() {
+                if let Some(pos) = r_resp.interact_pointer_pos() {
+                    window_state.request_scale((pos.x - screen.min.x) / BASE_WIDTH);
+                }
+            }
+            if r_resp.drag_stopped() {
+                window_state.save_current_scale();
+            }
+
+            let b_rect = Rect::from_min_max(
+                egui::pos2(screen.min.x + edge, screen.max.y - edge),
+                egui::pos2(screen.max.x - corner, screen.max.y),
+            );
+            let b_resp = ui.interact(b_rect, egui::Id::new("rsz_bottom"), Sense::drag());
+            if b_resp.hovered() || b_resp.dragged() {
+                ctx.set_cursor_icon(CursorIcon::ResizeVertical);
+            }
+            if b_resp.dragged() {
+                if let Some(pos) = b_resp.interact_pointer_pos() {
+                    window_state.request_scale((pos.y - screen.min.y) / BASE_HEIGHT);
+                }
+            }
+            if b_resp.drag_stopped() {
+                window_state.save_current_scale();
+            }
+
+            let c_rect = Rect::from_min_max(
+                egui::pos2(screen.max.x - corner, screen.max.y - corner),
+                screen.max,
+            );
+            let c_resp = ui.interact(c_rect, egui::Id::new("rsz_corner"), Sense::drag());
+            if c_resp.hovered() || c_resp.dragged() {
+                ctx.set_cursor_icon(CursorIcon::ResizeNwSe);
+            }
+            if c_resp.dragged() {
+                if let Some(pos) = c_resp.interact_pointer_pos() {
+                    let sx = (pos.x - screen.min.x) / BASE_WIDTH;
+                    let sy = (pos.y - screen.min.y) / BASE_HEIGHT;
+                    window_state.request_scale(0.5 * (sx + sy));
+                }
+            }
+            if c_resp.drag_stopped() {
+                window_state.save_current_scale();
+            }
+
+            let ch = ui.ctx().animate_bool_with_time(
+                egui::Id::new("rsz_c_h"),
+                c_resp.hovered() || c_resp.dragged(),
+                anim_time(ctx, 0.12),
+            );
+            let gcol = lerp_color(palette.text_muted, accent_color(accent, 255), ch);
+            let painter = ui.painter();
+            for row in 0..3 {
+                for col in 0..=row {
+                    let px = screen.max.x - (5.0 + col as f32 * 4.5) * scale;
+                    let py = screen.max.y - (5.0 + (2 - row) as f32 * 4.5) * scale;
+                    if (row + col) >= 1 {
+                        painter.rect_filled(
+                            Rect::from_center_size(
+                                egui::pos2(px, py),
+                                egui::vec2(2.6 * scale, 2.6 * scale),
+                            ),
+                            0.0,
+                            gcol,
+                        );
+                    }
+                }
+            }
+        });
+}
