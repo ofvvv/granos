@@ -233,12 +233,9 @@ impl CloudEngine {
 
         let grain_sec = sync_div_to_seconds(p.sync, p.bpm, (p.size_ms * 0.001).clamp(0.008, 0.5));
         let target_grains = p.max_grains.clamp(1, MAX_CLOUD_GRAINS) as f32;
-        // Couple spawn rate to target grain count (Little's Law: N = rate * duration)
-        // so increasing `Grains` actually fills up to the requested simultaneous voices
-        // while `Density` still scales spacing organically around the default 14 Hz.
-        let density_mul = (p.density.clamp(1.0, 72.0) / 14.0).clamp(0.18, 4.0);
-        let eff_hz =
-            ((target_grains / grain_sec.max(0.012)) * density_mul * 1.12).clamp(1.0, 1800.0);
+        // Direct polyphony coupling: `Grains` = active overlapping voices, `Size` = grain duration.
+        // Slight 1.08x headroom offsets spawn jitter so active voices stay steadily at `Grains`.
+        let eff_hz = ((target_grains / grain_sec.max(0.010)) * 1.08).clamp(1.0, 1800.0);
         let samples_per_grain = (self.sample_rate / eff_hz).max(16.0);
         self.spawn_counter -= 1.0;
         let mut spawned_now = 0usize;

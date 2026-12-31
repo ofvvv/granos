@@ -1,4 +1,4 @@
-# grano — Architecture & Design System (v13)
+# granos — Architecture & Design System (v14)
 
 Native Rust VST3 / CLAP multi-engine granular synthesis, spectral time-stretch, and modular serial FX rack plugin built with `nih-plug`, `egui-baseview`, `egui 0.31.1`, `arc-swap`, and `rustfft`.
 
@@ -41,12 +41,12 @@ Transparent Output Gain (32-bit float, NO master limiter/clipper; finite/NaN gua
 
 ---
 
-## 2. grano Design System & Visual Rules (v13)
+## 2. granos Design System & Visual Rules (v14)
 
 Every UI edit **MUST** obey all rules below.
 
 ### 2.1 Window Geometry, Aspect Ratio & Spacing Budget
-- **Plugin & brand name**: **`grano`** (`OfvGrain::NAME = "grano"`, bundle `grano.vst3` / `grano.clap` via `bundler.toml`). Clicking **`grano`** (`InstrumentSerif-Italic`) in the top-left header opens the compact centered Bayer-bordered Settings modal (`src/ui/settings_modal.rs`) with Language (**English / Español**), **Reduce Animations** toggle, and a **reverse-relief (debossed) metallic `made by ofv` engraving** directly on the modal surface (no gray box behind it).
+- **Plugin & brand name**: **`granos`** (`OfvGrain::NAME = "granos"`, bundle `granos.vst3` / `grano` cleaned automatically via `bundler.toml` & `xtask`). Clicking **`granos`** (`InstrumentSerif-Italic`) in the top-left header opens the compact centered Bayer-bordered Settings modal (`src/ui/settings_modal.rs`) with Language (**English / Español**), **Reduce Animations** toggle, and a **reverse-relief (debossed) metallic `made by ofv` engraving** directly on the modal surface (no gray box behind it).
 - **DAW & Ableton Live compatibility**: Physical HiDPI pixel scaling on `queue.resize`, verified across `44.1 / 48 / 96 / 192 kHz` and variable buffer sizes (`0..1024`), plus real Win32 VST3 COM Factory load/scan/unload verification.
 - **Canonical base size**: `1120 × 840` (`4:3` strictly locked aspect ratio).
 - **Default scale, theme, language & motion**: `125%` (`1400 × 1050`), **Light mode (`ui_dark = false`)**, **English (`UiLang::En`)**, and **animations enabled (`reduce_motion = false`)**, all persisted automatically in `%APPDATA%\OFV Audio\ofv_grain\prefs.json` (backward-compatible with legacy JSON).
@@ -95,7 +95,7 @@ Every UI edit **MUST** obey all rules below.
 ### 2.5 Dynamic Animated Engine Deck
 - Constant horizontal knob spacing across all engines: `ENGINE_KNOB_GAP = 9.0`.
 - Engine panel width smoothly animates (`ctx.animate_value_with_time`, `0.22s`) centered horizontally over the live animated background:
-  - `Cloud`: `1076 * s` (11 knobs + Sync/Scale + Grain Shape)
+  - `Cloud`: `1013 * s` (10 knobs: `Grains` + `Size` directly coupled, independent of legacy `density`, + Sync/Scale + Grain Shape)
   - `Quantic`: `915 * s` (10 knobs + Grain Shape)
   - `Stretch`: `523 * s` (8 knobs)
 - Sub-groups inside `eng_inner` (`90 * s` tall) use explicit vertically centered child rects (`KNOB_SLOT_H = 56`, Sync/Scale column = `74`, Grain Shape = `74` with `48` canvas) so nothing ever overflows.
@@ -116,7 +116,7 @@ Every UI edit **MUST** obey all rules below.
 - **Zero-FX start**: Plugin initializes with 0 FX cards in the chain.
 
 ### 2.8 Typography
-- `InstrumentSerif-Italic` (`font_brand`): **exclusively** for the `grano` logo mark and the debossed metallic `made by ofv` signature inside Settings.
+- `InstrumentSerif-Italic` (`font_brand`): **exclusively** for the `granos` logo mark and the debossed metallic `made by ofv` signature inside Settings.
 - `JetBrains Mono` (`Medium` & `Regular`): **all** other text across the plugin (buttons, section headers, knob labels, tabular readouts, descriptions, preset browser).
 
 ### 2.9 Copyright-Free Naming Policy
@@ -158,5 +158,5 @@ Every UI edit **MUST** obey all rules below.
 
 ### Build, Test & Deploy
 - Tests: `cargo test --lib --offline`
-- Bundle + install to `C:\Program Files\Common Files\VST3\grano.vst3`: `cargo xtask deploy`
+- Bundle + install to `C:\Program Files\Common Files\VST3\granos.vst3`: `cargo xtask deploy`
 - Binary verification: confirm `InitDll`, `ExitDll`, `GetPluginFactory` exports and zero MinGW runtime DLL imports via `objdump -p`.

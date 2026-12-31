@@ -2,8 +2,8 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
-const VST3_BUNDLE_NAME: &str = "grano.vst3";
-const LEGACY_VST3_BUNDLE_NAME: &str = "ofv_grain.vst3";
+const VST3_BUNDLE_NAME: &str = "granos.vst3";
+const LEGACY_VST3_BUNDLES: &[&str] = &["ofv_grain.vst3", "grano.vst3"];
 const WINDOWS_VST3_DIR: &str = r"C:\Program Files\Common Files\VST3";
 
 fn copy_dir_recursive(src: &Path, dst: &Path) -> io::Result<()> {
@@ -66,9 +66,11 @@ fn install_vst3_windows() {
         }
     }
 
-    let legacy = dst_root.join(LEGACY_VST3_BUNDLE_NAME);
-    if legacy.exists() {
-        let _ = fs::remove_dir_all(&legacy);
+    for old_name in LEGACY_VST3_BUNDLES {
+        let legacy = dst_root.join(old_name);
+        if legacy.exists() {
+            let _ = fs::remove_dir_all(&legacy);
+        }
     }
 
     if dst.exists() {

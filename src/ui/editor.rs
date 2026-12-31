@@ -206,7 +206,7 @@ where
         let window = EguiWindow::open_parented(
             &ParentWindowHandleAdapter(parent),
             WindowOpenOptions {
-                title: String::from("grano"),
+                title: String::from("granos"),
                 size: Size::new(unscaled_width as f64, unscaled_height as f64),
                 scale: scaling_factor
                     .map(|factor| WindowScalePolicy::ScaleFactor(factor as f64))

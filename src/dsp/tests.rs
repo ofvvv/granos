@@ -63,6 +63,22 @@ fn cloud_respects_max_grains_and_independent_playheads() {
         "Expected 12..=16 active grains at default Cloud settings, got {active_def}"
     );
 
+    // Changing legacy `density` (1 Hz vs 60 Hz) must NOT starve Cloud's `Grains + Size` count
+    cloud.reset();
+    let mut snap_low_d = CloudParamsSnapshot::from_params(&params, 120.0);
+    snap_low_d.density = 1.0;
+    for i in 0..22050 {
+        let s = (TAU * 220.0 * i as f32 / sr).sin() * 0.5;
+        ring.push(s, s);
+        let (l, r) = cloud.process_sample(&mut ring, &snap_low_d, &tel);
+        assert!(l.is_finite() && r.is_finite());
+    }
+    let active_low_d = tel.cloud_active_grains.load(Ordering::Relaxed);
+    assert!(
+        (12..=16).contains(&active_low_d),
+        "Expected Grains + Size to stay independent of density=1 Hz, got {active_low_d}"
+    );
+
     // Lowering max_grains cap to 4 must still strictly cap polyphony
     cloud.reset();
     let mut snap = CloudParamsSnapshot::from_params(&params, 120.0);
@@ -477,7 +493,7 @@ fn ableton_and_daw_variable_buffers_and_sample_rates() {
     use crate::OfvGrain;
     use nih_plug::prelude::Plugin;
 
-    assert_eq!(OfvGrain::NAME, "grano");
+    assert_eq!(OfvGrain::NAME, "granos");
 
     let tel = UiTelemetry::new();
     let params = OfvGrainParams::default();

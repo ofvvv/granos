@@ -323,7 +323,7 @@ pub fn draw_ui(
 
             // Dynamic animated Engine Controls width with constant 9*s knob spacing across all modes
             let target_eng_w = match active_engine {
-                EngineMode::Cloud => cw,
+                EngineMode::Cloud => (1013.0 * s).min(cw),
                 EngineMode::Quantic => (915.0 * s).min(cw),
                 EngineMode::Stretch => (523.0 * s).min(cw),
             };
@@ -376,10 +376,10 @@ pub fn draw_ui(
             );
             hdr_ui.spacing_mut().item_spacing.x = 6.0 * s;
 
-            // Clickable `grano` brand mark -> opens compact centered Settings modal
+            // Clickable `granos` brand mark -> opens compact centered Settings modal
             let brand_font = font_brand(s);
             let brand_galley = hdr_ui.painter().layout_no_wrap(
-                "grano".to_string(),
+                "granos".to_string(),
                 brand_font.clone(),
                 palette.text_primary,
             );
@@ -391,7 +391,7 @@ pub fn draw_ui(
                 hdr_ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
                 set_hover_hint(
                     ctx,
-                    "GRANO",
+                    "GRANOS",
                     tr(
                         lang,
                         "Open settings (language & reduce animations)",
@@ -407,7 +407,7 @@ pub fn draw_ui(
             hdr_ui.painter().text(
                 brand_rect.center(),
                 egui::Align2::CENTER_CENTER,
-                "grano",
+                "granos",
                 brand_font,
                 crate::ui::theme::lerp_color(
                     palette.text_primary,
@@ -1076,7 +1076,7 @@ fn draw_cloud_deck(
     let max_g = params.cloud_max_grains.value();
     let grains_txt = format!("{active_g}/{max_g}");
     let gap = ENGINE_KNOB_GAP * s;
-    let knobs_w = 11.0 * KNOB_SLOT_W * s + 10.0 * gap;
+    let knobs_w = 10.0 * KNOB_SLOT_W * s + 9.0 * gap;
     let combo_w = 80.0 * s;
     let env_w = 248.0 * s;
     let col_gap = 18.0 * s;
@@ -1095,8 +1095,7 @@ fn draw_cloud_deck(
     );
     let lang = crate::ui::i18n::ui_lang(ui.ctx());
     kui.spacing_mut().item_spacing.x = gap;
-    ofv_knob_readout(&mut kui, dither_surface, &params.cloud_max_grains, setter, tr(lang, "Grains", "Granos"), &grains_txt, tr(lang, "Maximum simultaneous sounding grains (active/max readout)", "Máximo de granos simultáneos (activos/máx)"), accent, palette, s);
-    ofv_knob(&mut kui, dither_surface, &params.cloud_density, setter, tr(lang, "Density", "Densidad"), tr(lang, "Grain spawn rate scaling around the active grain cap", "Escala la densidad de disparo de los granos"), accent, palette, s);
+    ofv_knob_readout(&mut kui, dither_surface, &params.cloud_max_grains, setter, tr(lang, "Grains", "Granos"), &grains_txt, tr(lang, "Simultaneous overlapping grains (active/target readout)", "Granos simultáneos superpuestos (activos/objetivo)"), accent, palette, s);
     ofv_knob(&mut kui, dither_surface, &params.cloud_size_ms, setter, tr(lang, "Size", "Tamaño"), tr(lang, "Length of each grain in ms (when Sync is Free)", "Duración de cada grano en ms (si Sync es Free)"), accent, palette, s);
     ofv_knob(&mut kui, dither_surface, &params.cloud_position, setter, tr(lang, "Position", "Posición"), tr(lang, "Cloud read position inside the 12s buffer", "Posición de lectura en el buffer de 12s"), accent, palette, s);
     ofv_knob(&mut kui, dither_surface, &params.cloud_spray, setter, tr(lang, "Spray", "Dispers."), tr(lang, "Randomize grain start positions around Playhead", "Dispersa el inicio de los granos alrededor del cabezal"), accent, palette, s);
