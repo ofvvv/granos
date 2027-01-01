@@ -1402,7 +1402,7 @@ pub fn draw_fx_card_rack(
                             card_ui.add_space(6.0 * scale);
                             card_ui.horizontal(|ui| {
                                 ui.spacing_mut().item_spacing.x = 6.0 * scale;
-                                slot_changed |= ofv_raw_enum_combo::<VocoderCarrier>(ui, id_base.with("vc"), &mut p.carrier, 124.0, "MODE", "Spectral (self-colorizer), Ext / MIDI (sidechain synth or MIDI), Whisper, or Self-Robot", live_accent, palette, scale);
+                                slot_changed |= ofv_raw_enum_combo::<VocoderCarrier>(ui, id_base.with("vc"), &mut p.carrier, 124.0, "MODE", "Spectral (self-colorizer), Whisper (airy noise), or Self-Robot — combine with SC/MD toggle for external synth or MIDI!", live_accent, palette, scale);
                                 slot_changed |= ofv_raw_enum_combo::<VocoderOrder>(ui, id_base.with("vo"), &mut p.order, 82.0, "ORDER", "Filterbank slope steepness (1x Soft, 2x Crisp, 3x Sharp)", live_accent, palette, scale);
                                 slot_changed |= ofv_raw_enum_combo::<VocoderDist>(ui, id_base.with("vd"), &mut p.dist, 64.0, "DIST", "Frequency band distribution (Log, Vocal/Mel, or Linear metallic)", live_accent, palette, scale);
                             });

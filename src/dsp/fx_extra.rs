@@ -7,8 +7,8 @@
 
 use crate::dsp::midi::{midi_note_to_hz, MidiState, MAX_MIDI_VOICES};
 use crate::dsp::{
-    hermite, semitones_to_ratio, soft_limit, sync_div_to_seconds, wrap_buffer_pos_f64, DcBlocker,
-    FastRng, OnePoleLp, SvfStereo,
+    hermite, semitones_to_ratio, soft_limit, sync_div_to_seconds, wrap_buffer_pos_f32,
+    wrap_buffer_pos_f64, DcBlocker, FastRng, OnePoleLp, SvfStereo,
 };
 use crate::params::{
     DynamicsMode, MorphFilterType, PitchFreqMode, ResonatorChord, ResonatorMode, SyncDiv,
@@ -621,11 +621,56 @@ impl MorphFilterFx {
 // =========================================================================
 
 pub const VOC_BANDS: usize = 40;
-pub const VOC_GAIN_BARS: usize = 16;
+pub const VOC_GAIN_BARS: usize = 40;
 const VOC_UNI_BUF_LEN: usize = 2048;
 
 pub fn default_voc_band_gains() -> [f32; VOC_GAIN_BARS] {
     [1.0; VOC_GAIN_BARS]
+}
+
+/// Resample a 16-point band curve cleanly onto all 40 vocoder gain points.
+pub fn voc_curve_from_16(src: &[f32; 16]) -> [f32; VOC_GAIN_BARS] {
+    let mut out = [1.0_f32; VOC_GAIN_BARS];
+    for (i, dst) in out.iter_mut().enumerate() {
+        let u = (i as f32 / (VOC_GAIN_BARS - 1) as f32) * 15.0;
+        let i0 = (u.floor() as usize).min(14);
+        let f = u - i0 as f32;
+        *dst = (src[i0] * (1.0 - f) + src[i0 + 1] * f).clamp(0.0, 2.0);
+    }
+    out
+}
+
+mod serde_band_gains {
+    use super::VOC_GAIN_BARS;
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub fn serialize<S: Serializer>(arr: &[f32; VOC_GAIN_BARS], ser: S) -> Result<S::Ok, S::Error> {
+        ser.collect_seq(arr.iter())
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(de: D) -> Result<[f32; VOC_GAIN_BARS], D::Error> {
+        let v = Vec::<f32>::deserialize(de)?;
+        if v.is_empty() {
+            return Ok([1.0; VOC_GAIN_BARS]);
+        }
+        let mut out = [1.0_f32; VOC_GAIN_BARS];
+        if v.len() == VOC_GAIN_BARS {
+            for (i, val) in v.into_iter().enumerate() {
+                out[i] = if val.is_finite() { val.clamp(0.0, 2.0) } else { 1.0 };
+            }
+        } else {
+            let max_i = (v.len() - 1) as f32;
+            for (i, dst) in out.iter_mut().enumerate() {
+                let u = (i as f32 / (VOC_GAIN_BARS - 1) as f32) * max_i;
+                let i0 = (u.floor() as usize).min(v.len() - 1);
+                let i1 = (i0 + 1).min(v.len() - 1);
+                let f = u - i0 as f32;
+                let raw = v[i0] * (1.0 - f) + v[i1] * f;
+                *dst = if raw.is_finite() { raw.clamp(0.0, 2.0) } else { 1.0 };
+            }
+        }
+        Ok(out)
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -634,6 +679,7 @@ pub struct VocoderParams {
     pub carrier: VocoderCarrier,
     pub order: VocoderOrder,
     pub dist: VocoderDist,
+    pub ext_carrier: bool,
     pub bands: f32,
     pub bandwidth: f32,
     pub formant: f32,
@@ -643,6 +689,7 @@ pub struct VocoderParams {
     pub unison: f32,
     pub stereo_width: f32,
     pub freeze: bool,
+    #[serde(default = "default_voc_band_gains", with = "serde_band_gains")]
     pub band_gains: [f32; VOC_GAIN_BARS],
 }
 
@@ -652,6 +699,7 @@ impl Default for VocoderParams {
             carrier: VocoderCarrier::Spectral,
             order: VocoderOrder::Crisp2x,
             dist: VocoderDist::Log,
+            ext_carrier: false,
             bands: 32.0,
             bandwidth: 0.50,
             formant: 0.0,
@@ -818,8 +866,8 @@ impl VocoderFx {
     #[inline]
     fn apply_unison_shimmer(&mut self, xl: f32, xr: f32, amount: f32) -> (f32, f32) {
         let mask = VOC_UNI_BUF_LEN - 1;
-        self.uni_buf_l[self.uni_write] = xl;
-        self.uni_buf_r[self.uni_write] = xr;
+        self.uni_buf_l[self.uni_write] = flush_denorm(xl);
+        self.uni_buf_r[self.uni_write] = flush_denorm(xr);
         self.uni_write = (self.uni_write + 1) & mask;
         if amount <= 0.01 {
             return (xl, xr);
@@ -828,15 +876,19 @@ impl VocoderFx {
         let ms = self.sample_rate * 0.001;
         let dl = (7.0 + (self.uni_phase * TAU).sin() * 4.5 * amount) * ms;
         let dr = (7.0 + (self.uni_phase * TAU).cos() * 4.5 * amount) * ms;
-        let il = (self.uni_write as f32 - dl.clamp(1.0, (VOC_UNI_BUF_LEN - 4) as f32))
-            .rem_euclid(VOC_UNI_BUF_LEN as f32) as usize;
-        let ir = (self.uni_write as f32 - dr.clamp(1.0, (VOC_UNI_BUF_LEN - 4) as f32))
-            .rem_euclid(VOC_UNI_BUF_LEN as f32) as usize;
+        // Safe wrap guaranteed strictly `< VOC_UNI_BUF_LEN` (prevents sub-ULP negative wrap OOB panic)
+        let (il0, tl) = wrap_buffer_pos_f32(
+            self.uni_write as f32 - dl.clamp(1.0, (VOC_UNI_BUF_LEN - 4) as f32),
+            VOC_UNI_BUF_LEN,
+        );
+        let (ir0, tr) = wrap_buffer_pos_f32(
+            self.uni_write as f32 - dr.clamp(1.0, (VOC_UNI_BUF_LEN - 4) as f32),
+            VOC_UNI_BUF_LEN,
+        );
+        let dl_s = self.uni_buf_r[il0] * (1.0 - tl) + self.uni_buf_r[(il0 + 1) & mask] * tl;
+        let dr_s = self.uni_buf_l[ir0] * (1.0 - tr) + self.uni_buf_l[(ir0 + 1) & mask] * tr;
         let mix = (amount * 0.52).clamp(0.0, 0.55);
-        (
-            xl * (1.0 - mix) + self.uni_buf_r[il] * mix,
-            xr * (1.0 - mix) + self.uni_buf_l[ir] * mix,
-        )
+        (xl * (1.0 - mix) + dl_s * mix, xr * (1.0 - mix) + dr_s * mix)
     }
 
     #[inline]
@@ -913,36 +965,62 @@ impl VocoderFx {
             self.sc_env = flush_denorm(self.sc_env * 0.9990);
         }
 
+        // Optional universal External Sidechain / Polyphonic MIDI carrier (usable in ALL 3 modes!)
+        let ext_sig = if p.ext_carrier {
+            if self.sc_env > 1e-4 {
+                Some(self.apply_unison_shimmer(clean_scl, clean_scr, p.unison))
+            } else if midi.any_active {
+                Some(self.synth_midi_carrier(p.unison, midi))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
         let (car_l, car_r) = match p.carrier {
             VocoderCarrier::Spectral => {
-                // Self-colorizing spectral bank: internally shimmered & subtly enriched
-                // copy of the input feeds the formant-shifted, gain-colored filterbank.
-                let (ul, ur) = self.apply_unison_shimmer(mod_l, mod_r, p.unison);
-                let sheen = p.unison.clamp(0.0, 1.0) * 0.25;
-                (
-                    ul * (1.0 - sheen) + (ul * 2.2).tanh() * sheen,
-                    ur * (1.0 - sheen) + (ur * 2.2).tanh() * sheen,
-                )
-            }
-            VocoderCarrier::ExtSidechainMidi => {
-                if self.sc_env > 1e-4 {
-                    self.apply_unison_shimmer(clean_scl, clean_scr, p.unison)
+                if p.ext_carrier {
+                    ext_sig.unwrap_or((0.0, 0.0))
                 } else {
-                    self.synth_midi_carrier(p.unison, midi)
+                    let (ul, ur) = self.apply_unison_shimmer(mod_l, mod_r, p.unison);
+                    let sheen = p.unison.clamp(0.0, 1.0) * 0.25;
+                    (
+                        ul * (1.0 - sheen) + (ul * 2.2).tanh() * sheen,
+                        ur * (1.0 - sheen) + (ur * 2.2).tanh() * sheen,
+                    )
                 }
             }
-            VocoderCarrier::Whisper => (
-                self.rng.next_bipolar() * 0.65,
-                self.rng.next_bipolar() * 0.65,
-            ),
+            VocoderCarrier::Whisper => {
+                let nl = self.rng.next_bipolar() * 0.65;
+                let nr = self.rng.next_bipolar() * 0.65;
+                if p.ext_carrier {
+                    if let Some((el, er)) = ext_sig {
+                        (nl * 0.45 + el * 0.55, nr * 0.45 + er * 0.55)
+                    } else {
+                        (0.0, 0.0)
+                    }
+                } else {
+                    (nl, nr)
+                }
+            }
             VocoderCarrier::SelfRobot => {
-                let drv = 3.0 + p.unison.clamp(0.0, 1.0) * 5.0;
-                let rect_l = mod_l.abs() * 2.0 - mod_l.abs().min(0.35);
-                let rect_r = mod_r.abs() * 2.0 - mod_r.abs().min(0.35);
-                (
-                    (mod_l * drv).tanh() * 0.68 + rect_l * 0.22,
-                    (mod_r * drv).tanh() * 0.68 + rect_r * 0.22,
-                )
+                let (bl, br) = if p.ext_carrier {
+                    ext_sig.unwrap_or((0.0, 0.0))
+                } else {
+                    (mod_l, mod_r)
+                };
+                if p.ext_carrier && ext_sig.is_none() {
+                    (0.0, 0.0)
+                } else {
+                    let drv = 3.0 + p.unison.clamp(0.0, 1.0) * 5.0;
+                    let rect_l = bl.abs() * 2.0 - bl.abs().min(0.35);
+                    let rect_r = br.abs() * 2.0 - br.abs().min(0.35);
+                    (
+                        (bl * drv).tanh() * 0.68 + rect_l * 0.22,
+                        (br * drv).tanh() * 0.68 + rect_r * 0.22,
+                    )
+                }
             }
         };
         let car_mono = 0.5 * (car_l + car_r);
@@ -994,9 +1072,13 @@ impl VocoderFx {
                 sr = cr * inv_q;
             }
 
-            let g_idx = ((i * VOC_GAIN_BARS) / n_bands).min(VOC_GAIN_BARS - 1);
+            let g_idx = if n_bands > 1 {
+                (i * (VOC_GAIN_BARS - 1)) / (n_bands - 1)
+            } else {
+                0
+            };
             let band_gain = p.band_gains[g_idx].clamp(0.0, 2.0);
-            let mod_env = if is_spectral {
+            let mod_env = if is_spectral && !p.ext_carrier {
                 (0.45 + self.env[i] * 3.8).min(2.4)
             } else {
                 (self.env[i] * 4.8).min(2.8)
@@ -1030,9 +1112,12 @@ impl VocoderFx {
 
         self.tel_ctr = self.tel_ctr.wrapping_add(1);
         if (self.tel_ctr & 31) == 0 {
-            for b in 0..VOC_GAIN_BARS {
-                let src = ((b * n_bands) / VOC_GAIN_BARS).min(n_bands - 1);
-                telemetry.store_vocoder_band(b, (self.env[src] * 4.5).clamp(0.0, 1.0));
+            for b in 0..VOC_BANDS {
+                if b < n_bands {
+                    telemetry.store_vocoder_band(b, (self.env[b] * 4.5).clamp(0.0, 1.0));
+                } else {
+                    telemetry.store_vocoder_band(b, 0.0);
+                }
             }
         }
 

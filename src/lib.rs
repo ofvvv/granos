@@ -299,7 +299,11 @@ impl Plugin for OfvGrain {
 
         let mut sample_pos_cur = pos_samples;
         let frame_count = num_samples.min(left.len()).min(right.len());
-        let sc_slices = aux.inputs.first_mut().map(|b| b.as_slice());
+        let sc_slices = aux
+            .inputs
+            .first_mut()
+            .filter(|b| b.channels() > 0 && b.samples() > 0)
+            .map(|b| b.as_slice());
         let mut sc_peak = 0.0_f32;
         let mut next_event = context.next_event();
 

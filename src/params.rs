@@ -312,9 +312,6 @@ pub enum VocoderCarrier {
     #[id = "spectral"]
     #[name = "Spectral"]
     Spectral,
-    #[id = "ext_midi"]
-    #[name = "Ext / MIDI"]
-    ExtSidechainMidi,
     #[id = "whisper"]
     #[name = "Whisper"]
     Whisper,

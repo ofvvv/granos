@@ -559,8 +559,8 @@ pub fn draw_ui(
                     tr(lang, "PREV PRESET", "PRESET ANTERIOR"),
                     tr(
                         lang,
-                        "Load the previous preset from the 52-preset bank",
-                        "Carga el preset anterior del banco de 52 presets",
+                        "Load the previous preset from the 125-preset bank",
+                        "Carga el preset anterior del banco de 125 presets",
                     ),
                 );
             }
@@ -640,8 +640,8 @@ pub fn draw_ui(
                     tr(lang, "NEXT PRESET", "SIGUIENTE PRESET"),
                     tr(
                         lang,
-                        "Load the next preset from the 52-preset bank",
-                        "Carga el siguiente preset del banco de 52 presets",
+                        "Load the next preset from the 125-preset bank",
+                        "Carga el siguiente preset del banco de 125 presets",
                     ),
                 );
             }
@@ -1414,8 +1414,8 @@ mod tests {
     }
 
     #[test]
-    fn preset_library_has_100_full_presets_and_305_fx_presets() {
-        assert_eq!(ALL_PRESETS.len(), 100, "Expected 100 full presets, got {}", ALL_PRESETS.len());
+    fn preset_library_has_125_full_presets_and_305_fx_presets() {
+        assert_eq!(ALL_PRESETS.len(), 125, "Expected 125 full presets, got {}", ALL_PRESETS.len());
         for inst in PresetInstrument::ALL {
             assert!(ALL_PRESETS.iter().any(|p| p.instrument == inst));
         }

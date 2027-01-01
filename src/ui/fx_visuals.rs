@@ -1654,9 +1654,12 @@ pub fn draw_morph_filter_visual(
     );
 }
 
-/// 8. Interactive Vocoder 16-band spectrum + paintable band-gain color curve
-///    + live carrier badge (`SPEC` / `EXT SC` / `MIDI N` / `WAIT` / `WHSP` / `ROBO`) + `FRZ` + `RST`.
-/// Returns `true` when `band_gains`, `freeze`, or `RST` changes.
+/// 8. Interactive dynamic `8..40` band Vocoder visual with 3 morphing mode geometries:
+///    - `Spectral`:   bottom-anchored Bayer 4x4 columns + paintable 40-point gain curve
+///    - `Whisper`:    center-mirrored airy columns + drifting Bayer mist flecks
+///    - `Self-Robot`: quantized LED/bit-matrix blocks + animated robotic carrier pulse
+///    Right column: clickable universal `SC/MD` (`ext_carrier`), `FRZ`, and `RST` pills.
+/// Returns `true` when `band_gains`, `ext_carrier`, `freeze`, or `RST` changes.
 #[allow(clippy::too_many_arguments)]
 pub fn draw_vocoder_visual(
     ui: &mut egui::Ui,
@@ -1677,11 +1680,50 @@ pub fn draw_vocoder_visual(
     let m = mix.clamp(0.0, 1.0);
     let midi_voices = telemetry.midi_active_voices.load(Ordering::Relaxed);
     let sc_active = telemetry.sidechain_active.load(Ordering::Relaxed);
+    let time = if is_reduce_motion(ui.ctx()) {
+        0.0
+    } else {
+        ui.input(|i| i.time as f32)
+    };
 
-    let right_col_w = 46.0 * scale;
+    // Smoothly animate exact live band count (8..=40) and mode transition weights
+    let anim_bands = ui
+        .ctx()
+        .animate_value_with_time(
+            id.with("voc_nb"),
+            p.bands.clamp(8.0, 40.0),
+            anim_time(ui.ctx(), 0.22),
+        )
+        .clamp(8.0, 40.0);
+    let vis_count = (anim_bands.ceil() as usize).clamp(8, 40);
+    let n_active = (p.bands.round() as usize).clamp(8, 40);
+
+    let t_spec = ui.ctx().animate_bool_with_time(
+        id.with("voc_ms"),
+        p.carrier == VocoderCarrier::Spectral,
+        anim_time(ui.ctx(), 0.24),
+    );
+    let t_whsp = ui.ctx().animate_bool_with_time(
+        id.with("voc_mw"),
+        p.carrier == VocoderCarrier::Whisper,
+        anim_time(ui.ctx(), 0.24),
+    );
+    let t_robo = ui.ctx().animate_bool_with_time(
+        id.with("voc_mr"),
+        p.carrier == VocoderCarrier::SelfRobot,
+        anim_time(ui.ctx(), 0.24),
+    );
+    let t_ext = ui
+        .ctx()
+        .animate_bool_with_time(id.with("voc_ext"), p.ext_carrier, anim_time(ui.ctx(), 0.18));
+
+    let right_col_w = 50.0 * scale;
     let plot_rect = Rect::from_min_max(
         inner.min,
-        egui::pos2((inner.max.x - right_col_w - 4.0 * scale).max(inner.min.x + 60.0 * scale), inner.max.y),
+        egui::pos2(
+            (inner.max.x - right_col_w - 4.0 * scale).max(inner.min.x + 60.0 * scale),
+            inner.max.y,
+        ),
     );
     let plot_resp = ui.interact(plot_rect, id.with("voc_plot"), Sense::click_and_drag());
     if plot_resp.hovered() || plot_resp.dragged() {
@@ -1691,8 +1733,8 @@ pub fn draw_vocoder_visual(
             "SPECTRAL BANDS",
             tr_ctx(
                 ui.ctx(),
-                "Drag across 16 bars to sculpt each frequency band's gain & color (0%–200%)",
-                "Arrastra sobre las 16 barras para moldear ganancia y color por frecuencia (0%–200%)",
+                "Live 8–40 band visualizer. Drag across bars to sculpt band gain & color (0%–200%)",
+                "Visor vivo de 8–40 bandas. Arrastra sobre las barras para moldear ganancia y color (0%–200%)",
             ),
         );
     }
@@ -1700,11 +1742,20 @@ pub fn draw_vocoder_visual(
         if let Some(pos) = plot_resp.interact_pointer_pos() {
             let ux = ((pos.x - plot_rect.min.x) / plot_rect.width().max(1.0)).clamp(0.0, 0.9999);
             let uy = (1.0 - (pos.y - plot_rect.min.y) / plot_rect.height().max(1.0)).clamp(0.0, 1.0);
-            let bi = ((ux * 16.0) as usize).min(15);
             let new_g = (uy * 2.0).clamp(0.0, 2.0);
-            if (p.band_gains[bi] - new_g).abs() > 0.005 {
-                p.band_gains[bi] = new_g;
-                changed = true;
+            // Paint the full underlying span corresponding to the hovered visible band
+            let bi = ((ux * n_active as f32) as usize).min(n_active - 1);
+            let g0 = if n_active > 1 { (bi * 39) / n_active } else { 0 };
+            let g1 = if n_active > 1 {
+                (((bi + 1) * 39) / n_active).max(g0)
+            } else {
+                39
+            };
+            for g in &mut p.band_gains[g0..=g1.min(39)] {
+                if (*g - new_g).abs() > 0.005 {
+                    *g = new_g;
+                    changed = true;
+                }
             }
         }
     }
@@ -1716,97 +1767,215 @@ pub fn draw_vocoder_visual(
         Stroke::new(scale.max(0.7), palette.border),
     );
 
-    let bars = 16usize;
-    let bw = plot_rect.width() / bars as f32;
+    let bw = plot_rect.width() / anim_bands;
     let cell = (2.0 * scale).round().max(2.0);
     let mut mesh = Mesh::default();
+    let mut curve_pts = Vec::with_capacity(vis_count);
+    let mut robo_pts = Vec::with_capacity(vis_count);
 
-    for i in 0..bars {
+    for i in 0..vis_count {
+        let entry = (anim_bands - i as f32).clamp(0.0, 1.0);
+        if entry <= 0.02 {
+            continue;
+        }
         let lvl = telemetry.load_vocoder_band(i);
-        let h = ((0.06 + lvl * 0.90) * plot_rect.height() * (0.35 + m * 0.65)).max(cell);
-        let bx = plot_rect.min.x + i as f32 * bw;
-        let by = plot_rect.max.y - h;
-        let rows = (h / cell).floor() as usize;
-        let cols_b = ((bw - 2.0 * scale).max(cell) / cell).floor() as usize;
-        let col = if p.freeze {
-            lerp_color(accent_color(accent, 195), Color32::WHITE, 0.35)
+        let g_idx = if n_active > 1 {
+            (i.min(n_active - 1) * 39) / (n_active - 1)
         } else {
-            accent_color(accent, (85.0 + lvl * 135.0 * (0.3 + m * 0.7)).min(255.0) as u8)
+            0
         };
+        let gain_norm = (p.band_gains[g_idx].clamp(0.0, 2.0) * 0.5).clamp(0.0, 1.0);
+        let h_base = ((0.06 + lvl * 0.90) * plot_rect.height() * (0.35 + m * 0.65) * entry).max(cell);
+        let bx = plot_rect.min.x + i as f32 * bw;
+        let bar_w = (bw - (if vis_count > 26 { 1.0 } else { 2.0 }) * scale).max(cell);
+
+        // Smooth vertical anchor morph: Spectral (bottom), Whisper (center), Robot (bottom quantized)
+        let spec_y0 = plot_rect.max.y - h_base;
+        let whsp_y0 = mid_y - h_base * 0.5;
+        let whsp_h = h_base;
+        let y0 = spec_y0 * (1.0 - t_whsp) + whsp_y0 * t_whsp;
+        let h = h_base * (1.0 - t_whsp) + whsp_h * t_whsp;
+
+        let alpha_base = (88.0 + lvl * 145.0 * (0.32 + m * 0.68)) * entry;
+        let col = if p.freeze {
+            lerp_color(accent_color(accent, alpha_base.min(255.0) as u8), Color32::WHITE, 0.35)
+        } else if t_robo > 0.5 {
+            lerp_color(accent_color(accent, alpha_base.min(255.0) as u8), palette.text_primary, 0.18 * lvl)
+        } else {
+            accent_color(accent, alpha_base.min(255.0) as u8)
+        };
+
+        let cols_b = (bar_w / cell).floor().max(1.0) as usize;
+        let rows = (h / cell).floor().max(1.0) as usize;
         for r in 0..rows {
+            // Self-Robot mode slices bars into discrete stepped LED/bit-matrix blocks
+            if t_robo > 0.25 && ((r + 1) % 3 == 0) && t_robo > 0.55 {
+                continue;
+            }
+            let py = y0 + r as f32 * cell;
             for c in 0..cols_b {
-                if (0.50 + lvl * 0.45) > BAYER_4X4[((r & 3) << 2) + (c & 3)] {
+                let dither_prob = 0.48 + lvl * 0.48 - t_whsp * 0.22;
+                if dither_prob > BAYER_4X4[((r & 3) << 2) + (c & 3)] {
                     push_solid_quad(
                         &mut mesh,
-                        Rect::from_min_size(
-                            egui::pos2(bx + c as f32 * cell, by + r as f32 * cell),
-                            egui::vec2(cell, cell),
-                        ),
+                        Rect::from_min_size(egui::pos2(bx + c as f32 * cell, py), egui::vec2(cell, cell)),
                         col,
                     );
                 }
             }
+        }
+
+        // Whisper mode: drifting Bayer mist flecks above & below active bands
+        if t_whsp > 0.08 && lvl > 0.08 {
+            let tick = (time * 6.0).floor() as usize;
+            let hy = (bayer_hash(i * 17, tick) - 0.5) * plot_rect.height() * 0.85;
+            let fy = (mid_y + hy).clamp(plot_rect.min.y, plot_rect.max.y - cell);
+            push_solid_quad(
+                &mut mesh,
+                Rect::from_min_size(egui::pos2(bx + bar_w * 0.35, fy), egui::vec2(cell, cell)),
+                accent_color(accent, (t_whsp * lvl * 185.0 * entry).min(255.0) as u8),
+            );
+        }
+
+        let cx = bx + bar_w * 0.5;
+        let gy = plot_rect.max.y - gain_norm * (plot_rect.height() - 4.0 * scale) - 2.0 * scale;
+        curve_pts.push(egui::pos2(cx, gy));
+        let step_y = (plot_rect.max.y - h_base).clamp(plot_rect.min.y, plot_rect.max.y);
+        robo_pts.push(egui::pos2(cx, step_y));
+
+        // Crisp band cap dot/bar showing gain multiplier
+        if t_spec > 0.1 || vis_count <= 28 {
+            let cap_col = if (p.band_gains[g_idx] - 1.0).abs() > 0.04 {
+                accent_color(accent, (255.0 * entry) as u8)
+            } else {
+                Color32::from_rgba_unmultiplied(
+                    palette.text_primary.r(),
+                    palette.text_primary.g(),
+                    palette.text_primary.b(),
+                    (220.0 * entry) as u8,
+                )
+            };
+            painter.rect_filled(
+                Rect::from_min_size(egui::pos2(bx, gy - 1.1 * scale), egui::vec2(bar_w, 2.2 * scale)),
+                0.5 * scale,
+                cap_col,
+            );
         }
     }
     if !mesh.indices.is_empty() {
         painter.add(egui::Shape::mesh(mesh));
     }
 
-    // Foreground band-gain multiplier curve caps
-    for i in 0..bars {
-        let g = p.band_gains[i].clamp(0.0, 2.0) * 0.5;
-        let bx = plot_rect.min.x + i as f32 * bw + 1.0 * scale;
-        let cap_w = (bw - 2.5 * scale).max(2.0);
-        let gy = plot_rect.max.y - g * (plot_rect.height() - 3.0 * scale) - 1.5 * scale;
-        painter.rect_filled(
-            Rect::from_min_size(egui::pos2(bx, gy - 1.2 * scale), egui::vec2(cap_w, 2.4 * scale)),
-            0.5 * scale,
-            if (p.band_gains[i] - 1.0).abs() > 0.04 {
-                accent_color(accent, 255)
-            } else {
-                palette.text_primary
-            },
-        );
+    // Paintable band-gain curve line smoothly fading with Spectral mode
+    if curve_pts.len() >= 2 {
+        painter.add(egui::Shape::line(
+            curve_pts,
+            Stroke::new(
+                (1.1 + t_spec * 0.5) * scale,
+                Color32::from_rgba_unmultiplied(
+                    palette.text_primary.r(),
+                    palette.text_primary.g(),
+                    palette.text_primary.b(),
+                    (110.0 + t_spec * 120.0) as u8,
+                ),
+            ),
+        ));
     }
 
-    // Right-side status column: carrier pill, FRZ toggle, RST gain curve button
+    // Self-Robot mode: crisp pulsing robotic carrier envelope trace across tops
+    if t_robo > 0.08 && robo_pts.len() >= 2 {
+        painter.add(egui::Shape::line(
+            robo_pts,
+            Stroke::new(1.4 * scale, accent_color(accent, (t_robo * 220.0) as u8)),
+        ));
+    }
+
+    // Universal External Carrier ribbon when SC/MD toggle is enabled
+    if t_ext > 0.04 {
+        let live_ext = sc_active || midi_voices > 0;
+        let segs = 28usize;
+        let mut epts = Vec::with_capacity(segs + 1);
+        let amp_e = if live_ext { 3.5 * scale } else { 1.2 * scale };
+        for s_i in 0..=segs {
+            let u = s_i as f32 / segs as f32;
+            let px = plot_rect.min.x + u * plot_rect.width();
+            let wy = plot_rect.max.y - 4.0 * scale + (u * 18.0 - time * 9.0).sin() * amp_e;
+            epts.push(egui::pos2(px, wy));
+        }
+        painter.add(egui::Shape::line(
+            epts,
+            Stroke::new(
+                1.5 * scale,
+                accent_color(accent, ((if live_ext { 245.0 } else { 105.0 }) * t_ext) as u8),
+            ),
+        ));
+    }
+
+    // Subtle live band-count readout in top-left corner of plot
+    painter.text(
+        egui::pos2(plot_rect.min.x + 2.0 * scale, plot_rect.min.y + 1.0 * scale),
+        egui::Align2::LEFT_TOP,
+        format!("{n_active}B"),
+        font_micro(scale * 0.74),
+        palette.text_muted,
+    );
+
+    // Right-side 3 clickable pills: universal SC/MD toggle, FRZ, RST
     let badge_x = inner.max.x - right_col_w;
     let bh = 16.0 * scale;
     let gap = ((inner.height() - bh * 3.0) * 0.5).max(1.0 * scale);
 
-    let (status_txt, status_lit) = match p.carrier {
-        VocoderCarrier::Spectral => ("SPEC", true),
-        VocoderCarrier::ExtSidechainMidi => {
-            if sc_active {
-                ("EXT SC", true)
-            } else if midi_voices > 0 {
-                ("MIDI", true)
-            } else {
-                ("WAIT", false)
-            }
+    let (ext_lbl, ext_lit) = if p.ext_carrier {
+        if sc_active {
+            ("EXT SC".to_string(), true)
+        } else if midi_voices > 0 {
+            (format!("MIDI {midi_voices}"), true)
+        } else {
+            ("SC/MD".to_string(), true)
         }
-        VocoderCarrier::Whisper => ("WHSP", true),
-        VocoderCarrier::SelfRobot => ("ROBO", true),
-    };
-    let status_lbl = if p.carrier == VocoderCarrier::ExtSidechainMidi && !sc_active && midi_voices > 0 {
-        format!("MIDI {midi_voices}")
     } else {
-        status_txt.to_string()
+        ("SC/MD".to_string(), false)
     };
-
-    let status_rect = Rect::from_min_size(egui::pos2(badge_x, inner.min.y), egui::vec2(right_col_w, bh));
+    let ext_rect = Rect::from_min_size(egui::pos2(badge_x, inner.min.y), egui::vec2(right_col_w, bh));
+    let ext_resp = ui.interact(ext_rect, id.with("voc_ext_btn"), Sense::click());
+    if ext_resp.hovered() {
+        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+        set_hover_hint(
+            ui.ctx(),
+            "EXT CARRIER (SC/MIDI)",
+            tr_ctx(
+                ui.ctx(),
+                "Toggle external Sidechain synth or live MIDI carrier in ANY Vocoder mode",
+                "Activa un sinte externo (Sidechain) o notas MIDI en CUALQUIER modo",
+            ),
+        );
+    }
     painter.rect_filled(
-        status_rect,
+        ext_rect,
         2.0 * scale,
-        if status_lit { accent_color(accent, 210) } else { palette.card_bg },
+        if ext_lit {
+            if sc_active || midi_voices > 0 {
+                accent_color(accent, 238)
+            } else {
+                accent_color(accent, 145)
+            }
+        } else if ext_resp.hovered() {
+            palette.bg_elevated
+        } else {
+            palette.card_bg
+        },
     );
     painter.text(
-        status_rect.center(),
+        ext_rect.center(),
         egui::Align2::CENTER_CENTER,
-        status_lbl,
-        font_micro(scale * 0.78),
-        if status_lit { Color32::WHITE } else { palette.text_muted },
+        ext_lbl,
+        font_micro(scale * 0.76),
+        if ext_lit { Color32::WHITE } else { palette.text_secondary },
     );
+    if ext_resp.clicked() {
+        p.ext_carrier = !p.ext_carrier;
+        changed = true;
+    }
 
     let frz_rect = Rect::from_min_size(
         egui::pos2(badge_x, inner.min.y + bh + gap),
@@ -1841,7 +2010,7 @@ pub fn draw_vocoder_visual(
     let rst_resp = ui.interact(rst_rect, id.with("voc_rst"), Sense::click());
     if rst_resp.hovered() {
         ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-        set_hover_hint(ui.ctx(), "RESET BANDS", "Reset all 16 band gain multipliers back to unity (100%)");
+        set_hover_hint(ui.ctx(), "RESET BANDS", "Reset all band gain multipliers back to unity (100%)");
     }
     painter.rect_filled(
         rst_rect,
@@ -1856,7 +2025,7 @@ pub fn draw_vocoder_visual(
         palette.text_secondary,
     );
     if rst_resp.clicked() {
-        p.band_gains = [1.0; 16];
+        p.band_gains = [1.0; 40];
         changed = true;
     }
 

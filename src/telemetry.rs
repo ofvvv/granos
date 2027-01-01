@@ -64,7 +64,7 @@ pub struct UiTelemetry {
     /// Polyphonic MIDI, external sidechain, and live FX visualizer telemetry.
     pub midi_active_voices: AtomicU32,
     pub sidechain_active: AtomicBool,
-    pub vocoder_bands: [AtomicF32; 16],
+    pub vocoder_bands: [AtomicF32; 40],
     pub dyn_band_gr: [AtomicF32; 3],
 
     pub latency_samples: AtomicU32,
@@ -215,14 +215,14 @@ impl UiTelemetry {
 
     #[inline]
     pub fn store_vocoder_band(&self, idx: usize, v: f32) {
-        if idx < 16 {
+        if idx < 40 {
             self.vocoder_bands[idx].store(v.clamp(0.0, 1.0), Ordering::Relaxed);
         }
     }
 
     #[inline]
     pub fn load_vocoder_band(&self, idx: usize) -> f32 {
-        if idx < 16 {
+        if idx < 40 {
             self.vocoder_bands[idx].load(Ordering::Relaxed).clamp(0.0, 1.0)
         } else {
             0.0

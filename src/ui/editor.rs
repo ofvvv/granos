@@ -198,11 +198,13 @@ impl AspectWindowState {
             next = target;
         }
         self.base_height.store(next);
+        let cur_sz = self.size.load();
         let next_sz = size_for_scale_and_height(self.current_scale(), next);
-        if next_sz != self.size.load() {
+        let at_target = (target - next).abs() <= 0.5;
+        if next_sz != cur_sz && (at_target || (next_sz.1 as i32 - cur_sz.1 as i32).abs() >= 4) {
             self.requested_size.store(Some(next_sz));
         }
-        (target - next).abs() > 0.5
+        !at_target
     }
 
     pub fn size(&self) -> (u32, u32) {
