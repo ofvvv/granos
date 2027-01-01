@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 
 pub const MAX_MOD_ROUTES: usize = 64;
-pub const GLOBAL_MOD_COUNT: usize = 33;
+pub const GLOBAL_MOD_COUNT: usize = 34;
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Serialize, Deserialize)]
 #[repr(u8)]
@@ -52,6 +52,7 @@ pub enum GlobalModParam {
     StretchGate = 30,
     StretchTilt = 31,
     StretchWidth = 32,
+    EngineMorphB = 33,
 }
 
 impl GlobalModParam {
@@ -63,6 +64,7 @@ impl GlobalModParam {
     pub fn label(self) -> &'static str {
         match self {
             Self::EngineMorph => "Morph",
+            Self::EngineMorphB => "Morph B",
             Self::GrainMix => "Grain Mix",
             Self::PostMix => "FX Mix",
             Self::SoftClip => "Soft Clip",

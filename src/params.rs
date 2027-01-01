@@ -610,6 +610,20 @@ impl StretchBufLen {
     }
 }
 
+/// Compute ordered 3-way parallel morph boundaries & weights from `(engine_morph, engine_morph_b)`.
+/// Returns `(w_cloud, w_quantic, w_stretch, s1, s2)` where:
+/// - `raw_s1 = 1.0 - engine_morph` (0.0 -> 100% Cloud, 1.0 -> 100% Quantic compatibility)
+/// - `raw_s2 = engine_morph_b` (1.0 -> 0% Stretch default, 0.0 -> 100% Stretch)
+/// - `s1 <= s2`, `w_cloud = s1`, `w_quantic = s2 - s1`, `w_stretch = 1.0 - s2` (always sum to `1.0`).
+#[inline]
+pub fn compute_3way_morph_weights(engine_morph: f32, engine_morph_b: f32) -> (f32, f32, f32, f32, f32) {
+    let raw_s1 = (1.0 - engine_morph).clamp(0.0, 1.0);
+    let raw_s2 = engine_morph_b.clamp(0.0, 1.0);
+    let s1 = raw_s1.min(raw_s2);
+    let s2 = raw_s1.max(raw_s2);
+    (s1, (s2 - s1).max(0.0), (1.0 - s2).max(0.0), s1, s2)
+}
+
 #[derive(Enum, PartialEq, Eq, Clone, Copy, Debug, Default, Serialize, Deserialize)]
 pub enum OversamplingMode {
     #[default]
@@ -728,9 +742,13 @@ pub struct OfvGrainParams {
     #[id = "engine"]
     pub engine: EnumParam<EngineMode>,
 
-    /// 0.0 = 100% CLOUD, 1.0 = 100% QUANTIC (parallel 0-latency morph)
+    /// 0.0 = 100% CLOUD, 1.0 = 100% QUANTIC (parallel 0-latency 3-way morph divider A)
     #[id = "engine_morph"]
     pub engine_morph: FloatParam,
+
+    /// 1.0 = 0% STRETCH, 0.0 = 100% STRETCH (parallel 0-latency 3-way morph divider B)
+    #[id = "engine_morph_b"]
+    pub engine_morph_b: FloatParam,
 
     #[id = "freeze"]
     pub freeze: BoolParam,
@@ -931,6 +949,10 @@ impl Default for OfvGrainParams {
             // Global
             engine: EnumParam::new("Engine", EngineMode::Cloud),
             engine_morph: FloatParam::new("Engine Morph", 0.0, FloatRange::Linear { min: 0.0, max: 1.0 })
+                .with_smoother(SmoothingStyle::Linear(15.0))
+                .with_value_to_string(pct_formatter())
+                .with_string_to_value(pct_parser()),
+            engine_morph_b: FloatParam::new("Engine Morph B", 1.0, FloatRange::Linear { min: 0.0, max: 1.0 })
                 .with_smoother(SmoothingStyle::Linear(15.0))
                 .with_value_to_string(pct_formatter())
                 .with_string_to_value(pct_parser()),

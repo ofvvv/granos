@@ -1535,3 +1535,107 @@ fn pitch_magnetic_snap_and_knob_text_parse() {
     assert_eq!(parse_knob_numeric_input("HOLD"), Some(0.0));
     assert_eq!(parse_knob_numeric_input("abc"), None);
 }
+
+#[test]
+fn three_way_morph_weights_and_zero_pdc_parallel_mix() {
+    use crate::dsp::quantic::{QuanticEngine, QuanticParamsSnapshot};
+    use crate::dsp::stretch::{StretchEngine, StretchParamsSnapshot};
+    use crate::params::{compute_3way_morph_weights, PitchScale, SyncDiv};
+
+    // Pure corners
+    let (wc, wq, ws, _, _) = compute_3way_morph_weights(0.0, 1.0);
+    assert!((wc - 1.0).abs() < 1e-5 && wq < 1e-5 && ws < 1e-5);
+    let (wc, wq, ws, _, _) = compute_3way_morph_weights(1.0, 1.0);
+    assert!(wc < 1e-5 && (wq - 1.0).abs() < 1e-5 && ws < 1e-5);
+    let (wc, wq, ws, _, _) = compute_3way_morph_weights(1.0, 0.0);
+    assert!(wc < 1e-5 && wq < 1e-5 && (ws - 1.0).abs() < 1e-5);
+
+    // Cloud + Stretch (50/0/50) with Quantic zeroed by touching handles!
+    let (wc, wq, ws, s1, s2) = compute_3way_morph_weights(0.5, 0.5);
+    assert!((wc - 0.5).abs() < 1e-5 && wq < 1e-5 && (ws - 0.5).abs() < 1e-5);
+    assert!((s1 - s2).abs() < 1e-5);
+
+    // Equal 3-way split & crossed automation inputs stay strictly normalized
+    for (a, b) in [(0.6667, 0.6667), (0.2, 0.3), (0.9, 0.4), (0.0, 0.0)] {
+        let (wc, wq, ws, s1, s2) = compute_3way_morph_weights(a, b);
+        assert!(wc >= 0.0 && wq >= 0.0 && ws >= 0.0);
+        assert!(s1 <= s2);
+        let sum = wc + wq + ws;
+        assert!((sum - 1.0).abs() < 1e-5, "Weights must sum to 1.0, got {sum}");
+        let pow_sum = wc.sqrt().powi(2) + wq.sqrt().powi(2) + ws.sqrt().powi(2);
+        assert!((pow_sum - 1.0).abs() < 1e-4, "Equal-power gain sum must be 1.0, got {pow_sum}");
+    }
+
+    // Parallel 3-engine mix produces clean finite audio when all 3 are blended simultaneously
+    let sr = 44100.0;
+    let mut buf = StereoRingBuffer::new_with_seconds(sr, 4);
+    for i in 0..(4 * 44100) {
+        let s = (TAU * 220.0 * i as f32 / sr).sin() * 0.4;
+        buf.push(s, s);
+    }
+    let mut cloud = CloudEngine::new(sr);
+    let mut quantic = QuanticEngine::new(sr);
+    let mut stretch = StretchEngine::new();
+    let tel = UiTelemetry::new();
+    let cp = CloudParamsSnapshot {
+        max_grains: 8,
+        size_ms: 80.0,
+        sync: SyncDiv::Free,
+        density: 12.0,
+        position: 0.25,
+        spray: 0.05,
+        pitch: 0.0,
+        scale: PitchScale::Octaves,
+        pitch_spray: 0.0,
+        reverse: 0.0,
+        env_attack: 0.5,
+        env_hold: 0.0,
+        env_curve: 0.0,
+        spread: 0.5,
+        feedback: 0.0,
+        tone: 0.0,
+        bpm: 120.0,
+    };
+    let qp = QuanticParamsSnapshot {
+        playhead: 0.3,
+        speed: 0.0,
+        size_ms: 70.0,
+        density: 18.0,
+        jitter: 0.05,
+        pitch: 0.0,
+        pitch_jitter: 0.0,
+        reverse: 0.0,
+        spread: 0.5,
+        tone: 0.0,
+        env_attack: 0.5,
+        env_hold: 0.0,
+        env_curve: 0.0,
+    };
+    let sp = StretchParamsSnapshot {
+        factor: 4.0,
+        position: 0.25,
+        start: 0.0,
+        end: 1.0,
+        blur: 0.2,
+        shift: 0.0,
+        shimmer: 0.0,
+        gate: 0.0,
+        tilt: 0.0,
+        width: 0.8,
+        freeze: false,
+        capture: true,
+    };
+    let (wc, wq, ws, _, _) = compute_3way_morph_weights(2.0 / 3.0, 2.0 / 3.0);
+    let (gc, gq, gs) = (wc.sqrt(), wq.sqrt(), ws.sqrt());
+    let mut energy = 0.0_f32;
+    for _ in 0..20000 {
+        let (cl, cr) = cloud.process_sample(&mut buf, &cp, &tel);
+        let (ql, qr) = quantic.process_sample(&buf, &qp, &tel);
+        let (sl, sr_o) = stretch.process_sample(&buf, &sp, &tel);
+        let ml = cl * gc + ql * gq + sl * gs;
+        let mr = cr * gc + qr * gq + sr_o * gs;
+        assert!(ml.is_finite() && mr.is_finite());
+        energy += ml.abs() + mr.abs();
+    }
+    assert!(energy > 100.0, "Expected strong 3-way parallel mix energy, got {energy}");
+}

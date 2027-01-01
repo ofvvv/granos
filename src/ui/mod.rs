@@ -19,7 +19,7 @@ use crate::dsp::mod_matrix::{
 };
 use crate::dsp::rack::{fx_param_get_norm, RackBridge};
 use crate::dsp::recorder::{CaptureRecorder, CaptureState};
-use crate::params::{EngineMode, OfvGrainParams, StretchBufLen};
+use crate::params::{compute_3way_morph_weights, EngineMode, OfvGrainParams, StretchBufLen};
 use crate::presets::{
     apply_full_preset, apply_full_snapshot, capture_full_snapshot, ALL_PRESETS,
 };
@@ -193,6 +193,7 @@ pub fn draw_ui(
     mod_bridge.prune_missing_slots(&valid_ids);
     let mut g_norms = vec![0.0_f32; GLOBAL_MOD_COUNT];
     g_norms[GlobalModParam::EngineMorph.index()] = params.engine_morph.value();
+    g_norms[GlobalModParam::EngineMorphB.index()] = params.engine_morph_b.value();
     g_norms[GlobalModParam::GrainMix.index()] = params.grain_mix.value();
     g_norms[GlobalModParam::PostMix.index()] = params.post_mix.value();
     g_norms[GlobalModParam::SoftClip.index()] = params.soft_clip.value();
@@ -320,6 +321,8 @@ pub fn draw_ui(
         .morph_to_seed(seed_for_tab(state.active_tab, &active_preset_name));
 
     let morph_val = params.engine_morph.value().clamp(0.0, 1.0);
+    let morph_b_val = params.engine_morph_b.value().clamp(0.0, 1.0);
+    let (_w_c, w_q, _w_s, _, _) = compute_3way_morph_weights(morph_val, morph_b_val);
     let target_rgb = accent_for_theme(state.active_tab.accent_rgb(), is_dark);
     let target_post_rgb = accent_for_theme(state.active_tab.post_accent_rgb(), is_dark);
     let smooth_k = if state.reduce_motion {
@@ -336,6 +339,7 @@ pub fn draw_ui(
     let post_accent = state.current_post_accent;
     let cloud_acc = accent_for_theme(UiTab::Cloud.accent_rgb(), is_dark);
     let quantic_acc = accent_for_theme(UiTab::Quantic.accent_rgb(), is_dark);
+    let stretch_acc = accent_for_theme(UiTab::Stretch.accent_rgb(), is_dark);
 
     let picker_open = ctx.data(|d| {
         d.get_temp::<bool>(egui::Id::new("ofv_fx_picker_open"))
@@ -921,8 +925,8 @@ pub fn draw_ui(
                         tr(lang, "LATENCY", "LATENCIA"),
                         tr(
                             lang,
-                            "Reported plugin latency compensation (0 ms in Cloud & Quantic)",
-                            "Compensación de latencia reportada (0 ms en Cloud y Quantic)",
+                            "Reported plugin latency compensation (0.0 ms across all 3 modes)",
+                            "Compensación de latencia reportada (0.0 ms en los 3 modos)",
                         ),
                     );
                 }
@@ -1091,11 +1095,7 @@ pub fn draw_ui(
                 wf_rect,
                 telemetry,
                 state.active_tab,
-                if active_engine == EngineMode::Stretch {
-                    0.0
-                } else {
-                    morph_val
-                },
+                w_q,
                 accent,
                 cloud_acc,
                 quantic_acc,
@@ -1169,7 +1169,7 @@ pub fn draw_ui(
                 ),
             }
 
-            // ===== 4. REDESIGNED BAYER 4x4 MORPH RIBBON =====
+            // ===== 4. AUDIO-REACTIVE 3-WAY BAYER 4x4 MORPH RIBBON =====
             let mut morph_ui = ui.new_child(
                 egui::UiBuilder::new()
                     .max_rect(rect_morph)
@@ -1179,10 +1179,14 @@ pub fn draw_ui(
                 &mut morph_ui,
                 &mut state.dither_surface,
                 &params.engine_morph,
-                active_engine,
+                &params.engine_morph_b,
                 setter,
                 cloud_acc,
                 quantic_acc,
+                stretch_acc,
+                bass,
+                mid,
+                treble,
                 &palette,
                 s,
             );

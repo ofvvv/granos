@@ -79,6 +79,10 @@ fn default_stretch_end() -> f32 {
     1.0
 }
 
+fn default_morph_b() -> f32 {
+    1.0
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct UserPrefs {
     #[serde(default = "default_ui_scale")]
@@ -259,6 +263,8 @@ pub fn delete_fx_user_preset(kind: FxKind, name: &str) -> bool {
 pub struct FullPluginSnapshot {
     pub engine: EngineMode,
     pub engine_morph: f32,
+    #[serde(default = "default_morph_b")]
+    pub engine_morph_b: f32,
     pub freeze: bool,
     #[serde(default)]
     pub quantic_freeze: bool,

@@ -1254,7 +1254,13 @@ pub fn apply_full_preset(
     let preset = &ALL_PRESETS[safe_idx];
 
     set_e(setter, &params.engine, preset.engine);
-    set_f(setter, &params.engine_morph, preset.morph);
+    if preset.engine == EngineMode::Stretch {
+        set_f(setter, &params.engine_morph, 1.0);
+        set_f(setter, &params.engine_morph_b, 0.0);
+    } else {
+        set_f(setter, &params.engine_morph, preset.morph);
+        set_f(setter, &params.engine_morph_b, 1.0);
+    }
     set_b(setter, &params.freeze, preset.engine == EngineMode::Cloud && preset.freeze);
     set_b(setter, &params.quantic_freeze, preset.engine == EngineMode::Quantic && preset.freeze);
     set_b(setter, &params.stretch_freeze, preset.engine == EngineMode::Stretch && preset.freeze);
@@ -1284,6 +1290,7 @@ pub fn capture_full_snapshot(
     FullPluginSnapshot {
         engine: params.engine.value(),
         engine_morph: params.engine_morph.value(),
+        engine_morph_b: params.engine_morph_b.value(),
         freeze: params.freeze.value(),
         quantic_freeze: params.quantic_freeze.value(),
         stretch_freeze: params.stretch_freeze.value(),
@@ -1359,6 +1366,7 @@ pub fn apply_full_snapshot(
 ) {
     set_e(setter, &params.engine, snap.engine);
     set_f(setter, &params.engine_morph, snap.engine_morph);
+    set_f(setter, &params.engine_morph_b, snap.engine_morph_b);
     set_b(setter, &params.freeze, snap.freeze);
     set_b(setter, &params.quantic_freeze, snap.quantic_freeze);
     set_b(setter, &params.stretch_freeze, snap.stretch_freeze);

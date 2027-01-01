@@ -15,9 +15,9 @@ use crate::dsp::oversampling::{soft_clip_sample, StereoOversampler};
 use crate::dsp::quantic::{QuanticEngine, QuanticParamsSnapshot};
 use crate::dsp::rack::{RackBridge, RackEngine};
 use crate::dsp::recorder::CaptureRecorder;
-use crate::dsp::stretch::{StretchEngine, StretchParamsSnapshot, STRETCH_FFT_SIZE};
+use crate::dsp::stretch::{StretchEngine, StretchParamsSnapshot};
 use crate::dsp::DcBlocker;
-use crate::params::{EngineMode, OfvGrainParams};
+use crate::params::{compute_3way_morph_weights, EngineMode, OfvGrainParams};
 use crate::telemetry::UiTelemetry;
 use crate::ui::editor::create_aspect_locked_editor;
 use crate::ui::{draw_ui, EditorState};
@@ -258,16 +258,12 @@ impl Plugin for OfvGrain {
 
         self.active_engine = self.params.engine.value();
         self.prev_engine = self.active_engine;
-        let lat = if self.active_engine == EngineMode::Stretch {
-            STRETCH_FFT_SIZE as u32
-        } else {
-            0
-        };
-        self.reported_latency = lat;
-        context.set_latency_samples(lat);
+        // 0.0 ms PDC across ALL 3 engines (Cloud, Quantic & Stretch N=16384)!
+        self.reported_latency = 0;
+        context.set_latency_samples(0);
 
         self.telemetry.sample_rate.store(sr, Ordering::Relaxed);
-        self.telemetry.latency_samples.store(lat, Ordering::Relaxed);
+        self.telemetry.latency_samples.store(0, Ordering::Relaxed);
         self.recorder.set_sample_rate(sr);
         true
     }
@@ -334,28 +330,17 @@ impl Plugin for OfvGrain {
         self.stretch_buffer
             .set_mode(if s_freeze { BufferMode::Frozen } else { BufferMode::Live });
 
-        // Dynamic PDC: 0 samples for CLOUD/QUANTIC (including morph), 16384 ONLY in STRETCH.
-        // Playheads are strictly independent across CLOUD, QUANTIC, and STRETCH!
+        // Active tab strictly controls which editor panel is shown; all 3 engines run with 0 ms PDC
+        // and mix continuously via the 3-way parallel morph ribbon!
         let target_engine = self.params.engine.value();
         if target_engine != self.active_engine {
             self.prev_engine = self.active_engine;
             self.active_engine = target_engine;
-            self.xfade_pos = 0.0;
-            let new_lat = if target_engine == EngineMode::Stretch {
-                STRETCH_FFT_SIZE as u32
-            } else {
-                0
-            };
-            if new_lat != self.reported_latency {
-                self.reported_latency = new_lat;
-                context.set_latency_samples(new_lat);
-                self.telemetry
-                    .latency_samples
-                    .store(new_lat, Ordering::Relaxed);
-            }
-            if target_engine == EngineMode::Stretch {
-                self.telemetry.clear_vis_grains();
-            }
+        }
+        if self.reported_latency != 0 {
+            self.reported_latency = 0;
+            context.set_latency_samples(0);
+            self.telemetry.latency_samples.store(0, Ordering::Relaxed);
         }
 
         let transport = context.transport();
@@ -456,6 +441,7 @@ impl Plugin for OfvGrain {
             quantic_base.playhead = self.params.quantic_playhead.smoothed.next();
             stretch_base.position = self.params.stretch_position.smoothed.next();
             let base_morph = self.params.engine_morph.smoothed.next().clamp(0.0, 1.0);
+            let base_morph_b = self.params.engine_morph_b.smoothed.next().clamp(0.0, 1.0);
             let base_grain_mix = self.params.grain_mix.smoothed.next().clamp(0.0, 1.0);
             let base_post_mix = self.params.post_mix.smoothed.next().clamp(0.0, 1.0);
             let base_soft_clip = self.params.soft_clip.smoothed.next().clamp(0.0, 1.0);
@@ -473,6 +459,7 @@ impl Plugin for OfvGrain {
             // Evaluate universal modulation matrix offsets (zero heap alloc, cycle-free)
             let mut global_norms = [0.0_f32; GLOBAL_MOD_COUNT];
             let mut morph = base_morph;
+            let mut morph_b = base_morph_b;
             let mut grain_mix = base_grain_mix;
             let mut post_mix = base_post_mix;
             let mut soft_clip = base_soft_clip;
@@ -483,6 +470,7 @@ impl Plugin for OfvGrain {
 
             if self.mod_len > 0 {
                 global_norms[GlobalModParam::EngineMorph.index()] = base_morph;
+                global_norms[GlobalModParam::EngineMorphB.index()] = base_morph_b;
                 global_norms[GlobalModParam::GrainMix.index()] = base_grain_mix;
                 global_norms[GlobalModParam::PostMix.index()] = base_post_mix;
                 global_norms[GlobalModParam::SoftClip.index()] = base_soft_clip;
@@ -522,6 +510,7 @@ impl Plugin for OfvGrain {
                 let mo = |g: GlobalModParam| eval_global_offset(mr, ml, g, &macros, env_val, &global_norms, empty_fx);
 
                 morph = (base_morph + mo(GlobalModParam::EngineMorph)).clamp(0.0, 1.0);
+                morph_b = (base_morph_b + mo(GlobalModParam::EngineMorphB)).clamp(0.0, 1.0);
                 grain_mix = (base_grain_mix + mo(GlobalModParam::GrainMix)).clamp(0.0, 1.0);
                 post_mix = (base_post_mix + mo(GlobalModParam::PostMix)).clamp(0.0, 1.0);
                 soft_clip = (base_soft_clip + mo(GlobalModParam::SoftClip)).clamp(0.0, 1.0);
@@ -591,52 +580,39 @@ impl Plugin for OfvGrain {
             };
             self.telemetry.write_head_norm.store(active_head, Ordering::Relaxed);
 
-            // Stage 1: Active Granular / Spectral Stretch Engine (0-ms parallel CLOUD ↔ QUANTIC morph)
+            // Stage 1: True 0-ms PDC parallel 3-engine equal-power mix (CLOUD | QUANTIC | STRETCH)
             let (eng_l, eng_r) = if grain_mix <= 0.001 {
                 self.telemetry.cloud_active_grains.store(0, Ordering::Relaxed);
                 (0.0, 0.0)
             } else {
-                let (mut wl, mut wr) = if self.active_engine == EngineMode::Stretch {
-                    self.stretch
-                        .process_sample(&self.stretch_buffer, &stretch_p, &self.telemetry)
-                } else if morph <= 0.004 {
-                    self.cloud
-                        .process_sample(&mut self.cloud_buffer, &cloud_p, &self.telemetry)
-                } else if morph >= 0.996 {
-                    self.quantic
-                        .process_sample(&self.quantic_buffer, &quantic_p, &self.telemetry)
-                } else {
+                let (w_c, w_q, w_s, _, _) = compute_3way_morph_weights(morph, morph_b);
+                let mut wl = 0.0_f32;
+                let mut wr = 0.0_f32;
+                if w_c > 0.002 {
+                    let gc = w_c.sqrt();
                     let (cl, cr) = self
                         .cloud
                         .process_sample(&mut self.cloud_buffer, &cloud_p, &self.telemetry);
+                    wl += cl * gc;
+                    wr += cr * gc;
+                } else {
+                    self.telemetry.cloud_active_grains.store(0, Ordering::Relaxed);
+                }
+                if w_q > 0.002 {
+                    let gq = w_q.sqrt();
                     let (ql, qr) = self
                         .quantic
                         .process_sample(&self.quantic_buffer, &quantic_p, &self.telemetry);
-                    let g_q = (morph * FRAC_PI_2).sin();
-                    let g_c = (morph * FRAC_PI_2).cos();
-                    (cl * g_c + ql * g_q, cr * g_c + qr * g_q)
-                };
-
-                if self.xfade_pos < 1.0 {
-                    let (pl, pr) = match self.prev_engine {
-                        EngineMode::Cloud => {
-                            self.cloud
-                                .process_sample(&mut self.cloud_buffer, &cloud_p, &self.telemetry)
-                        }
-                        EngineMode::Quantic => {
-                            self.quantic
-                                .process_sample(&self.quantic_buffer, &quantic_p, &self.telemetry)
-                        }
-                        EngineMode::Stretch => {
-                            self.stretch
-                                .process_sample(&self.stretch_buffer, &stretch_p, &self.telemetry)
-                        }
-                    };
-                    let g_new = (self.xfade_pos * FRAC_PI_2).sin();
-                    let g_old = (self.xfade_pos * FRAC_PI_2).cos();
-                    wl = pl * g_old + wl * g_new;
-                    wr = pr * g_old + wr * g_new;
-                    self.xfade_pos = (self.xfade_pos + self.xfade_inc).min(1.0);
+                    wl += ql * gq;
+                    wr += qr * gq;
+                }
+                if w_s > 0.002 {
+                    let gs = w_s.sqrt();
+                    let (sl, sr) = self
+                        .stretch
+                        .process_sample(&self.stretch_buffer, &stretch_p, &self.telemetry);
+                    wl += sl * gs;
+                    wr += sr * gs;
                 }
                 (wl, wr)
             };
