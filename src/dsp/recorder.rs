@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const MAX_CAPTURE_SECS: u32 = 300; // 5 minutes max (Edison-style expanding buffer)
-pub const CAPTURE_PEAKS: usize = 192;
+pub const CAPTURE_PEAKS: usize = 384;
 const RING_CAPACITY: usize = 65_536; // ~512 KB fixed lock-free SPSC transfer queue
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]

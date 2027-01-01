@@ -144,11 +144,35 @@ pub fn apply_magnetic_int_snap(raw_val: f32, snap_zone: f32) -> f32 {
     }
 }
 
+/// Tactile magnetic detent pulling knobs cleanly to an arbitrary list of target values
+/// (e.g. Quantic Speed `0, ±0.25, ±0.5, ±1.0, ±1.5, ±2.0`) within `±snap_zone`.
+#[inline]
+pub fn apply_magnetic_targets_snap(raw_val: f32, targets: &[f32], snap_zone: f32) -> f32 {
+    let mut best = raw_val;
+    let mut best_d = snap_zone;
+    for &t in targets {
+        let d = (raw_val - t).abs();
+        if d <= best_d {
+            best_d = d;
+            best = t;
+        }
+    }
+    best
+}
+
 #[inline]
 fn is_pitch_knob_label(label: &str) -> bool {
     matches!(
         label.trim().to_ascii_lowercase().as_str(),
         "pitch" | "formant" | "formante" | "tono"
+    )
+}
+
+#[inline]
+fn is_speed_knob_label(label: &str) -> bool {
+    matches!(
+        label.trim().to_ascii_lowercase().as_str(),
+        "speed" | "veloc." | "velocidad"
     )
 }
 
@@ -1098,6 +1122,7 @@ fn ofv_knob_readout_mod_inner<P: Param>(
     let ctrl_down = ui.input(|i| i.modifiers.command || i.modifiers.ctrl);
     let mctx_drag = get_ui_mod_ctx(ui.ctx()).dragging_source.is_some();
     let pitch_snap = is_pitch_knob_label(label);
+    let speed_snap = is_speed_knob_label(label);
     let raw_drag_key = response.id.with("raw_drag_n");
 
     if !alt_down && !mctx_drag {
@@ -1115,7 +1140,13 @@ fn ofv_knob_readout_mod_inner<P: Param>(
                     .data(|d| d.get_temp(raw_drag_key).unwrap_or(norm));
                 let next_raw = (prev_raw - delta_y * sens).clamp(0.0, 1.0);
                 ui.ctx().data_mut(|d| d.insert_temp(raw_drag_key, next_raw));
-                let next = if pitch_snap && !fine {
+                let next = if speed_snap && !fine {
+                    const SPEED_TARGETS: &[f32] =
+                        &[-2.0, -1.5, -1.0, -0.5, -0.25, 0.0, 0.25, 0.5, 1.0, 1.5, 2.0];
+                    let raw_spd = -2.0 + next_raw * 4.0;
+                    let snapped = apply_magnetic_targets_snap(raw_spd, SPEED_TARGETS, 0.045);
+                    ((snapped + 2.0) / 4.0).clamp(0.0, 1.0)
+                } else if pitch_snap && !fine {
                     let hi_st = parse_knob_numeric_input(&param.normalized_value_to_string(1.0, false))
                         .unwrap_or(24.0)
                         .abs();
@@ -1139,7 +1170,17 @@ fn ofv_knob_readout_mod_inner<P: Param>(
         setter.set_parameter_normalized(param, default_norm);
         setter.end_set_parameter(param);
     } else if response.double_clicked() {
-        open_knob_editor(ui.ctx(), response.id, readout.trim().to_string());
+        let clicked_text = response
+            .interact_pointer_pos()
+            .map(|p| p.y >= rect.min.y + (KNOB_DIAMETER + 1.0) * scale)
+            .unwrap_or(false);
+        if clicked_text {
+            open_knob_editor(ui.ctx(), response.id, readout.trim().to_string());
+        } else {
+            setter.begin_set_parameter(param);
+            setter.set_parameter_normalized(param, default_norm);
+            setter.end_set_parameter(param);
+        }
     }
     if response.hovered() {
         let scroll = ui.input(|i| i.smooth_scroll_delta.y);
@@ -1354,7 +1395,16 @@ pub fn ofv_float_knob_mod(
         *value = default.clamp(min, max);
         changed = true;
     } else if response.double_clicked() {
-        open_knob_editor(ui.ctx(), id, fmt(*value).trim().to_string());
+        let clicked_text = response
+            .interact_pointer_pos()
+            .map(|p| p.y >= rect.min.y + (KNOB_DIAMETER + 1.0) * scale)
+            .unwrap_or(false);
+        if clicked_text {
+            open_knob_editor(ui.ctx(), id, fmt(*value).trim().to_string());
+        } else {
+            *value = default.clamp(min, max);
+            changed = true;
+        }
     }
     if response.hovered() {
         let scroll = ui.input(|i| i.smooth_scroll_delta.y);
@@ -2151,25 +2201,28 @@ impl MorphVisual {
             let k = (vw.powf(0.55) + if hov { 0.35 } else { 0.0 }).clamp(0.0, 1.0);
             lerp_color(palette.text_muted, accent_color(vrgb, 255), k)
         };
-        let lbl_font = font_micro(scale * 0.86);
+        let pc = (w_c * 100.0).round() as i32;
+        let ps = (w_s * 100.0).round() as i32;
+        let pq = (100 - pc - ps).max(0);
+        let lbl_font = font_micro(scale * 0.84);
         painter.text(
             lbl_c_rect.center(),
             egui::Align2::CENTER_CENTER,
-            "CLOUD",
+            format!("CLD {pc}%"),
             lbl_font.clone(),
             lbl_col(cloud_rgb, w_c, resp_c.hovered()),
         );
         painter.text(
             egui::pos2(lbl_q_rect.min.x + 1.0 * scale, lbl_q_rect.center().y),
             egui::Align2::LEFT_CENTER,
-            "QUANTIC",
+            format!("QNT {pq}%"),
             lbl_font.clone(),
             lbl_col(quantic_rgb, w_q, resp_q.hovered()),
         );
         painter.text(
             egui::pos2(lbl_s_rect.max.x - 1.0 * scale, lbl_s_rect.center().y),
             egui::Align2::RIGHT_CENTER,
-            "STRETCH",
+            format!("STR {ps}%"),
             lbl_font,
             lbl_col(stretch_rgb, w_s, resp_s.hovered()),
         );
@@ -3446,22 +3499,33 @@ pub fn ofv_capture_bar(
             Stroke::new((0.8 * scale).max(0.6), palette.border),
         );
 
-        // Modern 1:1 square-pixel Bayer 4x4 halftone expanding waveform (matches top timeline!)
-        let cell = (2.0 * scale).round().max(2.0);
-        let cols = ((inner.width() / cell).floor() as usize).max(1);
-        let rows = ((inner.height() / cell).floor() as usize).max(1);
-        let mid_row = (rows - 1) as f32 * 0.5;
-        let max_half = (mid_row - 0.5).max(1.5);
+        // High-resolution crisp waveform with Morph-Triangle-resolution Bayer 4x4 dither overlay
         let wf_rgb = if is_rec { rec_rgb } else { accent };
-        let col_edge = accent_color(wf_rgb, 240);
-        let col_body = accent_color(wf_rgb, 185);
-        let col_glow = accent_color(wf_rgb, 70);
-        let mut wf_mesh = egui::Mesh::default();
+        let max_half = (inner.height() * 0.46).max(2.5);
+        let col_fill = accent_color(wf_rgb, 148);
+        let col_crest = accent_color(wf_rgb, 245);
+        let col_dither_hi = Color32::from_rgba_unmultiplied(
+            255,
+            255,
+            255,
+            if is_rec { 92 } else { 72 },
+        );
+        let col_dither_shadow = accent_color(wf_rgb, 210);
 
         if has_audio {
             let reduce = is_reduce_motion(ui.ctx());
+            let step = (1.25 * scale).max(1.0);
+            let cols = ((inner.width() / step).ceil() as usize).max(1);
+            let mut body_mesh = egui::Mesh::default();
+            let mut crest_mesh = egui::Mesh::default();
+            let crest_h = (1.25 * scale).max(1.0);
+
             for cx in 0..cols {
-                let u = cx as f32 / (cols - 1).max(1) as f32;
+                let px_x = inner.min.x + cx as f32 * step;
+                if px_x >= inner.max.x {
+                    break;
+                }
+                let u = ((px_x - inner.min.x) / inner.width().max(1.0)).clamp(0.0, 1.0);
                 let f = u * (CAPTURE_PEAKS - 1) as f32;
                 let i0 = (f as usize).min(CAPTURE_PEAKS - 1);
                 let i1 = (i0 + 1).min(CAPTURE_PEAKS - 1);
@@ -3469,54 +3533,101 @@ pub fn ofv_capture_bar(
                 let a0 = recorder.peaks[i0].load(Ordering::Relaxed);
                 let a1 = recorder.peaks[i1].load(Ordering::Relaxed);
                 let amp = (a0 + (a1 - a0) * frac).clamp(0.0, 1.0);
-                if amp < 0.008 {
+                if amp < 0.005 {
                     continue;
                 }
-                let half_h = (amp * max_half).max(0.75);
+                let half_h = (amp * max_half).max(0.8);
+                let w_col = step.min(inner.max.x - px_x);
+                push_solid_quad(
+                    &mut body_mesh,
+                    Rect::from_min_size(
+                        egui::pos2(px_x, mid_y - half_h),
+                        egui::vec2(w_col, half_h * 2.0),
+                    ),
+                    col_fill,
+                );
+                push_solid_quad(
+                    &mut crest_mesh,
+                    Rect::from_min_size(
+                        egui::pos2(px_x, mid_y - half_h),
+                        egui::vec2(w_col, crest_h.min(half_h * 2.0)),
+                    ),
+                    col_crest,
+                );
+                if half_h > crest_h {
+                    push_solid_quad(
+                        &mut crest_mesh,
+                        Rect::from_min_size(
+                            egui::pos2(px_x, mid_y + half_h - crest_h),
+                            egui::vec2(w_col, crest_h),
+                        ),
+                        col_crest,
+                    );
+                }
+            }
+            if !body_mesh.indices.is_empty() {
+                painter.add(egui::Shape::mesh(body_mesh));
+            }
+            if !crest_mesh.indices.is_empty() {
+                painter.add(egui::Shape::mesh(crest_mesh));
+            }
+
+            // Fine Morph-Triangle-resolution Bayer 4x4 halftone shader pass over the waveform
+            let dcell = (1.5 * scale).round().max(1.5);
+            let dcols = ((inner.width() / dcell).floor() as usize).max(1);
+            let drows = ((inner.height() / dcell).floor() as usize).max(1);
+            let dmid_row = (drows - 1) as f32 * 0.5;
+            let dmax_half = (dmid_row - 0.25).max(1.5);
+            let mut dither_mesh = egui::Mesh::default();
+            for cx in 0..dcols {
+                let u = cx as f32 / (dcols - 1).max(1) as f32;
+                let f = u * (CAPTURE_PEAKS - 1) as f32;
+                let i0 = (f as usize).min(CAPTURE_PEAKS - 1);
+                let i1 = (i0 + 1).min(CAPTURE_PEAKS - 1);
+                let frac = f - i0 as f32;
+                let amp = (recorder.peaks[i0].load(Ordering::Relaxed)
+                    + (recorder.peaks[i1].load(Ordering::Relaxed)
+                        - recorder.peaks[i0].load(Ordering::Relaxed))
+                        * frac)
+                    .clamp(0.0, 1.0);
+                if amp < 0.015 {
+                    continue;
+                }
+                let half_h = (amp * dmax_half).max(0.8);
                 let shimmer = if is_rec && !reduce {
-                    0.06 * (cx as f32 * 0.25 - time * 5.0).sin()
+                    0.08 * (cx as f32 * 0.16 - time * 5.2).sin()
                 } else {
                     0.0
                 };
-                let gx_world = (inner.min.x / cell).floor() as i32 + cx as i32;
-                let px_x = inner.min.x + cx as f32 * cell;
-                for ry in 0..rows {
-                    let dist = (ry as f32 - mid_row).abs();
-                    if dist > half_h + 1.5 {
+                let gx_world = (inner.min.x / dcell).floor() as i32 + cx as i32;
+                let px_x = inner.min.x + cx as f32 * dcell;
+                for ry in 0..drows {
+                    let dist = (ry as f32 - dmid_row).abs();
+                    if dist > half_h {
                         continue;
                     }
-                    let gy_world = (inner.min.y / cell).floor() as i32 + ry as i32;
+                    let gy_world = (inner.min.y / dcell).floor() as i32 + ry as i32;
                     let thr = BAYER_4X4[((gy_world.rem_euclid(4) as usize) << 2)
                         + (gx_world.rem_euclid(4) as usize)];
-                    let px_col = if dist <= half_h {
-                        if half_h - dist < 0.85 {
-                            col_edge
+                    let edge_t = (dist / half_h.max(0.5)).clamp(0.0, 1.0);
+                    let cov = (0.14 + edge_t * 0.56 + shimmer).clamp(0.0, 0.92);
+                    if cov > thr {
+                        let py_y = inner.min.y + ry as f32 * dcell;
+                        let px_col = if edge_t > 0.62 {
+                            col_dither_hi
                         } else {
-                            let edge_t = dist / half_h.max(0.5);
-                            let cov = (0.28 + edge_t * edge_t * 0.68 + shimmer).clamp(0.0, 0.98);
-                            if cov > thr {
-                                col_body
-                            } else {
-                                Color32::TRANSPARENT
-                            }
-                        }
-                    } else if 0.26 > thr {
-                        col_glow
-                    } else {
-                        Color32::TRANSPARENT
-                    };
-                    if px_col != Color32::TRANSPARENT {
-                        let py_y = inner.min.y + ry as f32 * cell;
+                            col_dither_shadow
+                        };
                         push_solid_quad(
-                            &mut wf_mesh,
-                            Rect::from_min_size(egui::pos2(px_x, py_y), egui::vec2(cell, cell)),
+                            &mut dither_mesh,
+                            Rect::from_min_size(egui::pos2(px_x, py_y), egui::vec2(dcell, dcell)),
                             px_col,
                         );
                     }
                 }
             }
-            if !wf_mesh.indices.is_empty() {
-                painter.add(egui::Shape::mesh(wf_mesh));
+            if !dither_mesh.indices.is_empty() {
+                painter.add(egui::Shape::mesh(dither_mesh));
             }
         }
 

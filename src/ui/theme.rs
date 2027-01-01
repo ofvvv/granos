@@ -55,21 +55,21 @@ pub struct ThemePalette {
 impl ThemePalette {
     pub fn from_dark(is_dark: bool) -> Self {
         if is_dark {
-            // Elevated 3-level cool charcoal-slate dark palette mirroring light mode's figure-ground depth.
+            // High-contrast 3-level cool charcoal-slate dark palette mirroring light mode's clarity.
             Self {
                 is_dark: true,
                 bg_base: [8, 10, 15],
-                bg_surface: Color32::from_rgba_unmultiplied(27, 33, 45, 224),
-                bg_elevated: Color32::from_rgba_unmultiplied(38, 46, 62, 244),
-                bg_subtle: Color32::from_rgba_unmultiplied(22, 27, 38, 228),
-                card_bg: Color32::from_rgba_unmultiplied(27, 33, 45, 224),
-                surface_fill: Color32::from_rgba_unmultiplied(27, 33, 45, 224),
-                well_fill: Color32::from_rgba_unmultiplied(13, 17, 24, 228),
-                border: Color32::from_rgba_unmultiplied(255, 255, 255, 38),
-                border_strong: Color32::from_rgba_unmultiplied(255, 255, 255, 86),
+                bg_surface: Color32::from_rgba_unmultiplied(26, 32, 44, 242),
+                bg_elevated: Color32::from_rgba_unmultiplied(38, 46, 62, 250),
+                bg_subtle: Color32::from_rgba_unmultiplied(20, 25, 36, 240),
+                card_bg: Color32::from_rgba_unmultiplied(26, 32, 44, 242),
+                surface_fill: Color32::from_rgba_unmultiplied(26, 32, 44, 242),
+                well_fill: Color32::from_rgba_unmultiplied(13, 17, 25, 244),
+                border: Color32::from_rgba_unmultiplied(255, 255, 255, 48),
+                border_strong: Color32::from_rgba_unmultiplied(255, 255, 255, 104),
                 text_primary: Color32::from_rgb(246, 249, 254),
-                text_secondary: Color32::from_rgb(206, 214, 230),
-                text_muted: Color32::from_rgb(144, 156, 178),
+                text_secondary: Color32::from_rgb(216, 224, 238),
+                text_muted: Color32::from_rgb(168, 178, 198),
                 dither_mid: [17, 21, 30],
                 scrim: Color32::from_rgba_unmultiplied(6, 8, 12, 168),
             }

@@ -1764,3 +1764,60 @@ fn recorder_edison_expanding_up_to_5min_and_exports_wav() {
     assert_eq!(bytes.len(), 44 + 4096 * 2 * 3);
     assert_eq!(&bytes[0..4], b"RIFF");
 }
+
+#[test]
+fn speed_knob_magnetic_snap_hits_musical_targets() {
+    use crate::ui::widgets::apply_magnetic_targets_snap;
+    const TARGETS: &[f32] = &[-2.0, -1.5, -1.0, -0.5, -0.25, 0.0, 0.25, 0.5, 1.0, 1.5, 2.0];
+
+    for &t in TARGETS {
+        assert_eq!(apply_magnetic_targets_snap(t + 0.03, TARGETS, 0.045), t);
+        assert_eq!(apply_magnetic_targets_snap(t - 0.03, TARGETS, 0.045), t);
+    }
+    let free = apply_magnetic_targets_snap(0.73, TARGETS, 0.045);
+    assert!((free - 0.73).abs() < 1e-6);
+}
+
+#[test]
+fn undo_history_preserves_redo_on_sync_and_host_undo() {
+    use crate::dsp::mod_matrix::ModMatrixBridge;
+    use crate::params::OfvGrainParams;
+    use crate::presets::capture_full_snapshot;
+    use crate::ui::history::UndoHistory;
+
+    let params = OfvGrainParams::default();
+    let bridge = RackBridge::new(44100.0);
+    let mod_bridge = ModMatrixBridge::new();
+    let mut hist = UndoHistory::new();
+
+    let snap0 = capture_full_snapshot(&params, &bridge, &mod_bridge);
+    hist.record_if_changed("Init", snap0.clone());
+
+    let mut slot = bridge.add_slot(FxKind::Delay, true);
+    let snap1 = capture_full_snapshot(&params, &bridge, &mod_bridge);
+    hist.record_if_changed("With Delay", snap1.clone());
+    assert!(hist.can_undo());
+
+    // Simulate Undo + slight float roundtrip drift via sync_current_entry
+    let (n, _s) = hist.undo().expect("undo");
+    assert_eq!(n, "Init");
+    let mut drifted = snap0.clone();
+    drifted.grain_mix += 0.0001;
+    hist.sync_current_entry(&n, drifted.clone());
+    for _ in 0..5 {
+        hist.record_if_changed(&n, drifted.clone());
+    }
+    assert!(hist.can_redo(), "Redo MUST remain enabled after undo + sync!");
+
+    // Redo back, then simulate host-initiated Ctrl+Z matching previous entry
+    let _ = hist.redo().expect("redo");
+    assert!(!hist.can_redo());
+    slot.mix = 0.75;
+    bridge.update_slot(&slot);
+    let snap2 = capture_full_snapshot(&params, &bridge, &mod_bridge);
+    hist.record_if_changed("With Delay", snap2);
+    assert!(hist.can_undo());
+    // Host reverts state back to snap1
+    hist.record_if_changed("With Delay", snap1);
+    assert!(hist.can_redo(), "Host-initiated Ctrl+Z must preserve Redo stack!");
+}

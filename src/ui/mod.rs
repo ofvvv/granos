@@ -87,6 +87,8 @@ pub struct EditorState {
     pub fx_halos: Vec<FxHaloSpec>,
     pub last_pulse_seqs: std::collections::HashMap<u64, u32>,
     pub undo_history: UndoHistory,
+    pub marquee_key: String,
+    pub marquee_start_time: f64,
     pub mod_drag_source: Option<ModSource>,
     pub mod_learn_source: Option<ModSource>,
     pub mod_hovered_source: Option<ModSource>,
@@ -128,6 +130,8 @@ impl Default for EditorState {
             fx_halos: Vec::with_capacity(8),
             last_pulse_seqs: std::collections::HashMap::new(),
             undo_history: UndoHistory::new(),
+            marquee_key: String::new(),
+            marquee_start_time: 0.0,
             mod_drag_source: None,
             mod_learn_source: None,
             mod_hovered_source: None,
@@ -269,20 +273,31 @@ pub fn draw_ui(
         state.mod_learn_source = None;
     }
 
-    // Undo / Redo keyboard shortcuts (Ctrl+Z, Ctrl+Shift+Z, Ctrl+Y)
+    // Undo / Redo keyboard shortcuts (Ctrl+Z, Ctrl+Shift+Z, Ctrl+Y) using non-repeat Key events
     let mut trigger_undo = false;
     let mut trigger_redo = false;
     if !ctx.wants_keyboard_input() {
         ctx.input(|i| {
-            let cmd = i.modifiers.ctrl || i.modifiers.command;
-            if cmd && i.key_pressed(egui::Key::Z) {
-                if i.modifiers.shift {
-                    trigger_redo = true;
-                } else {
-                    trigger_undo = true;
+            for ev in &i.events {
+                if let egui::Event::Key {
+                    key,
+                    pressed: true,
+                    repeat: false,
+                    modifiers,
+                    ..
+                } = ev
+                {
+                    let cmd = modifiers.ctrl || modifiers.command;
+                    if cmd && *key == egui::Key::Z {
+                        if modifiers.shift {
+                            trigger_redo = true;
+                        } else {
+                            trigger_undo = true;
+                        }
+                    } else if cmd && *key == egui::Key::Y {
+                        trigger_redo = true;
+                    }
                 }
-            } else if cmd && i.key_pressed(egui::Key::Y) {
-                trigger_redo = true;
             }
         });
     }
@@ -590,9 +605,10 @@ pub fn draw_ui(
             }
             hdr_ui.add_space(6.0 * s);
 
-            // Bordered Engine Selector group (explicit exception #1)
+            // Bordered Engine Selector group — clearly separates VIEWING (selected border/fill)
+            // vs SOUNDING (live activity dot + subtle weight fill bar along bottom edge).
             let mut active_tab_rect: Option<Rect> = None;
-            for (mode, label, hint) in [
+            for (mode, label, hint, weight) in [
                 (
                     EngineMode::Cloud,
                     "CLOUD",
@@ -601,6 +617,7 @@ pub fn draw_ui(
                         "0-ms multi-grain cloud texture engine",
                         "Motor granular en nube de 0 ms",
                     ),
+                    w_c,
                 ),
                 (
                     EngineMode::Quantic,
@@ -610,6 +627,7 @@ pub fn draw_ui(
                         "0-ms parked/scrubbable playhead granular engine",
                         "Motor granular de cabezal fijo/arrastrable (0 ms)",
                     ),
+                    w_q,
                 ),
                 (
                     EngineMode::Stretch,
@@ -619,6 +637,7 @@ pub fn draw_ui(
                         "N=16384 spectral stretch & freeze wash engine",
                         "Estiramiento espectral N=16384 y congelado",
                     ),
+                    w_s,
                 ),
             ] {
                 let active = active_engine == mode;
@@ -634,8 +653,48 @@ pub fn draw_ui(
                     s,
                     true,
                 );
+                let act_t = ctx.animate_bool_with_time(
+                    resp.id.with("snd_act"),
+                    weight > 0.01,
+                    anim_time(ctx, 0.16),
+                );
+                let wt = ctx.animate_value_with_time(
+                    resp.id.with("snd_w"),
+                    weight.clamp(0.0, 1.0),
+                    anim_time(ctx, 0.12),
+                );
+                if act_t > 0.02 {
+                    let tp = hdr_ui.painter();
+                    let bar_w = (resp.rect.width() - 6.0 * s) * wt;
+                    if bar_w > 1.0 {
+                        tp.rect_filled(
+                            Rect::from_min_size(
+                                egui::pos2(resp.rect.min.x + 3.0 * s, resp.rect.max.y - 3.0 * s),
+                                egui::vec2(bar_w, 2.0 * s),
+                            ),
+                            1.0 * s,
+                            if active {
+                                Color32::from_rgba_unmultiplied(255, 255, 255, (act_t * 210.0) as u8)
+                            } else {
+                                accent_color(mode_col, (act_t * 240.0) as u8)
+                            },
+                        );
+                    }
+                    let dot_c = egui::pos2(resp.rect.max.x - 5.0 * s, resp.rect.min.y + 5.0 * s);
+                    tp.circle_filled(
+                        dot_c,
+                        (1.8 + wt * 0.9) * act_t * s,
+                        if active {
+                            Color32::from_rgba_unmultiplied(255, 255, 255, (act_t * 235.0) as u8)
+                        } else {
+                            accent_color(mode_col, (act_t * 255.0) as u8)
+                        },
+                    );
+                }
                 if resp.hovered() {
-                    set_hover_hint(ctx, label, hint);
+                    let pct = (weight * 100.0).round() as i32;
+                    let w_hint = format!("{hint} ({pct}%)");
+                    set_hover_hint(ctx, label, &w_hint);
                 }
                 if active {
                     active_tab_rect = Some(resp.rect);
@@ -794,8 +853,9 @@ pub fn draw_ui(
                 trigger_redo = true;
             }
 
-            // Contextual Hover Info Strip filling the space right of Presets + Undo/Redo
-            let right_cluster_w = 188.0 * s;
+            // Expanded Contextual Hover Info Strip filling all space right up to INIT,
+            // with smooth 2s-pause ping-pong marquee scrolling whenever descriptions overflow.
+            let right_cluster_w = 144.0 * s;
             let info_w = (rect_header.max.x - hdr_ui.cursor().left() - right_cluster_w - 8.0 * s)
                 .max(40.0 * s);
             if info_w > 70.0 * s {
@@ -810,6 +870,11 @@ pub fn draw_ui(
                     anim_time(ctx, 0.14),
                 );
                 if let Some((ref title, ref desc)) = state.last_hover_hint {
+                    let cur_key = format!("{title}|{desc}");
+                    if cur_key != state.marquee_key {
+                        state.marquee_key = cur_key;
+                        state.marquee_start_time = now;
+                    }
                     // Restored high-res square-pixel Bayer 4x4 dissolve + crisp readable title
                     paint_square_h_dither_fade(
                         &ip,
@@ -847,20 +912,54 @@ pub fn draw_ui(
                     );
                     let sep_x = irect.min.x + 16.0 * s + t_galley.size().x + slide;
                     if sep_x + 20.0 * s < irect.max.x {
-                        ip.text(
-                            egui::pos2(sep_x, irect.center().y),
-                            egui::Align2::LEFT_CENTER,
-                            format!("·  {desc}"),
-                            font_micro(s),
-                            Color32::from_rgba_unmultiplied(
-                                palette.text_secondary.r(),
-                                palette.text_secondary.g(),
-                                palette.text_secondary.b(),
-                                text_a,
+                        let desc_txt = format!("·  {desc}");
+                        let desc_col = Color32::from_rgba_unmultiplied(
+                            palette.text_secondary.r(),
+                            palette.text_secondary.g(),
+                            palette.text_secondary.b(),
+                            text_a,
+                        );
+                        let desc_galley = ip.layout_no_wrap(desc_txt, font_micro(s), desc_col);
+                        let clip_rect = Rect::from_min_max(
+                            egui::pos2(sep_x, irect.min.y),
+                            egui::pos2(irect.max.x - 6.0 * s, irect.max.y),
+                        );
+                        let scroll_x = if !state.reduce_motion
+                            && desc_galley.size().x > clip_rect.width() + 2.0
+                        {
+                            let overflow = desc_galley.size().x - clip_rect.width();
+                            let travel = (overflow / (38.0 * s)).max(0.5);
+                            let pause = 2.0_f64;
+                            let cycle = pause + travel as f64 + pause + travel as f64;
+                            let t = (now - state.marquee_start_time).max(0.0) % cycle;
+                            ctx.request_repaint_after(std::time::Duration::from_millis(32));
+                            if t < pause {
+                                0.0
+                            } else if t < pause + travel as f64 {
+                                ((t - pause) as f32 / travel) * overflow
+                            } else if t < pause + travel as f64 + pause {
+                                overflow
+                            } else {
+                                (1.0 - (t - pause - travel as f64 - pause) as f32 / travel)
+                                    * overflow
+                            }
+                        } else {
+                            0.0
+                        };
+                        let cp = hdr_ui.painter_at(clip_rect);
+                        cp.galley(
+                            egui::pos2(
+                                sep_x - scroll_x,
+                                irect.center().y - desc_galley.size().y * 0.5,
                             ),
+                            desc_galley,
+                            desc_col,
                         );
                     }
                 } else {
+                    if !state.marquee_key.is_empty() {
+                        state.marquee_key.clear();
+                    }
                     ip.text(
                         egui::pos2(irect.min.x + 10.0 * s, irect.center().y),
                         egui::Align2::LEFT_CENTER,
@@ -1616,14 +1715,18 @@ pub fn draw_ui(
         state.mod_drag_source = None;
     }
 
-    // Execute Undo / Redo or record settled state checkpoint
+    // Execute Undo / Redo (syncing exact post-apply snapshot so Redo stays enabled!)
     if trigger_undo {
         if let Some((pname, snap)) = state.undo_history.undo() {
             apply_full_snapshot(&pname, &snap, params, rack_bridge, mod_bridge, setter);
+            let post = capture_full_snapshot(params, rack_bridge, mod_bridge);
+            state.undo_history.sync_current_entry(&pname, post);
         }
     } else if trigger_redo {
         if let Some((pname, snap)) = state.undo_history.redo() {
             apply_full_snapshot(&pname, &snap, params, rack_bridge, mod_bridge, setter);
+            let post = capture_full_snapshot(params, rack_bridge, mod_bridge);
+            state.undo_history.sync_current_entry(&pname, post);
         }
     } else if !ctx.input(|i| i.pointer.any_down()) {
         let snap = capture_full_snapshot(params, rack_bridge, mod_bridge);

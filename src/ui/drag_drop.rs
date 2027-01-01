@@ -6,7 +6,7 @@ mod imp {
     use std::os::windows::ffi::OsStrExt;
     use std::path::{Path, PathBuf};
     use std::ptr;
-    use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicUsize, Ordering};
     use std::sync::Mutex;
 
     #[repr(C)]
@@ -99,6 +99,35 @@ mod imp {
     const VK_LBUTTON: i32 = 0x01;
     const VK_ESCAPE: i32 = 0x1B;
     const WM_LBUTTONUP: u32 = 0x0202;
+    const WM_PAINT: u32 = 0x000F;
+    const WM_ERASEBKGND: u32 = 0x0014;
+    const GWLP_WNDPROC: i32 = -4;
+    const PW_RENDERFULLCONTENT: u32 = 2;
+    const SRCCOPY: u32 = 0x00CC_0020;
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct WinRect {
+        left: i32,
+        top: i32,
+        right: i32,
+        bottom: i32,
+    }
+
+    #[repr(C)]
+    struct PaintStruct {
+        hdc: *mut c_void,
+        f_erase: i32,
+        rc_paint: WinRect,
+        f_restore: i32,
+        f_inc_update: i32,
+        rgb_reserved: [u8; 32],
+    }
+
+    static PAINT_ORIG_WNDPROC: AtomicUsize = AtomicUsize::new(0);
+    static PAINT_MEM_DC: AtomicUsize = AtomicUsize::new(0);
+    static PAINT_W: AtomicI32 = AtomicI32::new(0);
+    static PAINT_H: AtomicI32 = AtomicI32::new(0);
 
     struct PendingDrag {
         path: PathBuf,
@@ -606,6 +635,26 @@ mod imp {
         ) -> i32;
     }
 
+    #[link(name = "gdi32")]
+    extern "system" {
+        fn CreateCompatibleDC(hdc: *mut c_void) -> *mut c_void;
+        fn CreateCompatibleBitmap(hdc: *mut c_void, cx: i32, cy: i32) -> *mut c_void;
+        fn SelectObject(hdc: *mut c_void, h: *mut c_void) -> *mut c_void;
+        fn DeleteObject(ho: *mut c_void) -> i32;
+        fn DeleteDC(hdc: *mut c_void) -> i32;
+        fn BitBlt(
+            hdc: *mut c_void,
+            x: i32,
+            y: i32,
+            cx: i32,
+            cy: i32,
+            hdc_src: *mut c_void,
+            x1: i32,
+            y1: i32,
+            rop: u32,
+        ) -> i32;
+    }
+
     #[link(name = "user32")]
     extern "system" {
         fn ReleaseCapture() -> i32;
@@ -613,6 +662,22 @@ mod imp {
         fn GetFocus() -> *mut c_void;
         fn GetAsyncKeyState(vkey: i32) -> i16;
         fn PostMessageW(hwnd: *mut c_void, msg: u32, wparam: usize, lparam: isize) -> i32;
+        fn GetClientRect(hwnd: *mut c_void, lp_rect: *mut WinRect) -> i32;
+        fn GetDC(hwnd: *mut c_void) -> *mut c_void;
+        fn ReleaseDC(hwnd: *mut c_void, hdc: *mut c_void) -> i32;
+        fn PrintWindow(hwnd: *mut c_void, hdc_blt: *mut c_void, n_flags: u32) -> i32;
+        fn BeginPaint(hwnd: *mut c_void, lp_paint: *mut PaintStruct) -> *mut c_void;
+        fn EndPaint(hwnd: *mut c_void, lp_paint: *const PaintStruct) -> i32;
+        fn InvalidateRect(hwnd: *mut c_void, lp_rect: *const WinRect, b_erase: i32) -> i32;
+        fn SetWindowLongPtrW(hwnd: *mut c_void, n_index: i32, dw_new_long: isize) -> isize;
+        fn CallWindowProcW(
+            lp_prev_wnd_func: isize,
+            hwnd: *mut c_void,
+            msg: u32,
+            wparam: usize,
+            lparam: isize,
+        ) -> isize;
+        fn DefWindowProcW(hwnd: *mut c_void, msg: u32, wparam: usize, lparam: isize) -> isize;
         fn SetTimer(
             hwnd: *mut c_void,
             n_id_event: usize,
@@ -620,6 +685,132 @@ mod imp {
             lp_timer_func: Option<unsafe extern "system" fn(*mut c_void, u32, usize, u32)>,
         ) -> usize;
         fn KillTimer(hwnd: *mut c_void, u_id_event: usize) -> i32;
+    }
+
+    unsafe extern "system" fn drag_paint_wndproc(
+        hwnd: *mut c_void,
+        msg: u32,
+        wparam: usize,
+        lparam: isize,
+    ) -> isize {
+        if msg == WM_ERASEBKGND {
+            return 1;
+        }
+        if msg == WM_PAINT {
+            let mem_dc = PAINT_MEM_DC.load(Ordering::Acquire) as *mut c_void;
+            let w = PAINT_W.load(Ordering::Acquire);
+            let h = PAINT_H.load(Ordering::Acquire);
+            if !mem_dc.is_null() && w > 0 && h > 0 {
+                let mut ps: PaintStruct = std::mem::zeroed();
+                let hdc = BeginPaint(hwnd, &mut ps);
+                if !hdc.is_null() {
+                    let _ = BitBlt(hdc, 0, 0, w, h, mem_dc, 0, 0, SRCCOPY);
+                }
+                EndPaint(hwnd, &ps);
+                return 0;
+            }
+        }
+        let orig = PAINT_ORIG_WNDPROC.load(Ordering::Acquire) as isize;
+        if orig != 0 {
+            CallWindowProcW(orig, hwnd, msg, wparam, lparam)
+        } else {
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+    }
+
+    struct DragPaintGuard {
+        hwnd: *mut c_void,
+        orig_wndproc: isize,
+        mem_dc: *mut c_void,
+        old_bmp: *mut c_void,
+        hbmp: *mut c_void,
+    }
+
+    impl DragPaintGuard {
+        unsafe fn capture_and_install(hwnd: *mut c_void) -> Option<Self> {
+            if hwnd.is_null() {
+                return None;
+            }
+            let mut rc = WinRect {
+                left: 0,
+                top: 0,
+                right: 0,
+                bottom: 0,
+            };
+            if GetClientRect(hwnd, &mut rc) == 0 {
+                return None;
+            }
+            let w = (rc.right - rc.left).max(0);
+            let h = (rc.bottom - rc.top).max(0);
+            if w <= 0 || h <= 0 {
+                return None;
+            }
+            let win_dc = GetDC(hwnd);
+            if win_dc.is_null() {
+                return None;
+            }
+            let mem_dc = CreateCompatibleDC(win_dc);
+            if mem_dc.is_null() {
+                ReleaseDC(hwnd, win_dc);
+                return None;
+            }
+            let hbmp = CreateCompatibleBitmap(win_dc, w, h);
+            if hbmp.is_null() {
+                DeleteDC(mem_dc);
+                ReleaseDC(hwnd, win_dc);
+                return None;
+            }
+            let old_bmp = SelectObject(mem_dc, hbmp);
+            let printed = PrintWindow(hwnd, mem_dc, PW_RENDERFULLCONTENT);
+            if printed == 0 {
+                let _ = BitBlt(mem_dc, 0, 0, w, h, win_dc, 0, 0, SRCCOPY);
+            }
+            ReleaseDC(hwnd, win_dc);
+
+            PAINT_MEM_DC.store(mem_dc as usize, Ordering::Release);
+            PAINT_W.store(w, Ordering::Release);
+            PAINT_H.store(h, Ordering::Release);
+            let orig_wndproc = SetWindowLongPtrW(
+                hwnd,
+                GWLP_WNDPROC,
+                drag_paint_wndproc as *const () as usize as isize,
+            );
+            PAINT_ORIG_WNDPROC.store(orig_wndproc as usize, Ordering::Release);
+
+            Some(Self {
+                hwnd,
+                orig_wndproc,
+                mem_dc,
+                old_bmp,
+                hbmp,
+            })
+        }
+    }
+
+    impl Drop for DragPaintGuard {
+        fn drop(&mut self) {
+            unsafe {
+                if !self.hwnd.is_null() && self.orig_wndproc != 0 {
+                    SetWindowLongPtrW(self.hwnd, GWLP_WNDPROC, self.orig_wndproc);
+                }
+                PAINT_ORIG_WNDPROC.store(0, Ordering::Release);
+                PAINT_MEM_DC.store(0, Ordering::Release);
+                PAINT_W.store(0, Ordering::Release);
+                PAINT_H.store(0, Ordering::Release);
+                if !self.mem_dc.is_null() {
+                    if !self.old_bmp.is_null() {
+                        SelectObject(self.mem_dc, self.old_bmp);
+                    }
+                    if !self.hbmp.is_null() {
+                        DeleteObject(self.hbmp);
+                    }
+                    DeleteDC(self.mem_dc);
+                }
+                if !self.hwnd.is_null() {
+                    InvalidateRect(self.hwnd, ptr::null(), 0);
+                }
+            }
+        }
     }
 
     fn clean_win_path(p: &Path) -> String {
@@ -652,6 +843,9 @@ mod imp {
             refs: AtomicU32::new(1),
         })) as *mut c_void;
 
+        // Keep the OpenGL window visually frozen (never flashing black) while OLE runs its modal drag loop.
+        let _paint_guard = DragPaintGuard::capture_and_install(hwnd);
+
         ReleaseCapture();
         let mut effect = 0u32;
         let _drag_hr = DoDragDrop(
@@ -661,6 +855,7 @@ mod imp {
             &mut effect,
         );
 
+        drop(_paint_guard);
         do_release(data_obj);
         ds_release(drop_source);
 
