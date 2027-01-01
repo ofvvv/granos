@@ -70,7 +70,17 @@ fn paint_star_icon(painter: &egui::Painter, center: egui::Pos2, r: f32, filled: 
         pts.push(egui::pos2(center.x + ang.cos() * rad, center.y + ang.sin() * rad));
     }
     if filled {
-        painter.add(egui::Shape::convex_polygon(pts, col, Stroke::NONE));
+        for i in 0..10 {
+            let p1 = pts[i];
+            let p2 = pts[(i + 1) % 10];
+            painter.add(egui::Shape::convex_polygon(
+                vec![center, p1, p2],
+                col,
+                Stroke::NONE,
+            ));
+        }
+        pts.push(pts[0]);
+        painter.add(egui::Shape::line(pts, Stroke::new(0.8_f32, col)));
     } else {
         pts.push(pts[0]);
         painter.add(egui::Shape::line(pts, Stroke::new(1.15_f32, col)));
@@ -190,15 +200,31 @@ pub fn draw_preset_browser_overlay(
             );
             hui.label(
                 egui::RichText::new(format!(
-                    "{} {} · {} {} · ★ {}",
+                    "{} {} · {} {} ·",
                     ALL_PRESETS.len(),
                     tr(lang, "FACTORY", "FÁBRICA"),
                     browser.user_presets.len(),
                     tr(lang, "USER", "USUARIO"),
-                    browser.favorites.len()
                 ))
                 .font(font_micro(scale))
                 .color(palette.text_muted),
+            );
+            let (hdr_sr, _) = hui.allocate_exact_size(egui::vec2(10.0 * scale, 12.0 * scale), Sense::hover());
+            paint_star_icon(
+                hui.painter(),
+                hdr_sr.center(),
+                4.2 * scale,
+                !browser.favorites.is_empty(),
+                if browser.favorites.is_empty() {
+                    palette.text_muted
+                } else {
+                    Color32::from_rgb(244, 194, 68)
+                },
+            );
+            hui.label(
+                egui::RichText::new(format!("{}", browser.favorites.len()))
+                    .font(font_micro(scale))
+                    .color(palette.text_muted),
             );
 
             hui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -485,11 +511,11 @@ pub fn draw_preset_browser_overlay(
                 .show(&mut sb_ui, |ui| {
                     ui.spacing_mut().item_spacing.y = 4.0 * scale;
 
-                    if ofv_pill_button(
+                    let fav_resp = ofv_pill_button(
                         ui,
                         dither_surface,
                         &format!(
-                            "★ {} ({})",
+                            "   {} ({})",
                             tr(lang, "FAVORITES", "FAVORITOS"),
                             browser.favorites.len()
                         ),
@@ -499,9 +525,22 @@ pub fn draw_preset_browser_overlay(
                         22.0,
                         scale,
                         false,
-                    )
-                    .clicked()
-                    {
+                    );
+                    let fav_star_col = if browser.filter_favorites {
+                        Color32::WHITE
+                    } else if !browser.favorites.is_empty() || fav_resp.hovered() {
+                        Color32::from_rgb(244, 194, 68)
+                    } else {
+                        palette.text_secondary
+                    };
+                    paint_star_icon(
+                        ui.painter(),
+                        egui::pos2(fav_resp.rect.min.x + 12.0 * scale, fav_resp.rect.center().y),
+                        4.2 * scale,
+                        browser.filter_favorites || !browser.favorites.is_empty(),
+                        fav_star_col,
+                    );
+                    if fav_resp.clicked() {
                         browser.filter_favorites = !browser.filter_favorites;
                     }
                     ui.add_space(6.0 * scale);

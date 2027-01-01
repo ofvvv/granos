@@ -172,13 +172,13 @@ impl CloudEngine {
         }
     }
 
-    fn spawn_grain(&mut self, buffer: &StereoRingBuffer, p: &CloudParamsSnapshot, size_samples: f32) {
+    fn spawn_grain(&mut self, buffer: &StereoRingBuffer, p: &CloudParamsSnapshot, size_samples: f32) -> bool {
         let cur_active = self.grains.iter().filter(|g| g.active).count();
         if cur_active >= p.max_grains.clamp(1, MAX_CLOUD_GRAINS) {
-            return;
+            return false;
         }
         let Some(slot) = self.grains.iter_mut().find(|g| !g.active) else {
-            return;
+            return false;
         };
 
         let pitch_off = random_pitch_offset(&mut self.rng, p.scale, p.pitch_spray.clamp(0.0, 1.0));
@@ -197,14 +197,10 @@ impl CloudEngine {
             let base_pos = p.position.clamp(0.0, 0.96);
             let spray_off = self.rng.next_bipolar() * p.spray.clamp(0.0, 1.0) * 0.32;
             let delay_norm = (base_pos + spray_off).clamp(0.0, 0.96);
-            let curved_norm = delay_norm * delay_norm * 0.72 + delay_norm * 0.28;
             let available = (buffer.filled_samples() as f64)
-                .min(self.sample_rate as f64 * 4.0)
                 .min(len_f - 64.0)
-                .max(size_samples as f64 * 0.5 + 16.0);
-            let min_delay = (size_samples as f64 * 0.35 * ratio.max(1.0)).max(64.0);
-            let max_delay = (available - 16.0).max(min_delay);
-            let delay_samples = (min_delay + (curved_norm as f64) * (max_delay - min_delay))
+                .max((size_samples as f64 * 0.25).min(len_f - 64.0));
+            let delay_samples = (64.0 + (delay_norm as f64) * (available - 64.0).max(0.0))
                 .clamp(16.0, (buffer.len() - 32) as f64);
             let pos = (buffer.write_idx() as f64 - delay_samples).rem_euclid(len_f);
             self.last_head_norm = pos / len_f;
@@ -232,6 +228,7 @@ impl CloudEngine {
             reverse: rev,
             amp: 0.0,
         };
+        true
     }
 
     #[inline]
@@ -255,7 +252,11 @@ impl CloudEngine {
         self.spawn_counter -= 1.0;
         let mut spawned_now = 0usize;
         while self.spawn_counter <= 0.0 && spawned_now < 16 {
-            self.spawn_grain(buffer, p, size_samples);
+            if !self.spawn_grain(buffer, p, size_samples) {
+                // Immediately re-arm spawn on the very next sample once a voice finishes
+                self.spawn_counter = 0.0;
+                break;
+            }
             let jitter = if p.spray <= 0.01 {
                 1.0
             } else {

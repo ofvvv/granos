@@ -1,12 +1,15 @@
 use atomic_float::AtomicF32;
+use crossbeam::queue::ArrayQueue;
+use parking_lot::Mutex;
 use std::fs;
 use std::io::Write;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-pub const MAX_CAPTURE_FRAMES: usize = 768_000; // 16s @ 48 kHz, 17.4s @ 44.1 kHz
-pub const CAPTURE_PEAKS: usize = 96;
+pub const MAX_CAPTURE_SECS: u32 = 300; // 5 minutes max (Edison-style expanding buffer)
+pub const CAPTURE_PEAKS: usize = 192;
+const RING_CAPACITY: usize = 65_536; // ~512 KB fixed lock-free SPSC transfer queue
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 #[repr(u8)]
@@ -31,17 +34,19 @@ pub fn captures_dir() -> PathBuf {
     std::env::temp_dir().join("ofv_grain_captures")
 }
 
-/// Lock-free real-time stereo output recorder for quick capture & drag-to-playlist WAV export.
-/// Uses pre-allocated atomic buffers so the audio thread never locks or allocates.
+/// Lock-free real-time stereo output recorder for Edison-style expanding capture (up to 5 min)
+/// & drag-to-playlist 24-bit WAV export. Audio thread only performs a non-blocking push into
+/// a fixed SPSC `ArrayQueue`; UI thread lazily grows `storage` and rescales `peaks`.
 pub struct CaptureRecorder {
     state: AtomicU8,
+    audio_frames_pushed: AtomicUsize,
     recorded_frames: AtomicUsize,
     target_frames: AtomicUsize,
     duration_secs: AtomicU32,
     sample_rate: AtomicF32,
     capture_gen: AtomicU64,
-    buf_l: Vec<AtomicF32>,
-    buf_r: Vec<AtomicF32>,
+    ring: ArrayQueue<(f32, f32)>,
+    storage: Mutex<(Vec<f32>, Vec<f32>)>,
     pub peaks: [AtomicF32; CAPTURE_PEAKS],
 }
 
@@ -53,21 +58,18 @@ impl Default for CaptureRecorder {
 
 impl CaptureRecorder {
     pub fn new(sample_rate: f32) -> Self {
-        let mut buf_l = Vec::with_capacity(MAX_CAPTURE_FRAMES);
-        let mut buf_r = Vec::with_capacity(MAX_CAPTURE_FRAMES);
-        for _ in 0..MAX_CAPTURE_FRAMES {
-            buf_l.push(AtomicF32::new(0.0));
-            buf_r.push(AtomicF32::new(0.0));
-        }
+        let sr = sample_rate.max(8000.0);
+        let max_f = (MAX_CAPTURE_SECS as f32 * sr) as usize;
         Self {
             state: AtomicU8::new(CaptureState::Idle as u8),
+            audio_frames_pushed: AtomicUsize::new(0),
             recorded_frames: AtomicUsize::new(0),
-            target_frames: AtomicUsize::new((sample_rate.max(8000.0) as usize * 8).min(MAX_CAPTURE_FRAMES)),
-            duration_secs: AtomicU32::new(8),
-            sample_rate: AtomicF32::new(sample_rate.max(8000.0)),
+            target_frames: AtomicUsize::new(max_f.max(4096)),
+            duration_secs: AtomicU32::new(MAX_CAPTURE_SECS),
+            sample_rate: AtomicF32::new(sr),
             capture_gen: AtomicU64::new(0),
-            buf_l,
-            buf_r,
+            ring: ArrayQueue::new(RING_CAPACITY),
+            storage: Mutex::new((Vec::new(), Vec::new())),
             peaks: std::array::from_fn(|_| AtomicF32::new(0.0)),
         }
     }
@@ -81,11 +83,14 @@ impl CaptureRecorder {
     }
 
     pub fn set_duration_secs(&self, secs: u32) {
-        self.duration_secs.store(secs.clamp(2, 16), Ordering::Relaxed);
+        self.duration_secs
+            .store(secs.clamp(2, MAX_CAPTURE_SECS), Ordering::Relaxed);
     }
 
     pub fn duration_secs(&self) -> u32 {
-        self.duration_secs.load(Ordering::Relaxed).clamp(2, 16)
+        self.duration_secs
+            .load(Ordering::Relaxed)
+            .clamp(2, MAX_CAPTURE_SECS)
     }
 
     #[inline]
@@ -95,12 +100,12 @@ impl CaptureRecorder {
 
     #[inline]
     pub fn recorded_frames(&self) -> usize {
-        self.recorded_frames.load(Ordering::Relaxed).min(MAX_CAPTURE_FRAMES)
+        self.recorded_frames.load(Ordering::Relaxed)
     }
 
     #[inline]
     pub fn target_frames(&self) -> usize {
-        self.target_frames.load(Ordering::Relaxed).clamp(1, MAX_CAPTURE_FRAMES)
+        self.target_frames.load(Ordering::Relaxed).max(1)
     }
 
     #[inline]
@@ -115,20 +120,81 @@ impl CaptureRecorder {
     pub fn start_recording(&self) {
         // Disarm first so audio thread stops appending while resetting counters
         self.state.store(CaptureState::Idle as u8, Ordering::Release);
+        while self.ring.pop().is_some() {}
+        if let Some(mut st) = self.storage.try_lock() {
+            st.0.clear();
+            st.1.clear();
+        } else {
+            let mut st = self.storage.lock();
+            st.0.clear();
+            st.1.clear();
+        }
         let sr = self.sample_rate();
         let secs = self.duration_secs();
-        let target = ((secs as f32 * sr) as usize).clamp(4096, MAX_CAPTURE_FRAMES);
+        let target = ((secs as f32 * sr) as usize).max(4096);
+        self.audio_frames_pushed.store(0, Ordering::Relaxed);
         self.recorded_frames.store(0, Ordering::Relaxed);
         self.target_frames.store(target, Ordering::Relaxed);
         for p in &self.peaks {
             p.store(0.0, Ordering::Relaxed);
         }
         self.capture_gen.fetch_add(1, Ordering::AcqRel);
-        self.state.store(CaptureState::Recording as u8, Ordering::Release);
+        self.state
+            .store(CaptureState::Recording as u8, Ordering::Release);
+    }
+
+    /// UI-thread drain: pulls queued audio frames into lazily grown stereo storage
+    /// and rescales `peaks` across `0..recorded_frames` (Edison-style expanding waveform).
+    pub fn drain_into_storage(&self) {
+        let max_frames = self.target_frames.load(Ordering::Relaxed).max(1);
+        let mut st = self.storage.lock();
+        let mut added = false;
+        while st.0.len() < max_frames {
+            match self.ring.pop() {
+                Some((l, r)) => {
+                    st.0.push(l);
+                    st.1.push(r);
+                    added = true;
+                }
+                None => break,
+            }
+        }
+        // Discard any surplus frames past cap
+        if st.0.len() >= max_frames {
+            while self.ring.pop().is_some() {}
+        }
+        let len = st.0.len();
+        self.recorded_frames.store(len, Ordering::Relaxed);
+
+        if added && len > 0 {
+            for bar in 0..CAPTURE_PEAKS {
+                let s0 = (bar * len) / CAPTURE_PEAKS;
+                let s1 = (((bar + 1) * len) / CAPTURE_PEAKS).max(s0 + 1).min(len);
+                let step = ((s1 - s0) / 128).max(1);
+                let mut peak = 0.0_f32;
+                let mut i = s0;
+                while i < s1 {
+                    let m = st.0[i].abs().max(st.1[i].abs());
+                    if m > peak {
+                        peak = m;
+                    }
+                    i += step;
+                }
+                self.peaks[bar].store(peak.clamp(0.0, 1.0), Ordering::Relaxed);
+            }
+        }
+
+        if len >= max_frames && self.state() == CaptureState::Recording {
+            self.capture_gen.fetch_add(1, Ordering::AcqRel);
+            self.state
+                .store(CaptureState::Ready as u8, Ordering::Release);
+        }
     }
 
     pub fn stop_recording(&self) {
         if self.state() == CaptureState::Recording {
+            self.state.store(CaptureState::Idle as u8, Ordering::Release);
+            self.drain_into_storage();
             let n = self.recorded_frames.load(Ordering::Relaxed);
             let next = if n > 512 {
                 self.capture_gen.fetch_add(1, Ordering::AcqRel);
@@ -142,6 +208,14 @@ impl CaptureRecorder {
 
     pub fn clear(&self) {
         self.state.store(CaptureState::Idle as u8, Ordering::Release);
+        while self.ring.pop().is_some() {}
+        let mut st = self.storage.lock();
+        st.0.clear();
+        st.1.clear();
+        st.0.shrink_to_fit();
+        st.1.shrink_to_fit();
+        drop(st);
+        self.audio_frames_pushed.store(0, Ordering::Relaxed);
         self.recorded_frames.store(0, Ordering::Relaxed);
         for p in &self.peaks {
             p.store(0.0, Ordering::Relaxed);
@@ -149,43 +223,40 @@ impl CaptureRecorder {
         self.capture_gen.fetch_add(1, Ordering::AcqRel);
     }
 
-    /// Real-time audio-thread capture hook. Costs 1 relaxed atomic load when idle.
+    /// Real-time audio-thread capture hook. Costs 1 relaxed atomic load when idle;
+    /// zero allocations and zero locks when recording.
     #[inline]
     pub fn push_sample(&self, l: f32, r: f32) {
         if self.state.load(Ordering::Relaxed) != CaptureState::Recording as u8 {
             return;
         }
-        let idx = self.recorded_frames.load(Ordering::Relaxed);
-        let target = self.target_frames.load(Ordering::Relaxed).min(MAX_CAPTURE_FRAMES);
-        if idx >= target || idx >= self.buf_l.len() || idx >= self.buf_r.len() {
+        let pushed = self.audio_frames_pushed.load(Ordering::Relaxed);
+        let target = self.target_frames.load(Ordering::Relaxed).max(1);
+        if pushed >= target {
             self.capture_gen.fetch_add(1, Ordering::AcqRel);
-            self.state.store(CaptureState::Ready as u8, Ordering::Release);
+            self.state
+                .store(CaptureState::Ready as u8, Ordering::Release);
             return;
         }
 
         let sl = if l.is_finite() { l.clamp(-1.0, 1.0) } else { 0.0 };
         let sr = if r.is_finite() { r.clamp(-1.0, 1.0) } else { 0.0 };
-        self.buf_l[idx].store(sl, Ordering::Relaxed);
-        self.buf_r[idx].store(sr, Ordering::Relaxed);
+        let _ = self.ring.push((sl, sr));
 
-        let bar = ((idx * CAPTURE_PEAKS) / target.max(1)).min(CAPTURE_PEAKS - 1);
-        let mag = sl.abs().max(sr.abs());
-        let prev = self.peaks[bar].load(Ordering::Relaxed);
-        if mag > prev {
-            self.peaks[bar].store(mag, Ordering::Relaxed);
-        }
-
-        let next = idx + 1;
-        self.recorded_frames.store(next, Ordering::Relaxed);
+        let next = pushed + 1;
+        self.audio_frames_pushed.store(next, Ordering::Relaxed);
         if next >= target {
             self.capture_gen.fetch_add(1, Ordering::AcqRel);
-            self.state.store(CaptureState::Ready as u8, Ordering::Release);
+            self.state
+                .store(CaptureState::Ready as u8, Ordering::Release);
         }
     }
 
     /// Export captured audio to a valid 24-bit signed stereo PCM WAV file with 10 ms fade-in/out.
     pub fn export_wav(&self) -> Result<PathBuf, String> {
-        let frames = self.recorded_frames();
+        self.drain_into_storage();
+        let st = self.storage.lock();
+        let frames = st.0.len().min(st.1.len());
         if frames == 0 {
             return Err("No captured audio yet".to_string());
         }
@@ -194,11 +265,13 @@ impl CaptureRecorder {
         fs::create_dir_all(&dir).map_err(|e| format!("Could not create capture dir: {e}"))?;
         prune_old_captures(&dir, 20);
 
+        static EXPORT_SEQ: AtomicU64 = AtomicU64::new(0);
         let stamp = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_millis())
             .unwrap_or(0);
-        let path = dir.join(format!("ofv_grain_{stamp}.wav"));
+        let seq = EXPORT_SEQ.fetch_add(1, Ordering::Relaxed);
+        let path = dir.join(format!("ofv_grain_{stamp}_{seq}.wav"));
         let mut file =
             fs::File::create(&path).map_err(|e| format!("Could not create WAV file: {e}"))?;
 
@@ -236,8 +309,8 @@ impl CaptureRecorder {
             } else if i + fade_len >= frames {
                 env = (frames - 1 - i) as f32 / fade_len as f32;
             }
-            let l = (self.buf_l[i].load(Ordering::Relaxed) * env).clamp(-1.0, 1.0);
-            let r = (self.buf_r[i].load(Ordering::Relaxed) * env).clamp(-1.0, 1.0);
+            let l = (st.0[i] * env).clamp(-1.0, 1.0);
+            let r = (st.1[i] * env).clamp(-1.0, 1.0);
             let li = (l * 8_388_607.0).round() as i32;
             let ri = (r * 8_388_607.0).round() as i32;
             let lb = li.to_le_bytes();

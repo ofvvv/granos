@@ -3316,10 +3316,10 @@ pub fn ofv_capture_bar(
     palette: &ThemePalette,
     scale: f32,
 ) {
+    recorder.drain_into_storage();
     let time = ui.input(|i| i.time) as f32;
     let cap_state = recorder.state();
     let rec_rgb = [238.0_f32, 72.0, 84.0];
-    let dur_secs = recorder.duration_secs();
     let cur_gen = recorder.capture_gen();
 
     if *cached_capture_gen != cur_gen {
@@ -3425,27 +3425,8 @@ pub fn ofv_capture_bar(
             }
         }
 
-        for secs in [4u32, 8u32, 16u32] {
-            let lbl = format!("{secs}s");
-            let br = ofv_pill_button(ui, dither_surface, &lbl, dur_secs == secs, accent, palette, 26.0, scale, true);
-            if br.hovered() {
-                set_hover_hint(
-                    ui.ctx(),
-                    tr_ctx(ui.ctx(), "CAPTURE LENGTH", "DURACIÓN CAPTURA"),
-                    tr_ctx(
-                        ui.ctx(),
-                        "Set max WAV capture duration (4s, 8s, or 16s)",
-                        "Elige la duración máxima de captura WAV (4s, 8s o 16s)",
-                    ),
-                );
-            }
-            if br.clicked() {
-                recorder.set_duration_secs(secs);
-            }
-        }
-
         let right_controls_w = 278.0 * scale;
-        let wf_w = (ui.available_width() - right_controls_w).max(100.0 * scale);
+        let wf_w = (ui.available_width() - right_controls_w).max(120.0 * scale);
         let (wf_rect, _) = ui.allocate_exact_size(egui::vec2(wf_w, 26.0 * scale), Sense::hover());
         let painter = ui.painter_at(wf_rect);
         painter.rect_filled(wf_rect, 2.5 * scale, palette.well_fill);
@@ -3457,73 +3438,144 @@ pub fn ofv_capture_bar(
         );
 
         let rec_secs = recorder.recorded_seconds();
-        let target_f = recorder.target_frames() as f32;
-        let rec_f = recorder.recorded_frames() as f32;
-        let progress = (rec_f / target_f.max(1.0)).clamp(0.0, 1.0);
-
-        let anim_prog = ui.ctx().animate_value_with_time(
-            egui::Id::new("cap_prog_v"),
-            if is_rec { progress } else { 0.0 },
-            if is_rec { anim_time(ui.ctx(), 0.08) } else { 0.0 },
+        let has_audio = recorder.recorded_frames() > 0;
+        let inner = wf_rect.shrink2(egui::vec2(4.0 * scale, 3.0 * scale));
+        let mid_y = inner.center().y;
+        painter.line_segment(
+            [egui::pos2(inner.min.x, mid_y), egui::pos2(inner.max.x, mid_y)],
+            Stroke::new((0.8 * scale).max(0.6), palette.border),
         );
-        if is_rec {
-            let prog_rect = Rect::from_min_size(
-                wf_rect.min,
-                egui::vec2(wf_rect.width() * anim_prog, wf_rect.height()),
-            );
-            let pulse = 32.0 + 18.0 * (time * 6.0).sin().abs();
-            paint_bayer_bar(
-                &painter,
-                prog_rect,
-                accent_color(rec_rgb, pulse as u8),
-                3.0 * scale,
-                false,
-            );
-        }
 
-        let mid_y = wf_rect.center().y;
-        let step = (wf_rect.width() - 8.0 * scale) / CAPTURE_PEAKS as f32;
-        let bar_w = (step - scale).max(1.2 * scale);
-        let max_half = wf_rect.height() * 0.42;
-        for i in 0..CAPTURE_PEAKS {
-            let amp = recorder.peaks[i].load(Ordering::Relaxed).clamp(0.0, 1.0);
-            if amp < 0.01 {
-                continue;
+        // Modern 1:1 square-pixel Bayer 4x4 halftone expanding waveform (matches top timeline!)
+        let cell = (2.0 * scale).round().max(2.0);
+        let cols = ((inner.width() / cell).floor() as usize).max(1);
+        let rows = ((inner.height() / cell).floor() as usize).max(1);
+        let mid_row = (rows - 1) as f32 * 0.5;
+        let max_half = (mid_row - 0.5).max(1.5);
+        let wf_rgb = if is_rec { rec_rgb } else { accent };
+        let col_edge = accent_color(wf_rgb, 240);
+        let col_body = accent_color(wf_rgb, 185);
+        let col_glow = accent_color(wf_rgb, 70);
+        let mut wf_mesh = egui::Mesh::default();
+
+        if has_audio {
+            let reduce = is_reduce_motion(ui.ctx());
+            for cx in 0..cols {
+                let u = cx as f32 / (cols - 1).max(1) as f32;
+                let f = u * (CAPTURE_PEAKS - 1) as f32;
+                let i0 = (f as usize).min(CAPTURE_PEAKS - 1);
+                let i1 = (i0 + 1).min(CAPTURE_PEAKS - 1);
+                let frac = f - i0 as f32;
+                let a0 = recorder.peaks[i0].load(Ordering::Relaxed);
+                let a1 = recorder.peaks[i1].load(Ordering::Relaxed);
+                let amp = (a0 + (a1 - a0) * frac).clamp(0.0, 1.0);
+                if amp < 0.008 {
+                    continue;
+                }
+                let half_h = (amp * max_half).max(0.75);
+                let shimmer = if is_rec && !reduce {
+                    0.06 * (cx as f32 * 0.25 - time * 5.0).sin()
+                } else {
+                    0.0
+                };
+                let gx_world = (inner.min.x / cell).floor() as i32 + cx as i32;
+                let px_x = inner.min.x + cx as f32 * cell;
+                for ry in 0..rows {
+                    let dist = (ry as f32 - mid_row).abs();
+                    if dist > half_h + 1.5 {
+                        continue;
+                    }
+                    let gy_world = (inner.min.y / cell).floor() as i32 + ry as i32;
+                    let thr = BAYER_4X4[((gy_world.rem_euclid(4) as usize) << 2)
+                        + (gx_world.rem_euclid(4) as usize)];
+                    let px_col = if dist <= half_h {
+                        if half_h - dist < 0.85 {
+                            col_edge
+                        } else {
+                            let edge_t = dist / half_h.max(0.5);
+                            let cov = (0.28 + edge_t * edge_t * 0.68 + shimmer).clamp(0.0, 0.98);
+                            if cov > thr {
+                                col_body
+                            } else {
+                                Color32::TRANSPARENT
+                            }
+                        }
+                    } else if 0.26 > thr {
+                        col_glow
+                    } else {
+                        Color32::TRANSPARENT
+                    };
+                    if px_col != Color32::TRANSPARENT {
+                        let py_y = inner.min.y + ry as f32 * cell;
+                        push_solid_quad(
+                            &mut wf_mesh,
+                            Rect::from_min_size(egui::pos2(px_x, py_y), egui::vec2(cell, cell)),
+                            px_col,
+                        );
+                    }
+                }
             }
-            let x = wf_rect.min.x + 4.0 * scale + i as f32 * step;
-            let h = (amp * max_half).max(1.5 * scale);
-            let col = if is_rec {
-                accent_color(rec_rgb, 225)
-            } else {
-                accent_color(accent, 230)
-            };
+            if !wf_mesh.indices.is_empty() {
+                painter.add(egui::Shape::mesh(wf_mesh));
+            }
+        }
+
+        // Pulsing right-edge recording head while expanding live
+        if is_rec {
+            let p_head = 0.55 + 0.45 * (time * 6.0).sin();
             painter.rect_filled(
-                Rect::from_min_size(egui::pos2(x, mid_y - h), egui::vec2(bar_w, h * 2.0)),
+                Rect::from_min_size(
+                    egui::pos2(inner.max.x - 2.0 * scale, inner.min.y),
+                    egui::vec2(2.0 * scale, inner.height()),
+                ),
                 0.0,
-                col,
+                accent_color(rec_rgb, (150.0 + p_head * 105.0) as u8),
             );
         }
 
+        let fmt_time = |secs: f32| -> String {
+            let m = (secs / 60.0).floor() as u32;
+            let s = secs - m as f32 * 60.0;
+            format!("{m}:{s:04.1}")
+        };
         let status_txt = if !drag_status.is_empty() {
             drag_status.clone()
         } else {
             match cap_state {
                 CaptureState::Idle => format!(
-                    "{} · {dur_secs}s",
-                    tr_ctx(ui.ctx(), "IDLE · CAPTURE", "EN ESPERA · CAPTURA")
+                    "{} · {}",
+                    tr_ctx(ui.ctx(), "IDLE", "LISTO PARA GRABAR"),
+                    tr_ctx(ui.ctx(), "REC UP TO 5:00", "HASTA 5:00")
                 ),
-                CaptureState::Recording => format!("REC {rec_secs:.1}s / {dur_secs}s"),
+                CaptureState::Recording => format!("REC {} / 5:00", fmt_time(rec_secs)),
                 CaptureState::Ready => format!(
-                    "{} · {rec_secs:.1}s WAV 24-BIT",
-                    tr_ctx(ui.ctx(), "READY", "LISTO")
+                    "{} · {} WAV",
+                    tr_ctx(ui.ctx(), "READY", "LISTO"),
+                    fmt_time(rec_secs)
                 ),
             }
         };
-        painter.text(
+        let pill_bg = Color32::from_rgba_unmultiplied(
+            palette.well_fill.r(),
+            palette.well_fill.g(),
+            palette.well_fill.b(),
+            if has_audio { 196 } else { 0 },
+        );
+        let text_galley =
+            painter.layout_no_wrap(status_txt, font_control(scale), palette.text_primary);
+        let text_rect = Rect::from_center_size(
             wf_rect.center(),
-            egui::Align2::CENTER_CENTER,
-            status_txt,
-            font_control(scale),
+            text_galley.size() + egui::vec2(10.0 * scale, 2.0 * scale),
+        );
+        if has_audio {
+            painter.rect_filled(text_rect, 2.0 * scale, pill_bg);
+        }
+        painter.galley(
+            egui::pos2(
+                wf_rect.center().x - text_galley.size().x * 0.5,
+                wf_rect.center().y - text_galley.size().y * 0.5,
+            ),
+            text_galley,
             palette.text_primary,
         );
 

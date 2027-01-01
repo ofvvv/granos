@@ -149,10 +149,11 @@ impl WaveformVisual {
         rect: Rect,
         telemetry: &UiTelemetry,
         tab: UiTab,
-        morph: f32,
+        morph_weights: (f32, f32, f32),
         accent: [f32; 3],
         cloud_accent: [f32; 3],
         quantic_accent: [f32; 3],
+        stretch_accent: [f32; 3],
         palette: &ThemePalette,
         is_frozen: bool,
         cloud_position: &FloatParam,
@@ -164,6 +165,7 @@ impl WaveformVisual {
         setter: &ParamSetter,
         scale: f32,
     ) {
+        let morph = morph_weights.1;
         let time = ui.input(|i| i.time);
         let resp = ui.interact(
             rect,
@@ -171,21 +173,11 @@ impl WaveformVisual {
             Sense::click_and_drag(),
         );
 
-        let (target_param, active_norm) = match tab {
-            UiTab::Cloud => (
-                cloud_position,
-                telemetry.cloud_playhead_norm.load(Ordering::Relaxed),
-            ),
-            UiTab::Quantic => (
-                quantic_playhead,
-                telemetry.quantic_playhead_norm.load(Ordering::Relaxed),
-            ),
-            UiTab::Stretch => (
-                stretch_position,
-                telemetry.stretch_playhead_norm.load(Ordering::Relaxed),
-            ),
+        let target_param = match tab {
+            UiTab::Cloud => cloud_position,
+            UiTab::Quantic => quantic_playhead,
+            UiTab::Stretch => stretch_position,
         };
-        let active_norm = active_norm.clamp(0.0, 1.0);
         let pad_x = 6.0 * scale;
         let pad_y = 4.0 * scale;
         let inner = rect.shrink2(egui::vec2(pad_x, pad_y));
@@ -210,6 +202,39 @@ impl WaveformVisual {
         let view_span = (view_e - view_s).max(1.0 / 32.0);
         let norm_to_x = |n: f32| inner.min.x + ((n - view_s) / view_span) * inner.width();
         let x_to_norm = |x: f32| (view_s + ((x - inner.min.x) / inner.width().max(1.0)) * view_span).clamp(0.0, 1.0);
+
+        let apply_scrub = |norm: f32| {
+            let clamped = if is_stretch { norm.clamp(s_lo, s_hi) } else { norm };
+            match tab {
+                UiTab::Cloud => {
+                    if is_frozen {
+                        setter.set_parameter_normalized(cloud_position, clamped);
+                    } else {
+                        let head = telemetry
+                            .cloud_write_head_norm
+                            .load(Ordering::Relaxed)
+                            .clamp(0.0, 1.0);
+                        let behind = (head - clamped).rem_euclid(1.0).clamp(0.0, 0.96);
+                        setter.set_parameter_normalized(cloud_position, behind);
+                    }
+                    telemetry
+                        .cloud_playhead_norm
+                        .store(clamped, Ordering::Relaxed);
+                }
+                UiTab::Quantic => {
+                    setter.set_parameter_normalized(quantic_playhead, clamped);
+                    telemetry
+                        .quantic_playhead_norm
+                        .store(clamped, Ordering::Relaxed);
+                }
+                UiTab::Stretch => {
+                    setter.set_parameter_normalized(stretch_position, clamped);
+                    telemetry
+                        .stretch_playhead_norm
+                        .store(clamped, Ordering::Relaxed);
+                }
+            }
+        };
 
         let drag_mode_key = egui::Id::new("ofv_wf_drag_mode");
         let pan_shift = ui.input(|i| i.modifiers.shift || i.pointer.middle_down());
@@ -238,15 +263,9 @@ impl WaveformVisual {
         } else if resp.clicked() {
             if let Some(pos) = resp.interact_pointer_pos() {
                 let norm = x_to_norm(pos.x);
-                let clamped = if is_stretch { norm.clamp(s_lo, s_hi) } else { norm };
                 setter.begin_set_parameter(target_param);
-                setter.set_parameter_normalized(target_param, clamped);
+                apply_scrub(norm);
                 setter.end_set_parameter(target_param);
-                match tab {
-                    UiTab::Cloud => telemetry.cloud_playhead_norm.store(clamped, Ordering::Relaxed),
-                    UiTab::Quantic => telemetry.quantic_playhead_norm.store(clamped, Ordering::Relaxed),
-                    UiTab::Stretch => telemetry.stretch_playhead_norm.store(clamped, Ordering::Relaxed),
-                }
             }
         }
         if resp.dragged() {
@@ -274,13 +293,7 @@ impl WaveformVisual {
                     s_hi = norm.clamp((s_lo + 0.02).min(1.0), 1.0);
                     setter.set_parameter_normalized(stretch_end, (s_hi - 0.02) / 0.98);
                 } else {
-                    let clamped = if is_stretch { norm.clamp(s_lo, s_hi) } else { norm };
-                    setter.set_parameter_normalized(target_param, clamped);
-                    match tab {
-                        UiTab::Cloud => telemetry.cloud_playhead_norm.store(clamped, Ordering::Relaxed),
-                        UiTab::Quantic => telemetry.quantic_playhead_norm.store(clamped, Ordering::Relaxed),
-                        UiTab::Stretch => telemetry.stretch_playhead_norm.store(clamped, Ordering::Relaxed),
-                    }
+                    apply_scrub(norm);
                 }
             }
         }
@@ -662,30 +675,10 @@ impl WaveformVisual {
                     );
                 }
             }
-
-            if morph > 0.02 {
-                let (sec_norm, sec_rgb) = if tab == UiTab::Cloud {
-                    (q_pos, quantic_accent)
-                } else {
-                    (c_pos, cloud_accent)
-                };
-                let sx = inner.min.x + sec_norm * inner.width();
-                let mut py = inner.min.y + 4.0 * scale;
-                while py < inner.max.y - 4.0 * scale {
-                    painter.rect_filled(
-                        Rect::from_min_size(
-                            egui::pos2(sx - 0.8 * scale, py),
-                            egui::vec2(1.6 * scale, 3.0 * scale),
-                        ),
-                        0.0,
-                        accent_color(sec_rgb, 145),
-                    );
-                    py += 7.0 * scale;
-                }
-            }
         }
 
-        // Smoothly animated active playhead & glowing diamond handle (mapped through Stretch zoom window)
+        // Smoothly animated active playheads for ALL 3 engines (Cloud, Quantic, Stretch)
+        // Inactive engines fade & shrink out smoothly instead of vanishing instantaneously.
         if is_stretch {
             let sx = norm_to_x(s_lo).clamp(inner.min.x, inner.max.x);
             let ex = norm_to_x(s_hi).clamp(inner.min.x, inner.max.x);
@@ -725,36 +718,51 @@ impl WaveformVisual {
                 );
             }
         }
-        let vis_norm = ui.ctx().animate_value_with_time(
-            egui::Id::new("wf_ph_anim"),
-            active_norm,
-            if resp.dragged() { 0.0 } else { anim_time(ui.ctx(), 0.07) },
-        );
-        let qx = norm_to_x(vis_norm);
-        if qx >= inner.min.x - 2.0 && qx <= inner.max.x + 2.0 {
-            let mut py = inner.min.y;
-            while py < inner.max.y {
+
+        let playheads = [
+            (0usize, UiTab::Cloud, c_pos, cloud_accent, morph_weights.0),
+            (1usize, UiTab::Quantic, q_pos, quantic_accent, morph_weights.1),
+            (2usize, UiTab::Stretch, s_pos, stretch_accent, morph_weights.2),
+        ];
+
+        // Pass 1: Secondary active engines (behind primary playhead)
+        for &(idx, eng_tab, raw_norm, eng_rgb, weight) in &playheads {
+            if eng_tab == tab {
+                continue;
+            }
+            let is_act = weight > 0.01;
+            let vis_t = ui.ctx().animate_bool_with_time(
+                egui::Id::new(("wf_ph_vis", idx)),
+                is_act,
+                anim_time(ui.ctx(), 0.22),
+            );
+            if vis_t <= 0.01 {
+                continue;
+            }
+            let anim_norm = ui.ctx().animate_value_with_time(
+                egui::Id::new(("wf_ph_pos", idx)),
+                raw_norm,
+                anim_time(ui.ctx(), 0.07),
+            );
+            let px = norm_to_x(anim_norm);
+            if px < inner.min.x - 2.0 || px > inner.max.x + 2.0 {
+                continue;
+            }
+            let line_a = (vis_t * (110.0 + weight.clamp(0.0, 1.0) * 115.0)).clamp(0.0, 235.0) as u8;
+            let mut py = inner.min.y + 4.0 * scale;
+            while py < inner.max.y - 4.0 * scale {
                 painter.rect_filled(
                     Rect::from_min_size(
-                        egui::pos2(qx - 1.2 * scale, py),
-                        egui::vec2(2.4 * scale, 2.8 * scale),
+                        egui::pos2(px - 0.9 * scale, py),
+                        egui::vec2(1.8 * scale, 3.0 * scale),
                     ),
                     0.0,
-                    palette.text_primary,
+                    accent_color(eng_rgb, line_a),
                 );
-                py += 4.5 * scale;
+                py += 6.5 * scale;
             }
-            let d = (5.0 + hover_t * 1.8) * scale;
-            let top = egui::pos2(qx, inner.min.y + 4.0 * scale);
-            if hover_t > 0.02 {
-                paint_square_radial_dither(
-                    &painter,
-                    top,
-                    (10.0 + hover_t * 5.0) * scale,
-                    accent_color(accent, (hover_t * 125.0) as u8),
-                    scale,
-                );
-            }
+            let d = (3.8 * (0.45 + 0.55 * vis_t)) * scale;
+            let top = egui::pos2(px, inner.min.y + 4.0 * scale);
             painter.add(egui::Shape::convex_polygon(
                 vec![
                     egui::pos2(top.x, top.y - d),
@@ -762,9 +770,76 @@ impl WaveformVisual {
                     egui::pos2(top.x, top.y + d),
                     egui::pos2(top.x - d, top.y),
                 ],
-                accent_color(accent, 255),
-                Stroke::new(scale, palette.text_primary),
+                accent_color(eng_rgb, line_a),
+                Stroke::new(
+                    0.8 * scale,
+                    Color32::from_rgba_unmultiplied(
+                        palette.text_primary.r(),
+                        palette.text_primary.g(),
+                        palette.text_primary.b(),
+                        line_a,
+                    ),
+                ),
             ));
+        }
+
+        // Pass 2: Primary viewed-tab playhead on top
+        for &(idx, eng_tab, raw_norm, eng_rgb, weight) in &playheads {
+            if eng_tab != tab {
+                continue;
+            }
+            let vis_t = ui.ctx().animate_bool_with_time(
+                egui::Id::new(("wf_ph_vis", idx)),
+                true,
+                anim_time(ui.ctx(), 0.22),
+            );
+            let _ = weight;
+            let vis_norm = ui.ctx().animate_value_with_time(
+                egui::Id::new(("wf_ph_pos", idx)),
+                raw_norm,
+                if resp.dragged() { 0.0 } else { anim_time(ui.ctx(), 0.07) },
+            );
+            let qx = norm_to_x(vis_norm);
+            if qx >= inner.min.x - 2.0 && qx <= inner.max.x + 2.0 {
+                let mut py = inner.min.y;
+                while py < inner.max.y {
+                    painter.rect_filled(
+                        Rect::from_min_size(
+                            egui::pos2(qx - 1.2 * scale, py),
+                            egui::vec2(2.4 * scale, 2.8 * scale),
+                        ),
+                        0.0,
+                        Color32::from_rgba_unmultiplied(
+                            palette.text_primary.r(),
+                            palette.text_primary.g(),
+                            palette.text_primary.b(),
+                            (vis_t * 255.0) as u8,
+                        ),
+                    );
+                    py += 4.5 * scale;
+                }
+                let d = (5.0 + hover_t * 1.8) * (0.65 + 0.35 * vis_t) * scale;
+                let top = egui::pos2(qx, inner.min.y + 4.0 * scale);
+                if hover_t > 0.02 {
+                    paint_square_radial_dither(
+                        &painter,
+                        top,
+                        (10.0 + hover_t * 5.0) * scale,
+                        accent_color(eng_rgb, (hover_t * 125.0) as u8),
+                        scale,
+                    );
+                }
+                painter.add(egui::Shape::convex_polygon(
+                    vec![
+                        egui::pos2(top.x, top.y - d),
+                        egui::pos2(top.x + d, top.y),
+                        egui::pos2(top.x, top.y + d),
+                        egui::pos2(top.x - d, top.y),
+                    ],
+                    accent_color(eng_rgb, (vis_t * 255.0) as u8),
+                    Stroke::new(scale, palette.text_primary),
+                ));
+            }
         }
     }
 }

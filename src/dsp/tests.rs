@@ -1690,3 +1690,77 @@ fn smooth_morph_gain_and_independent_envelopes_and_volumes() {
         &p.quantic_env_attack as *const _
     );
 }
+
+#[test]
+fn cloud_single_grain_never_drops_to_zero() {
+    let sr = 44100.0;
+    let tel = UiTelemetry::new();
+    let mut buf = StereoRingBuffer::new(sr);
+    let mut cloud = CloudEngine::new(sr);
+    let params = OfvGrainParams::default();
+    let mut snap = CloudParamsSnapshot::from_params(&params, 120.0);
+    snap.max_grains = 1;
+    snap.size_ms = 24.0;
+    snap.sync = crate::params::SyncDiv::Free;
+    snap.spray = 0.0;
+    snap.pitch = 0.0;
+    snap.pitch_spray = 0.0;
+    snap.reverse = 0.0;
+
+    for i in 0..8192 {
+        let s = (TAU * 220.0 * i as f32 / sr).sin() * 0.4;
+        buf.push(s, s);
+        let _ = cloud.process_sample(&mut buf, &snap, &tel);
+    }
+
+    let mut drops = 0usize;
+    let mut checks = 0usize;
+    for i in 0..16384 {
+        let s = (TAU * 220.0 * (i + 8192) as f32 / sr).sin() * 0.4;
+        buf.push(s, s);
+        let _ = cloud.process_sample(&mut buf, &snap, &tel);
+        if i % 256 == 0 {
+            checks += 1;
+            let active = tel.cloud_active_grains.load(Ordering::Relaxed);
+            if active != 1 {
+                drops += 1;
+            }
+        }
+    }
+    assert!(checks > 30);
+    assert_eq!(drops, 0, "Expected rock-solid 1/1 active grain count, got {drops} drops out of {checks}");
+}
+
+#[test]
+fn recorder_edison_expanding_up_to_5min_and_exports_wav() {
+    let sr = 44100.0;
+    let rec = CaptureRecorder::new(sr);
+    assert_eq!(rec.duration_secs(), 300);
+    assert_eq!(crate::dsp::recorder::MAX_CAPTURE_SECS, 300);
+
+    rec.start_recording();
+    assert_eq!(rec.state(), CaptureState::Recording);
+    for i in 0..4096 {
+        let s = (TAU * 330.0 * i as f32 / sr).sin() * 0.6;
+        rec.push_sample(s, -s);
+    }
+    rec.drain_into_storage();
+    assert_eq!(rec.recorded_frames(), 4096);
+    let active_peaks = rec
+        .peaks
+        .iter()
+        .filter(|p| p.load(Ordering::Relaxed) > 0.1)
+        .count();
+    assert!(
+        active_peaks > crate::dsp::recorder::CAPTURE_PEAKS / 2,
+        "Expected Edison-style expanding waveform to span across bar, got {active_peaks} active peaks"
+    );
+
+    rec.stop_recording();
+    assert_eq!(rec.state(), CaptureState::Ready);
+    let wav_path = rec.export_wav().expect("WAV export should succeed");
+    let bytes = std::fs::read(&wav_path).expect("WAV file should be readable");
+    let _ = std::fs::remove_file(&wav_path);
+    assert_eq!(bytes.len(), 44 + 4096 * 2 * 3);
+    assert_eq!(&bytes[0..4], b"RIFF");
+}

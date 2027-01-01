@@ -21,7 +21,7 @@ use crate::dsp::rack::{fx_param_get_norm, RackBridge};
 use crate::dsp::recorder::{CaptureRecorder, CaptureState};
 use crate::params::{compute_3way_morph_weights, EngineMode, OfvGrainParams, StretchBufLen};
 use crate::presets::{
-    apply_full_preset, apply_full_snapshot, capture_full_snapshot, ALL_PRESETS,
+    apply_full_preset, apply_full_snapshot, capture_full_snapshot, reset_to_init, ALL_PRESETS,
 };
 use crate::telemetry::UiTelemetry;
 use crate::ui::dither_bg::{DitherBackground, FxHaloSpec};
@@ -313,7 +313,7 @@ pub fn draw_ui(
         .active_preset_name
         .lock()
         .map(|g| g.clone())
-        .unwrap_or_else(|_| "00. Init Cloud".to_string());
+        .unwrap_or_else(|_| "Init".to_string());
     let cur_global_idx = ALL_PRESETS
         .iter()
         .position(|p| p.name == active_preset_name)
@@ -325,7 +325,7 @@ pub fn draw_ui(
 
     let morph_val = params.engine_morph.value().clamp(0.0, 1.0);
     let morph_b_val = params.engine_morph_b.value().clamp(0.0, 1.0);
-    let (_w_c, w_q, _w_s, _, _) = compute_3way_morph_weights(morph_val, morph_b_val);
+    let (w_c, w_q, w_s, _, _) = compute_3way_morph_weights(morph_val, morph_b_val);
     let target_rgb = accent_for_theme(state.active_tab.accent_rgb(), is_dark);
     let target_post_rgb = accent_for_theme(state.active_tab.post_accent_rgb(), is_dark);
     let smooth_k = if state.reduce_motion {
@@ -423,9 +423,6 @@ pub fn draw_ui(
         state.peak_hold_r *= (-dt * 2.2).exp();
     }
 
-    let lat_samples = telemetry.latency_samples.load(Ordering::Relaxed);
-    let sr = telemetry.sample_rate.load(Ordering::Relaxed).max(8000.0);
-    let lat_ms = lat_samples as f32 * 1000.0 / sr;
     let freeze_param = params.freeze_param_for(active_engine);
     let is_frozen = freeze_param.value();
     let is_recording = recorder.state() == CaptureState::Recording;
@@ -916,37 +913,36 @@ pub fn draw_ui(
                     window_state.request_and_save_scale(next_s);
                 }
 
-                let lat_txt = if lat_samples == 0 {
-                    "0.0 MS".to_string()
-                } else {
-                    format!("{lat_ms:.1} MS PDC")
-                };
-                let lat_col = if lat_samples == 0 {
-                    accent_color(accent, 255)
-                } else {
-                    Color32::from_rgb(232, 162, 68)
-                };
-                let (lrect, lresp) =
-                    ui.allocate_exact_size(egui::vec2(82.0 * s, 24.0 * s), Sense::hover());
-                if lresp.hovered() {
+                let init_btn = ofv_pill_button(
+                    ui,
+                    &mut state.dither_surface,
+                    "INIT",
+                    false,
+                    accent,
+                    &palette,
+                    24.0,
+                    s,
+                    false,
+                );
+                if init_btn.hovered() {
                     set_hover_hint(
                         ctx,
-                        tr(lang, "LATENCY", "LATENCIA"),
+                        tr(lang, "INIT RESET", "REINICIAR (INIT)"),
                         tr(
                             lang,
-                            "Reported plugin latency compensation (0.0 ms across all 3 modes)",
-                            "Compensación de latencia reportada (0.0 ms en los 3 modos)",
+                            "Reset all engines, morph triangle, FX rack, and modulation to default",
+                            "Restaura todos los motores, morph, rack FX y modulación a fábrica",
                         ),
                     );
                 }
-                ui.painter().rect_filled(lrect, 2.5 * s, palette.well_fill);
-                ui.painter().text(
-                    lrect.center(),
-                    egui::Align2::CENTER_CENTER,
-                    lat_txt,
-                    font_control(s),
-                    lat_col,
-                );
+                if init_btn.clicked() {
+                    let pre_snap = capture_full_snapshot(params, rack_bridge, mod_bridge);
+                    state
+                        .undo_history
+                        .record_if_changed(&active_preset_name, pre_snap);
+                    reset_to_init(params, rack_bridge, mod_bridge, setter);
+                    state.waveform_vis.stretch_zoom_reset();
+                }
             });
 
             // ===== 2. TIMELINE ONLY =====
@@ -1104,10 +1100,11 @@ pub fn draw_ui(
                 wf_rect,
                 telemetry,
                 state.active_tab,
-                w_q,
+                (w_c, w_q, w_s),
                 accent,
                 cloud_acc,
                 quantic_acc,
+                stretch_acc,
                 &palette,
                 is_frozen,
                 &params.cloud_position,
@@ -1950,8 +1947,23 @@ mod tests {
     }
 
     #[test]
-    fn preset_library_has_125_full_presets_and_305_fx_presets() {
-        assert_eq!(ALL_PRESETS.len(), 140, "Expected 140 full presets, got {}", ALL_PRESETS.len());
+    fn preset_library_has_134_full_presets_and_305_fx_presets() {
+        assert_eq!(ALL_PRESETS.len(), 134, "Expected 134 full presets, got {}", ALL_PRESETS.len());
+        for p in ALL_PRESETS {
+            assert_ne!(
+                p.purpose,
+                PresetPurpose::Init,
+                "Init preset should be removed from ALL_PRESETS: {}",
+                p.name
+            );
+            assert!(
+                !p.name
+                    .split(|c: char| !c.is_alphanumeric())
+                    .any(|w| w.eq_ignore_ascii_case("init")),
+                "Init preset should be removed from ALL_PRESETS: {}",
+                p.name
+            );
+        }
         for inst in PresetInstrument::ALL {
             assert!(ALL_PRESETS.iter().any(|p| p.instrument == inst));
         }

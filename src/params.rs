@@ -974,7 +974,7 @@ impl Default for OfvGrainParams {
             preset_idx_cloud: Mutex::new(0),
             preset_idx_quantic: Mutex::new(0),
             preset_idx_stretch: Mutex::new(0),
-            active_preset_name: Mutex::new("00. Init Cloud".to_string()),
+            active_preset_name: Mutex::new("Init".to_string()),
             fx_rack_json: Mutex::new(String::new()),
             mod_matrix_json: Mutex::new(String::new()),
 
