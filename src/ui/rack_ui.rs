@@ -7,7 +7,7 @@ use crate::ui::fx_visuals::{
     draw_delay_visual, draw_furnace_visual, draw_grain_delay_visual, draw_mod_space_visual,
     draw_reverb_visual, draw_shaper_unified_editor, ofv_delay_time_slider, ofv_fx_eq5_editor,
 };
-use crate::ui::i18n::{anim_time, tr_ctx};
+use crate::ui::i18n::{anim_time, is_reduce_motion, tr_ctx};
 use crate::ui::surface::{paint_square_radial_dither, DitherSurfacePainter};
 use crate::ui::theme::{
     accent_color, accent_for_theme, desaturate_accent, font_control, font_micro, font_section,
@@ -21,7 +21,86 @@ use crate::ui::widgets::{
 };
 use nih_plug_egui::egui::{self, Color32, CursorIcon, Rect, Sense};
 use std::collections::HashMap;
+use std::f32::consts::PI;
 use std::sync::atomic::Ordering;
+
+#[derive(Clone)]
+struct ClosingCard {
+    kind: FxKind,
+    insert_idx: usize,
+    accent_rgb: [f32; 3],
+    start_w: f32,
+    start_time: f64,
+    duration: f32,
+}
+
+fn paint_closing_card(
+    ui: &mut egui::Ui,
+    dither_surface: &mut DitherSurfacePainter,
+    cc: &ClosingCard,
+    now: f64,
+    card_h: f32,
+    feather_cell: f32,
+    palette: &ThemePalette,
+    scale: f32,
+) {
+    let t = (((now - cc.start_time) as f32) / cc.duration.max(0.01)).clamp(0.0, 1.0);
+    let rem = 1.0 - t * t * (3.0 - 2.0 * t);
+    let cw = (cc.start_w * scale * rem).max(0.0);
+    let (slot_rect, _) = ui.allocate_exact_size(egui::vec2(cw, card_h), Sense::hover());
+    if cw < 2.0 {
+        return;
+    }
+    let ch = card_h * (0.84 + 0.16 * rem);
+    let card_rect = Rect::from_center_size(slot_rect.center(), egui::vec2(cw, ch));
+    let alpha_scale = rem.powf(1.4);
+    let fill = Color32::from_rgba_unmultiplied(
+        palette.card_bg.r(),
+        palette.card_bg.g(),
+        palette.card_bg.b(),
+        (palette.card_bg.a() as f32 * alpha_scale) as u8,
+    );
+    let p = ui.painter_at(slot_rect.expand(18.0 * scale));
+    dither_surface.paint_surface(ui.ctx(), &p, card_rect, fill, feather_cell);
+
+    let bar_alpha = (220.0 * alpha_scale).clamp(0.0, 255.0) as u8;
+    let inset = (14.0 * scale).min(card_rect.width() * 0.25);
+    p.rect_filled(
+        Rect::from_min_size(
+            egui::pos2(card_rect.min.x + inset, card_rect.min.y + 4.0 * scale),
+            egui::vec2((card_rect.width() - inset * 2.0).max(2.0), 2.5 * scale),
+        ),
+        scale,
+        accent_color(cc.accent_rgb, bar_alpha),
+    );
+
+    if rem > 0.25 {
+        let txt_alpha = (((rem - 0.25) / 0.75).clamp(0.0, 1.0) * 255.0) as u8;
+        p.text(
+            card_rect.center(),
+            egui::Align2::CENTER_CENTER,
+            cc.kind.display_name(),
+            font_control(scale),
+            Color32::from_rgba_unmultiplied(
+                palette.text_primary.r(),
+                palette.text_primary.g(),
+                palette.text_primary.b(),
+                txt_alpha,
+            ),
+        );
+    }
+
+    let burst = (t * PI).sin();
+    if burst > 0.02 {
+        paint_square_radial_dither(
+            &p,
+            card_rect.center(),
+            (26.0 + t * 52.0) * scale,
+            accent_color(cc.accent_rgb, (burst * 145.0) as u8),
+            scale,
+        );
+    }
+}
 
 fn fmt_pct(v: f32) -> String {
     format!("{:.0}%", v * 100.0)
@@ -505,13 +584,23 @@ pub fn draw_fx_card_rack(
     let mut slots = rack_bridge.snapshot_ui_slots();
     let drag_id_key = egui::Id::new("ofv_fx_drag_slot_id");
     let picker_open_key = egui::Id::new("ofv_fx_picker_open");
+    let closing_key = egui::Id::new("ofv_fx_closing_cards");
+    let has_closing_key = egui::Id::new("ofv_fx_has_closing");
+    let now = ui.input(|i| i.time);
+
+    let mut closing_cards: Vec<ClosingCard> =
+        ui.data(|d| d.get_temp(closing_key).unwrap_or_default());
+    closing_cards.retain(|cc| ((now - cc.start_time) as f32) < cc.duration);
+    if !closing_cards.is_empty() {
+        ui.ctx().request_repaint();
+    }
 
     let mut dragging_slot_id: Option<u64> = ui.data(|d| d.get_temp::<u64>(drag_id_key));
     let mut picker_open: bool = ui.data(|d| d.get_temp(picker_open_key).unwrap_or(false));
-    let want_expanded = !slots.is_empty() || picker_open;
+    let want_expanded = !slots.is_empty() || picker_open || !closing_cards.is_empty();
 
     let mut dirty_persist = false;
-    let mut pending_remove: Option<u64> = None;
+    let mut pending_remove: Option<(u64, usize, FxKind, [f32; 3], f32)> = None;
     let mut pending_add: Option<FxKind> = None;
     let mut pending_move: Option<(usize, usize)> = None;
     let mut updated_slots: Vec<FxSlotConfig> = Vec::new();
@@ -565,7 +654,11 @@ pub fn draw_fx_card_rack(
     let scroll_h = (rack_height - 24.0 * scale).max(72.0 * scale);
 
     // Compact horizontal "+ ADD FX" strip when rack is empty and picker is closed
-    if slots.is_empty() && !picker_open {
+    if slots.is_empty() && !picker_open && closing_cards.is_empty() {
+        ui.data_mut(|d| {
+            d.insert_temp(closing_key, Vec::<ClosingCard>::new());
+            d.insert_temp(has_closing_key, false);
+        });
         let strip_h = (scroll_h - 6.0 * scale).clamp(64.0 * scale, 82.0 * scale);
         let strip_w = ui.available_width().max(240.0 * scale);
         let (add_rect, add_resp) =
@@ -632,6 +725,18 @@ pub fn draw_fx_card_rack(
                 let num_slots = slots.len();
 
                 for (idx, slot) in slots.iter_mut().enumerate() {
+                    for cc in closing_cards.iter().filter(|c| c.insert_idx == idx) {
+                        paint_closing_card(
+                            ui,
+                            dither_surface,
+                            cc,
+                            now,
+                            card_h,
+                            feather_cell,
+                            palette,
+                            scale,
+                        );
+                    }
                     let cw = card_width(slot.kind, scale);
                     let full_accent = accent_for_theme(slot.kind.accent_rgb(), palette.is_dark);
                     let is_dragged = dragging_slot_id == Some(slot.id);
@@ -866,15 +971,28 @@ pub fn draw_fx_card_rack(
                                 let xh = ui
                                     .ctx()
                                     .animate_bool_with_time(xresp.id.with("h"), xresp.hovered(), 0.1);
+                                if xh > 0.02 {
+                                    ui.painter().rect_filled(
+                                        xrect.shrink(1.0 * scale),
+                                        2.5 * scale,
+                                        Color32::from_rgba_unmultiplied(
+                                            228,
+                                            86,
+                                            86,
+                                            (xh * 180.0) as u8,
+                                        ),
+                                    );
+                                }
                                 ui.painter().text(
                                     xrect.center(),
                                     egui::Align2::CENTER_CENTER,
                                     "x",
                                     font_control(scale),
-                                    lerp_color(palette.text_muted, palette.text_primary, xh),
+                                    lerp_color(palette.text_muted, Color32::WHITE, xh),
                                 );
                                 if xresp.clicked() {
-                                    pending_remove = Some(slot.id);
+                                    pending_remove =
+                                        Some((slot.id, idx, slot.kind, live_accent, cw / scale));
                                 }
                                 slot_changed |= ofv_card_mix_control(
                                     ui,
@@ -1001,7 +1119,7 @@ pub fn draw_fx_card_rack(
                             card_ui.horizontal(|ui| {
                                 ui.spacing_mut().item_spacing.x = kgap;
                                 slot_changed |= ofv_float_knob(ui, dither_surface, id_base.with("dfb"), &mut p.feedback, 0.0, 0.94, 0.48, "Fdbk", "Amount of delayed signal fed back for more repeats", fmt_pct, live_accent, palette, scale);
-                                slot_changed |= ofv_float_knob(ui, dither_surface, id_base.with("dpp"), &mut p.pingpong, 0.0, 1.0, 0.65, "P-P", "Cross-feed echoes alternately between Left and Right", fmt_pct, live_accent, palette, scale);
+                                slot_changed |= ofv_float_knob(ui, dither_surface, id_base.with("dpp"), &mut p.pingpong, 0.0, 1.0, 0.65, "Ping-Pong", "Cross-feed echoes alternately between Left and Right", fmt_pct, live_accent, palette, scale);
                                 slot_changed |= ofv_float_knob(ui, dither_surface, id_base.with("ddm"), &mut p.damp, 0.0, 1.0, 0.38, "Damp", "Darken successive echoes with a warm low-pass filter", fmt_pct, live_accent, palette, scale);
                             });
                             card_ui.add_space(6.0 * scale);
@@ -1179,6 +1297,19 @@ pub fn draw_fx_card_rack(
                         updated_slots.push(slot.clone());
                         dirty_persist = true;
                     }
+                }
+
+                for cc in closing_cards.iter().filter(|c| c.insert_idx >= num_slots) {
+                    paint_closing_card(
+                        ui,
+                        dither_surface,
+                        cc,
+                        now,
+                        card_h,
+                        feather_cell,
+                        palette,
+                        scale,
+                    );
                 }
 
                 // ===== TRAILING `+ ADD FX` FEATHERED CARD =====
@@ -1396,11 +1527,32 @@ pub fn draw_fx_card_rack(
         rack_bridge.move_slot(from, to);
         dirty_persist = true;
     }
-    if let Some(id) = pending_remove {
+    if let Some((id, rm_idx, kind, live_accent, start_w)) = pending_remove {
         rack_bridge.remove_slot(id);
         last_pulse_seqs.remove(&id);
+        if !is_reduce_motion(ui.ctx()) {
+            for cc in &mut closing_cards {
+                if cc.insert_idx > rm_idx {
+                    cc.insert_idx -= 1;
+                }
+            }
+            closing_cards.push(ClosingCard {
+                kind,
+                insert_idx: rm_idx,
+                accent_rgb: live_accent,
+                start_w,
+                start_time: now,
+                duration: 0.22,
+            });
+            ui.ctx().request_repaint();
+        }
         dirty_persist = true;
     }
+    let has_closing = !closing_cards.is_empty();
+    ui.data_mut(|d| {
+        d.insert_temp(closing_key, closing_cards);
+        d.insert_temp(has_closing_key, has_closing);
+    });
     if let Some(kind) = pending_add {
         rack_bridge.add_slot(kind, true);
         dirty_persist = true;
@@ -1414,6 +1566,6 @@ pub fn draw_fx_card_rack(
     RackFrameReport {
         halos,
         trigger_pulses,
-        want_expanded: want_expanded || pending_add.is_some() || picker_open,
+        want_expanded: want_expanded || pending_add.is_some() || picker_open || has_closing,
     }
 }

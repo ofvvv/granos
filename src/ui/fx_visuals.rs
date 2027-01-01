@@ -226,26 +226,33 @@ pub fn draw_delay_visual(
         Stroke::new(scale.max(0.8), palette.border),
     );
 
-    // Original dry grain anchor (left)
-    let dry_alpha = (255.0 * (1.0 - m * 0.55)).clamp(90.0, 255.0) as u8;
+    // Original single grain anchor (left, no bar/label)
+    let dry_alpha = (255.0 * (1.0 - m * 0.45)).clamp(110.0, 255.0) as u8;
     let dry_x = inner.min.x + 12.0 * scale;
-    let dry_h = inner.height() * (0.40 + activity * 0.08);
-    painter.rect_filled(
-        Rect::from_center_size(egui::pos2(dry_x, base_y), egui::vec2(5.5 * scale, dry_h * 2.0)),
-        2.0 * scale,
+    let dry_pos = egui::pos2(dry_x, base_y);
+    if activity > 0.05 {
+        paint_square_radial_dither(
+            &painter,
+            dry_pos,
+            (6.0 + activity * 5.0) * scale,
+            Color32::from_rgba_unmultiplied(
+                palette.text_primary.r(),
+                palette.text_primary.g(),
+                palette.text_primary.b(),
+                (activity * 95.0) as u8,
+            ),
+            scale,
+        );
+    }
+    painter.circle_filled(
+        dry_pos,
+        (3.2 + activity * 0.7) * scale,
         Color32::from_rgba_unmultiplied(
             palette.text_primary.r(),
             palette.text_primary.g(),
             palette.text_primary.b(),
             dry_alpha,
         ),
-    );
-    painter.text(
-        egui::pos2(dry_x, inner.max.y - 2.0 * scale),
-        egui::Align2::CENTER_BOTTOM,
-        "DRY",
-        font_micro(scale * 0.85),
-        palette.text_muted,
     );
 
     // Echo spacing mapped from delay_sec (0.04..1.0s)
@@ -362,19 +369,29 @@ pub fn draw_grain_delay_visual(
         Stroke::new(scale.max(0.8), palette.border),
     );
 
-    // Original dry grain anchor
+    // Original single grain anchor (left, no bar)
     let dry_x = inner.min.x + 12.0 * scale;
-    painter.rect_filled(
-        Rect::from_center_size(
-            egui::pos2(dry_x, base_y),
-            egui::vec2(5.0 * scale, inner.height() * 0.72),
-        ),
-        2.0 * scale,
+    let dry_pos = egui::pos2(dry_x, base_y);
+    paint_square_radial_dither(
+        &painter,
+        dry_pos,
+        (6.0 + m * 3.0) * scale,
         Color32::from_rgba_unmultiplied(
             palette.text_primary.r(),
             palette.text_primary.g(),
             palette.text_primary.b(),
-            (255.0 * (1.0 - m * 0.55)).clamp(90.0, 255.0) as u8,
+            (38.0 + (1.0 - m) * 40.0) as u8,
+        ),
+        scale,
+    );
+    painter.circle_filled(
+        dry_pos,
+        3.2 * scale,
+        Color32::from_rgba_unmultiplied(
+            palette.text_primary.r(),
+            palette.text_primary.g(),
+            palette.text_primary.b(),
+            (255.0 * (1.0 - m * 0.45)).clamp(110.0, 255.0) as u8,
         ),
     );
 

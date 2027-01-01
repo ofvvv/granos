@@ -699,3 +699,105 @@ fn delay_and_grain_delay_hz_and_sync_modes_are_stable() {
     assert!(g_energy > 10.0);
     assert!(tel.load_slot_pulse(2).0 >= 1, "Expected GrainDelay to emit ripple pulses");
 }
+
+#[test]
+fn grain_delay_stacked_silence_has_zero_static_and_preserves_highs() {
+    use crate::dsp::post::{GrainDelayFx, GrainDelayParams};
+    use crate::params::SyncDiv;
+
+    let sr = 48000.0;
+    let tel = UiTelemetry::new();
+
+    // 1. 4 stacked GrainDelayFx cards fed with exact silence and -112 dB anti-denormal dither
+    let mut stack = [
+        GrainDelayFx::new(sr),
+        GrainDelayFx::new(sr),
+        GrainDelayFx::new(sr),
+        GrainDelayFx::new(sr),
+    ];
+    let sp = GrainDelayParams {
+        pitch: 12.0,
+        feedback: 0.85,
+        scatter: 0.7,
+        reverse: 0.4,
+        ..Default::default()
+    };
+    let mut max_idle = 0.0_f32;
+    for i in 0..24000 {
+        let dither = if i < 12000 {
+            0.0
+        } else if (i & 1) == 0 {
+            2.5e-6
+        } else {
+            -2.5e-6
+        };
+        let (mut l, mut r) = (dither, -dither);
+        for (idx, fx) in stack.iter_mut().enumerate() {
+            (l, r) = fx.process_sample(l, r, &sp, 120.0, idx, &tel);
+        }
+        assert!(l.is_finite() && r.is_finite());
+        max_idle = max_idle.max(l.abs().max(r.abs()));
+    }
+    assert!(
+        max_idle < 1e-5,
+        "Expected zero idle static across 4 stacked GrainDelay cards, got {max_idle}"
+    );
+
+    // 2. 10 kHz sine burst must retain strong energy in both first echo and feedback repeats
+    let mut gdly = GrainDelayFx::new(sr);
+    let hp = GrainDelayParams {
+        sync: SyncDiv::D1_16, // 125 ms @ 120 BPM = 6000 samples @ 48 kHz
+        hz_mode: false,
+        pitch: 0.0,
+        size_ms: 80.0,
+        feedback: 0.70,
+        scatter: 0.0,
+        reverse: 0.0,
+        spread: 0.0,
+        ..Default::default()
+    };
+    let mut echo1_peak = 0.0_f32;
+    let mut echo2_peak = 0.0_f32;
+    for i in 0..20000 {
+        let inp = if i < 4000 {
+            (TAU * 10000.0 * i as f32 / sr).sin() * 0.5
+        } else {
+            0.0
+        };
+        let (ol, or) = gdly.process_sample(inp, inp, &hp, 120.0, 0, &tel);
+        let mag = ol.abs().max(or.abs());
+        if (6000..10500).contains(&i) {
+            echo1_peak = echo1_peak.max(mag);
+        } else if (12000..16500).contains(&i) {
+            echo2_peak = echo2_peak.max(mag);
+        }
+    }
+    assert!(
+        echo1_peak > 0.18,
+        "Expected strong 10 kHz granulated first echo, got {echo1_peak}"
+    );
+    assert!(
+        echo2_peak > 0.08,
+        "Expected strong 10 kHz granulated feedback echo, got {echo2_peak}"
+    );
+
+    // 3. Extreme stress test: +24 st, 280 ms grain, 20 Hz rate
+    let mut extreme = GrainDelayFx::new(sr);
+    let ep = GrainDelayParams {
+        pitch: 24.0,
+        size_ms: 280.0,
+        hz_mode: true,
+        rate_hz: 20.0,
+        feedback: 0.85,
+        scatter: 1.0,
+        reverse: 0.5,
+        spread: 1.0,
+        ..Default::default()
+    };
+    for i in 0..24000 {
+        let s = (TAU * 440.0 * i as f32 / sr).sin() * 0.6;
+        let (ol, or) = extreme.process_sample(s, -s, &ep, 120.0, 0, &tel);
+        assert!(ol.is_finite() && or.is_finite());
+        assert!(ol.abs() < 6.0 && or.abs() < 6.0, "Extreme GrainDelay blew up at {i}: ({ol}, {or})");
+    }
+}

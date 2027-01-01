@@ -224,13 +224,22 @@ pub fn draw_ui(
             .unwrap_or(false)
     });
     let want_expanded = has_fx_slots || picker_open;
-    window_state.set_rack_expanded(want_expanded);
+    let closing_active = ctx.data(|d| {
+        d.get_temp::<bool>(egui::Id::new("ofv_fx_has_closing"))
+            .unwrap_or(false)
+    });
+    window_state.set_rack_expanded(want_expanded || closing_active);
     let base_h = window_state.base_height();
+    let height_animating = window_state.is_height_animating();
 
     let full_rect = ctx.screen_rect();
-    let s = (full_rect.width() / BASE_WIDTH)
-        .min(full_rect.height() / base_h)
-        .clamp(0.65, 2.2);
+    let s = if height_animating {
+        (full_rect.width() / BASE_WIDTH).clamp(0.65, 2.2)
+    } else {
+        (full_rect.width() / BASE_WIDTH)
+            .min(full_rect.height() / base_h)
+            .clamp(0.65, 2.2)
+    };
 
     let style_key = (
         is_dark,
@@ -260,7 +269,13 @@ pub fn draw_ui(
     let has_audio = raw_l > 0.001 || raw_r > 0.001 || state.smooth_meter_l > 0.002 || state.smooth_meter_r > 0.002;
     let animating_switch = (now - state.engine_switch_time) < 0.35;
     ctx.request_repaint_after(std::time::Duration::from_millis(
-        if is_interacting || has_audio || animating_switch || ctx.has_requested_repaint() {
+        if is_interacting
+            || has_audio
+            || animating_switch
+            || height_animating
+            || closing_active
+            || ctx.has_requested_repaint()
+        {
             16
         } else {
             33
@@ -298,8 +313,18 @@ pub fn draw_ui(
     let is_frozen = freeze_param.value();
     let is_recording = recorder.state() == CaptureState::Recording;
 
-    let stage_size = egui::vec2(BASE_WIDTH * s, base_h * s);
-    let stage_rect = Rect::from_center_size(full_rect.center(), stage_size);
+    let stage_h = if height_animating {
+        full_rect
+            .height()
+            .clamp(BASE_HEIGHT_COMPACT * s, BASE_HEIGHT_EXPANDED * s)
+    } else {
+        base_h * s
+    };
+    let stage_y = full_rect.min.y + ((full_rect.height() - stage_h) * 0.5).max(0.0);
+    let stage_rect = Rect::from_min_size(
+        egui::pos2(full_rect.center().x - (BASE_WIDTH * s) * 0.5, stage_y),
+        egui::vec2(BASE_WIDTH * s, stage_h),
+    );
     let margin = OUTER_MARGIN * s;
     let content_rect = stage_rect.shrink(margin);
     let cw = content_rect.width();
@@ -331,18 +356,7 @@ pub fn draw_ui(
             // Exact feather-safe vertical budget inside BASE_WIDTH x base_h (compact 650 / expanded 936):
             // 30 + 10 + 128 + 10 + 114 + 14 + 26 + 10 + rack_h (108 or 394) + 12 + 100 + 10 + 34
             let fixed_h = (30.0 + 10.0 + 128.0 + 10.0 + 114.0 + 14.0 + 26.0 + 10.0 + 12.0 + 100.0 + 10.0 + 34.0) * s;
-            let target_rack_h = if want_expanded {
-                (BASE_HEIGHT_EXPANDED - BASE_HEIGHT_COMPACT + 108.0) * s
-            } else {
-                108.0 * s
-            };
-            let anim_rack_h = ctx.animate_value_with_time(
-                egui::Id::new("ofv_anim_rack_h"),
-                target_rack_h,
-                anim_time(ctx, 0.20),
-            );
-            let max_rack_h = (content_rect.height() - fixed_h).max(92.0 * s);
-            let rack_h = anim_rack_h.clamp(92.0 * s, max_rack_h);
+            let rack_h = (content_rect.height() - fixed_h).max(92.0 * s);
 
             let mut y = content_rect.min.y;
             let x = content_rect.min.x;
@@ -1440,8 +1454,28 @@ mod tests {
         assert!((ws.base_height() - BASE_HEIGHT_COMPACT).abs() < 1.0);
 
         ws.set_rack_expanded(true);
+        assert!((ws.target_base_height() - BASE_HEIGHT_EXPANDED).abs() < 1.0);
+        assert!(ws.is_height_animating());
+        let h_mid = ws.step_height_animation(0.016, false);
+        assert!(h_mid, "should still be interpolating after one 16ms frame");
+        assert!(
+            ws.base_height() > BASE_HEIGHT_COMPACT + 5.0
+                && ws.base_height() < BASE_HEIGHT_EXPANDED - 5.0
+        );
+        for _ in 0..40 {
+            ws.step_height_animation(0.016, false);
+        }
         assert!((ws.base_height() - BASE_HEIGHT_EXPANDED).abs() < 1.0);
+        assert!(!ws.is_height_animating());
+
+        // Smooth contraction back to compact
         ws.set_rack_expanded(false);
+        assert!(ws.is_height_animating());
+        let c_mid = ws.step_height_animation(0.016, false);
+        assert!(c_mid);
+        assert!(ws.base_height() < BASE_HEIGHT_EXPANDED - 5.0);
+        // reduce_motion snaps instantly
+        assert!(!ws.step_height_animation(0.016, true));
         assert!((ws.base_height() - BASE_HEIGHT_COMPACT).abs() < 1.0);
 
         for target_s in [0.75_f32, 1.0, 1.25, 1.5] {

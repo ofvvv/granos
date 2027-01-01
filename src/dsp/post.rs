@@ -1,7 +1,7 @@
 use crate::dsp::{
     hann_window, hermite, semitones_to_ratio, shaper_rate_to_beats, soft_limit,
-    sync_div_to_seconds, wrap_buffer_pos_f32, wrap_buffer_pos_f64, FastRng, OnePoleLp, SvfStereo,
-    TiltFilter,
+    sync_div_to_seconds, wrap_buffer_pos_f32, wrap_buffer_pos_f64, DcBlocker, FastRng, OnePoleLp,
+    SvfStereo, TiltFilter,
 };
 use crate::params::{FurnaceBand, FurnaceMode, ModMode, ShaperRate, ShaperTarget, SyncDiv};
 use crate::telemetry::{UiTelemetry, SHAPER_POINTS};
@@ -11,6 +11,7 @@ use std::sync::atomic::Ordering;
 
 pub const POST_GRAIN_COUNT: usize = 24;
 const DELAY_MAX_SECS: f32 = 2.0;
+const GRAIN_DELAY_MAX_SECS: f32 = 4.0;
 const MOD_BUF_LEN: usize = 4096;
 const REV_LINES: usize = 8;
 const REV_BASE_LENGTHS: [usize; REV_LINES] = [1483, 1787, 2081, 2411, 2791, 3167, 3559, 3989];
@@ -1229,6 +1230,8 @@ pub struct GrainDelayFx {
     fb_l: f32,
     fb_r: f32,
     lp: OnePoleLp,
+    fb_dc: DcBlocker,
+    activity_env: f32,
     grains: [PostGrain; POST_GRAIN_COUNT],
     rng: FastRng,
 }
@@ -1236,7 +1239,9 @@ pub struct GrainDelayFx {
 impl GrainDelayFx {
     pub fn new(sample_rate: f32) -> Self {
         let sr = sample_rate.max(8000.0);
-        let len = ((sr * 1.5) as usize).max(12288);
+        let len = ((sr * GRAIN_DELAY_MAX_SECS) as usize).max(16384);
+        let mut fb_dc = DcBlocker::default();
+        fb_dc.set_sample_rate(sr);
         Self {
             sample_rate: sr,
             buf_l: vec![0.0; len],
@@ -1248,6 +1253,8 @@ impl GrainDelayFx {
             fb_l: 0.0,
             fb_r: 0.0,
             lp: OnePoleLp::default(),
+            fb_dc,
+            activity_env: 0.0,
             grains: [PostGrain::default(); POST_GRAIN_COUNT],
             rng: FastRng::new(0x9057_62A1_BEEF_1337),
         }
@@ -1255,10 +1262,11 @@ impl GrainDelayFx {
 
     pub fn set_sample_rate(&mut self, sr: f32) {
         self.sample_rate = sr.max(8000.0);
-        let new_len = ((self.sample_rate * 1.5) as usize).max(12288);
+        let new_len = ((self.sample_rate * GRAIN_DELAY_MAX_SECS) as usize).max(16384);
         self.buf_l.resize(new_len, 0.0);
         self.buf_r.resize(new_len, 0.0);
         self.len = new_len;
+        self.fb_dc.set_sample_rate(self.sample_rate);
         self.reset();
     }
 
@@ -1271,6 +1279,8 @@ impl GrainDelayFx {
         self.fb_l = 0.0;
         self.fb_r = 0.0;
         self.lp.reset();
+        self.fb_dc.reset();
+        self.activity_env = 0.0;
         for g in self.grains.iter_mut() {
             g.active = false;
         }
@@ -1286,16 +1296,49 @@ impl GrainDelayFx {
         slot_idx: usize,
         telemetry: &UiTelemetry,
     ) -> (f32, f32) {
-        let (fl, fr) = self.lp.process(self.fb_l, self.fb_r, 0.25);
+        // Gate sub--100 dB DAW anti-denormal dither noise so stacked pitch-shifted
+        // feedback cards stay completely silent when idle.
+        let clean_l = if l.is_finite() && l.abs() >= 1e-5 { l } else { 0.0 };
+        let clean_r = if r.is_finite() && r.abs() >= 1e-5 { r } else { 0.0 };
+
+        // Gentle ~16.5 kHz sample-rate-invariant feedback LP preserves high frequencies
+        // cleanly across granulation repeats instead of dulling at ~2.2 kHz.
+        let lp_c = (1.0 - (-TAU * 16500.0_f32.min(self.sample_rate * 0.42) / self.sample_rate).exp())
+            .clamp(0.35, 0.96);
+        let (dc_l, dc_r) = self.fb_dc.process(self.fb_l, self.fb_r);
+        let (fl, fr) = self.lp.process(dc_l, dc_r, lp_c);
         let fb = p.feedback.clamp(0.0, 0.86);
-        self.buf_l[self.write] = (l + fl * fb).clamp(-2.0, 2.0);
-        self.buf_r[self.write] = (r + fr * fb).clamp(-2.0, 2.0);
+        let in_mag = clean_l.abs().max(clean_r.abs());
+        let fb_mag = fl.abs().max(fr.abs());
+
+        let cur_energy = in_mag.max(fb_mag);
+        if cur_energy > self.activity_env {
+            self.activity_env = cur_energy;
+        } else {
+            self.activity_env *= 0.9992;
+            if self.activity_env < 1e-6 {
+                self.activity_env = 0.0;
+            }
+        }
+
+        if in_mag < 1e-5 && fb_mag < 1e-5 {
+            self.buf_l[self.write] = 0.0;
+            self.buf_r[self.write] = 0.0;
+            self.fb_l = 0.0;
+            self.fb_r = 0.0;
+        } else {
+            let (sl_in, _) = soft_limit(clean_l + fl * fb);
+            let (sr_in, _) = soft_limit(clean_r + fr * fb);
+            self.buf_l[self.write] = sl_in;
+            self.buf_r[self.write] = sr_in;
+        }
         self.write = (self.write + 1) % self.len;
 
         let delay_sec = effective_delay_seconds(p.sync, p.hz_mode, p.rate_hz, p.time_ms, bpm);
         telemetry.store_slot_delay_sec(slot_idx, delay_sec);
         let base_delay = (delay_sec * self.sample_rate).clamp(128.0, (self.len - 512) as f32);
         let size_samples = (p.size_ms * 0.001 * self.sample_rate).clamp(256.0, (self.len / 2) as f32);
+        let len_f = self.len as f64;
 
         if self.pulse_cooldown > 0.0 {
             self.pulse_cooldown -= 1.0;
@@ -1305,35 +1348,44 @@ impl GrainDelayFx {
             if let Some(slot) = self.grains.iter_mut().find(|g| !g.active) {
                 let ratio = semitones_to_ratio(p.pitch) as f64;
                 let rev = self.rng.next_f32() < p.reverse.clamp(0.0, 1.0);
+                let speed = if rev { -ratio } else { ratio };
+                let min_delay = if speed > 1.0 {
+                    ((speed - 1.0) * size_samples as f64 + 64.0).max(128.0)
+                } else {
+                    128.0
+                };
+                let max_delay = if speed < 0.0 {
+                    (len_f - (1.0 + speed.abs()) * size_samples as f64 - 64.0).max(min_delay + 64.0)
+                } else {
+                    (len_f - 64.0).max(min_delay + 64.0)
+                };
                 let scatter = self.rng.next_bipolar() * p.scatter * 0.45 * base_delay;
-                let delay = (base_delay + scatter).clamp(128.0, (self.len - 64) as f32);
-                let len_f = self.len as f64;
-                let start = (self.write as f64 - delay as f64).rem_euclid(len_f);
+                let delay = (base_delay as f64 + scatter as f64).clamp(min_delay, max_delay);
+                let start = (self.write as f64 - delay).rem_euclid(len_f);
                 let pan = (0.5 + self.rng.next_bipolar() * p.spread * 0.48).clamp(0.0, 1.0) * FRAC_PI_2;
                 *slot = PostGrain {
                     active: true,
                     read_pos: start,
-                    speed: if rev { -ratio } else { ratio },
+                    speed,
                     phase: 0.0,
                     phase_inc: 1.0 / size_samples,
                     pan_l: pan.cos(),
                     pan_r: pan.sin(),
                 };
                 if self.pulse_cooldown <= 0.0 {
-                    let energy = l.abs().max(r.abs()).max(self.fb_l.abs()).max(self.fb_r.abs());
+                    let energy = in_mag.max(self.fb_l.abs()).max(self.fb_r.abs());
                     if energy > 0.012 {
                         telemetry.trigger_slot_pulse(slot_idx, (energy * 1.4).clamp(0.25, 1.0));
                         self.pulse_cooldown = (self.sample_rate * 0.095).max(1600.0);
                     }
                 }
             }
-            self.spawn_ctr = (size_samples * 0.24).max(80.0);
+            // Exact 4x Hann COLA spacing for click-free granulation
+            self.spawn_ctr = (size_samples * 0.25).max(64.0);
         }
 
-        let len_f = self.len as f64;
         let mut gl_sum = 0.0_f32;
         let mut gr_sum = 0.0_f32;
-        let mut count = 0usize;
         for g in self.grains.iter_mut() {
             if !g.active {
                 continue;
@@ -1347,16 +1399,20 @@ impl GrainDelayFx {
             let env = hann_window(g.phase);
             gl_sum += sl * env * g.pan_l;
             gr_sum += sr * env * g.pan_r;
-            count += 1;
             g.read_pos = (g.read_pos + g.speed).rem_euclid(len_f);
             g.phase += g.phase_inc;
             if g.phase >= 1.0 {
                 g.active = false;
             }
         }
-        let norm = if count > 0 { 1.0 / (count as f32).sqrt() } else { 1.0 };
-        let wl = gl_sum * norm;
-        let wr = gr_sum * norm;
+        // Smooth constant Hann-COLA normalization avoids amplitude step clicks when voice count changes
+        const GRAIN_NORM: f32 = 0.65;
+        let mut wl = gl_sum * GRAIN_NORM;
+        let mut wr = gr_sum * GRAIN_NORM;
+        if wl.abs().max(wr.abs()) < 1e-5 && self.activity_env < 1e-5 {
+            wl = 0.0;
+            wr = 0.0;
+        }
         self.fb_l = wl;
         self.fb_r = wr;
         (wl, wr)

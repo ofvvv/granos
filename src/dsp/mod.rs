@@ -221,6 +221,12 @@ impl OnePoleLp {
     pub fn process(&mut self, il: f32, ir: f32, coeff: f32) -> (f32, f32) {
         self.l += coeff * (il - self.l);
         self.r += coeff * (ir - self.r);
+        if self.l.abs() < 1e-20 {
+            self.l = 0.0;
+        }
+        if self.r.abs() < 1e-20 {
+            self.r = 0.0;
+        }
         (self.l, self.r)
     }
 }

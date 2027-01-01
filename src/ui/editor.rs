@@ -72,6 +72,9 @@ pub struct AspectWindowState {
     base_height: AtomicCell<f32>,
 
     #[serde(skip)]
+    target_base_height: AtomicCell<f32>,
+
+    #[serde(skip)]
     user_scale: AtomicCell<f32>,
 
     #[serde(skip)]
@@ -88,6 +91,7 @@ impl<'a> PersistentField<'a, AspectWindowState> for Arc<AspectWindowState> {
         };
         let snapped = snap_to_aspect_size_for_height(w, h, bh);
         self.base_height.store(bh);
+        self.target_base_height.store(bh);
         self.user_scale
             .store((snapped.0 as f32 / BASE_WIDTH).clamp(MIN_SCALE, MAX_SCALE));
         self.size.store(snapped);
@@ -114,6 +118,7 @@ impl AspectWindowState {
             size: AtomicCell::new(snapped),
             requested_size: AtomicCell::new(None),
             base_height: AtomicCell::new(bh),
+            target_base_height: AtomicCell::new(bh),
             user_scale: AtomicCell::new(scale),
             open: AtomicBool::new(false),
         })
@@ -126,6 +131,7 @@ impl AspectWindowState {
             size: AtomicCell::new(sz),
             requested_size: AtomicCell::new(None),
             base_height: AtomicCell::new(BASE_HEIGHT_COMPACT),
+            target_base_height: AtomicCell::new(BASE_HEIGHT_COMPACT),
             user_scale: AtomicCell::new(clamped),
             open: AtomicBool::new(false),
         })
@@ -140,20 +146,63 @@ impl AspectWindowState {
         }
     }
 
+    pub fn target_base_height(&self) -> f32 {
+        let th = self.target_base_height.load();
+        if th < 400.0 {
+            BASE_HEIGHT_COMPACT
+        } else {
+            th
+        }
+    }
+
+    pub fn is_height_animating(&self) -> bool {
+        (self.target_base_height() - self.base_height()).abs() > 0.5
+    }
+
     pub fn set_rack_expanded(&self, expanded: bool) {
         let target_bh = if expanded {
             BASE_HEIGHT_EXPANDED
         } else {
             BASE_HEIGHT_COMPACT
         };
-        let cur_bh = self.base_height();
-        if (target_bh - cur_bh).abs() > 1.0 {
-            self.base_height.store(target_bh);
-            let scale = self.current_scale();
-            self.user_scale.store(scale);
-            self.requested_size
-                .store(Some(size_for_scale_and_height(scale, target_bh)));
+        if (target_bh - self.target_base_height()).abs() > 0.5 {
+            self.target_base_height.store(target_bh);
         }
+    }
+
+    /// Advance smooth window height interpolation by `dt` seconds.
+    /// Returns `true` while still animating toward `target_base_height`.
+    pub fn step_height_animation(&self, dt: f32, reduce_motion: bool) -> bool {
+        let cur = self.base_height();
+        let target = self.target_base_height();
+        let diff = target - cur;
+        if diff.abs() <= 0.5 {
+            if diff.abs() > 0.001 {
+                self.base_height.store(target);
+                let next_sz = size_for_scale_and_height(self.current_scale(), target);
+                if next_sz != self.size.load() {
+                    self.requested_size.store(Some(next_sz));
+                }
+            }
+            return false;
+        }
+        if reduce_motion {
+            self.base_height.store(target);
+            self.requested_size
+                .store(Some(size_for_scale_and_height(self.current_scale(), target)));
+            return false;
+        }
+        let alpha = 1.0 - (-dt.clamp(0.004, 0.05) * 16.0).exp();
+        let mut next = cur + diff * alpha;
+        if (target - next).abs() < 1.5 {
+            next = target;
+        }
+        self.base_height.store(next);
+        let next_sz = size_for_scale_and_height(self.current_scale(), next);
+        if next_sz != self.size.load() {
+            self.requested_size.store(Some(next_sz));
+        }
+        (target - next).abs() > 0.5
     }
 
     pub fn size(&self) -> (u32, u32) {
@@ -305,6 +354,14 @@ where
             move |egui_ctx, _queue, state| build(egui_ctx, &mut state.write()),
             move |egui_ctx, queue, state| {
                 let setter = ParamSetter::new(context.as_ref());
+
+                let anim_dt = egui_ctx.input(|i| i.unstable_dt).clamp(0.004, 0.05);
+                if window_state.step_height_animation(
+                    anim_dt,
+                    crate::ui::i18n::is_reduce_motion(egui_ctx),
+                ) {
+                    egui_ctx.request_repaint_after(std::time::Duration::from_millis(16));
+                }
 
                 if let Some(new_size) = window_state.requested_size.swap(None) {
                     let bh = window_state.base_height();
