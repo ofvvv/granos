@@ -4,7 +4,7 @@ use crate::dsp::{
     TiltFilter,
 };
 use crate::params::{FurnaceBand, FurnaceMode, ModMode, ShaperRate, ShaperTarget, SyncDiv};
-use crate::telemetry::{default_shaper_curve, UiTelemetry, SHAPER_POINTS};
+use crate::telemetry::{UiTelemetry, SHAPER_POINTS};
 use serde::{Deserialize, Serialize};
 use std::f32::consts::{FRAC_PI_2, PI, TAU};
 use std::sync::atomic::Ordering;
@@ -54,6 +54,141 @@ fn default_shaper_res() -> f32 {
     0.25
 }
 
+fn default_time_curve() -> [f32; SHAPER_POINTS] {
+    [1.0; SHAPER_POINTS]
+}
+
+fn default_shaper_steps() -> [u8; SHAPER_POINTS] {
+    [0; SHAPER_POINTS]
+}
+
+fn default_time_depth() -> f32 {
+    0.85
+}
+
+fn default_retrig_rate() -> f32 {
+    0.50
+}
+
+/// 16-step multi-FX sequencer step identifiers (`u8` for compact serialization).
+pub const STEP_PASS: u8 = 0;
+pub const STEP_HALF: u8 = 1;
+pub const STEP_TAPE: u8 = 2;
+pub const STEP_REV: u8 = 3;
+pub const STEP_RETRIG: u8 = 4;
+pub const STEP_SCRATCH: u8 = 5;
+pub const STEP_CRUSH: u8 = 6;
+pub const STEP_MUTE: u8 = 7;
+
+/// 8 instant performance slot presets for the unified Time/Step/Volume Shaper.
+/// Returns `(time_curve, vol_curve, steps, time_depth, vol_depth, retrig_rate)`.
+pub fn shaper_slot_preset(
+    slot: u8,
+) -> (
+    [f32; SHAPER_POINTS],
+    [f32; SHAPER_POINTS],
+    [u8; SHAPER_POINTS],
+    f32,
+    f32,
+    f32,
+) {
+    match slot % 8 {
+        // 0: HALF — Classic linear half-time ramp
+        0 => (
+            [
+                1.00, 0.93, 0.87, 0.80, 0.73, 0.67, 0.60, 0.53,
+                0.47, 0.40, 0.33, 0.27, 0.20, 0.13, 0.07, 0.02,
+            ],
+            [1.0; SHAPER_POINTS],
+            [0; SHAPER_POINTS],
+            0.90,
+            0.0,
+            0.50,
+        ),
+        // 1: STOP — Concave vinyl brake + Tape Stop tail steps
+        1 => (
+            [
+                1.00, 1.00, 1.00, 1.00, 1.00, 1.00, 1.00, 1.00,
+                0.98, 0.92, 0.82, 0.68, 0.50, 0.32, 0.14, 0.02,
+            ],
+            [1.0; SHAPER_POINTS],
+            [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 2, 2, 2],
+            0.88,
+            0.0,
+            0.45,
+        ),
+        // 2: REV — Alternating reverse playhead steps
+        2 => (
+            [1.0; SHAPER_POINTS],
+            [1.0; SHAPER_POINTS],
+            [0, 0, 3, 3, 0, 0, 0, 3, 0, 0, 3, 3, 0, 3, 3, 0],
+            0.70,
+            0.0,
+            0.50,
+        ),
+        // 3: STUT — Rhythmic retrigger stutter fills
+        3 => (
+            [1.0; SHAPER_POINTS],
+            [1.0; SHAPER_POINTS],
+            [0, 0, 0, 4, 0, 0, 0, 4, 0, 0, 4, 0, 0, 4, 4, 4],
+            0.75,
+            0.0,
+            0.62,
+        ),
+        // 4: SCRT — Sinusoidal vinyl scratch time wave + scratch accents
+        4 => (
+            [
+                1.00, 0.72, 0.96, 0.52, 0.88, 0.38, 0.80, 0.25,
+                0.90, 0.50, 0.98, 0.42, 0.82, 0.20, 0.64, 0.08,
+            ],
+            [1.0; SHAPER_POINTS],
+            [0, 5, 0, 5, 0, 0, 5, 5, 0, 5, 0, 0, 5, 5, 2, 0],
+            0.86,
+            0.0,
+            0.58,
+        ),
+        // 5: GATE — Crisp 16-step volume chopper + rhythmic Mute accents
+        5 => (
+            [1.0; SHAPER_POINTS],
+            [
+                1.0, 1.0, 0.05, 0.05, 1.0, 1.0, 0.95, 0.05,
+                0.05, 1.0, 1.0, 0.05, 1.0, 0.05, 1.0, 0.05,
+            ],
+            [0, 0, 7, 0, 0, 0, 0, 7, 7, 0, 0, 7, 0, 7, 0, 7],
+            0.0,
+            0.92,
+            0.50,
+        ),
+        // 6: DUCK — Smooth sidechain pump volume curve
+        6 => (
+            [1.0; SHAPER_POINTS],
+            [
+                0.04, 0.12, 0.28, 0.52, 0.74, 0.88, 0.96, 1.0,
+                1.0, 1.0, 1.0, 1.0, 1.0, 0.94, 0.58, 0.16,
+            ],
+            [0; SHAPER_POINTS],
+            0.0,
+            0.88,
+            0.50,
+        ),
+        // 7: GLCH — Full multi-FX 16-step sequence combining every glitch processor
+        _ => (
+            [
+                1.00, 0.92, 0.84, 0.76, 1.00, 0.65, 0.45, 0.85,
+                1.00, 0.90, 0.72, 0.50, 0.96, 0.60, 0.28, 0.04,
+            ],
+            [
+                1.0, 1.0, 0.9, 1.0, 0.8, 1.0, 0.3, 1.0,
+                1.0, 0.95, 1.0, 0.4, 1.0, 0.85, 1.0, 0.15,
+            ],
+            [0, 0, 1, 1, 4, 0, 6, 3, 0, 5, 0, 7, 4, 6, 2, 2],
+            0.62,
+            0.25,
+            0.66,
+        ),
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ShaperParams {
     pub rate: ShaperRate,
@@ -65,18 +200,37 @@ pub struct ShaperParams {
     pub band: FurnaceBand,
     #[serde(default = "default_shaper_res")]
     pub res_tone: f32,
+    #[serde(default = "default_time_curve")]
+    pub time_curve: [f32; SHAPER_POINTS],
+    #[serde(default = "default_shaper_steps")]
+    pub steps: [u8; SHAPER_POINTS],
+    #[serde(default = "default_time_depth")]
+    pub time_depth: f32,
+    #[serde(default)]
+    pub vol_depth: f32,
+    #[serde(default = "default_retrig_rate")]
+    pub retrig_rate: f32,
+    #[serde(default)]
+    pub active_slot: u8,
 }
 
 impl Default for ShaperParams {
     fn default() -> Self {
+        let (tc, vc, steps, td, vd, rr) = shaper_slot_preset(0);
         Self {
-            rate: ShaperRate::D1_4,
+            rate: ShaperRate::D1_2,
             target: ShaperTarget::Volume,
             depth: 0.72,
             smooth: 0.22,
-            curve: default_shaper_curve(),
+            curve: vc,
             band: FurnaceBand::Full,
             res_tone: 0.25,
+            time_curve: tc,
+            steps,
+            time_depth: td,
+            vol_depth: vd,
+            retrig_rate: rr,
+            active_slot: 0,
         }
     }
 }
@@ -371,12 +525,13 @@ impl FurnaceFx {
     }
 }
 
-// ===== 2. MULTI-MODE SHAPER FX (Vol, Half-Time, Time Warp, Reverse, Tape Stop, Filters, Pan, Width, Multiband) =====
+// ===== 2. UNIFIED TIME / STEP / VOLUME SHAPER FX =====
 pub struct ShaperFx {
     sample_rate: f32,
     free_phase: f64,
     prev_phase: f32,
     smooth_val: f32,
+    smooth_time: f32,
     svf: SvfStereo,
     buf_l: Vec<f32>,
     buf_r: Vec<f32>,
@@ -384,6 +539,13 @@ pub struct ShaperFx {
     cycle_start: usize,
     prev_tail_pos: f64,
     tape_pos: f64,
+    last_step: usize,
+    step_start_idx: usize,
+    step_sample_ctr: usize,
+    step_tape_pos: f64,
+    step_dec_phase: f32,
+    step_dec_l: f32,
+    step_dec_r: f32,
     xover_l: f32,
     xover_r: f32,
     tilt: TiltFilter,
@@ -400,6 +562,7 @@ impl ShaperFx {
             free_phase: 0.0,
             prev_phase: 0.0,
             smooth_val: 1.0,
+            smooth_time: 1.0,
             svf: SvfStereo::default(),
             buf_l: vec![0.0; len],
             buf_r: vec![0.0; len],
@@ -407,6 +570,13 @@ impl ShaperFx {
             cycle_start: 0,
             prev_tail_pos: 0.0,
             tape_pos: 0.0,
+            last_step: 99,
+            step_start_idx: 0,
+            step_sample_ctr: 0,
+            step_tape_pos: 0.0,
+            step_dec_phase: 0.0,
+            step_dec_l: 0.0,
+            step_dec_r: 0.0,
             xover_l: 0.0,
             xover_r: 0.0,
             tilt,
@@ -426,6 +596,7 @@ impl ShaperFx {
         self.free_phase = 0.0;
         self.prev_phase = 0.0;
         self.smooth_val = 1.0;
+        self.smooth_time = 1.0;
         self.svf.reset();
         self.buf_l.fill(0.0);
         self.buf_r.fill(0.0);
@@ -433,6 +604,13 @@ impl ShaperFx {
         self.cycle_start = 0;
         self.prev_tail_pos = 0.0;
         self.tape_pos = 0.0;
+        self.last_step = 99;
+        self.step_start_idx = 0;
+        self.step_sample_ctr = 0;
+        self.step_tape_pos = 0.0;
+        self.step_dec_phase = 0.0;
+        self.step_dec_l = 0.0;
+        self.step_dec_r = 0.0;
         self.xover_l = 0.0;
         self.xover_r = 0.0;
         self.tilt.reset();
@@ -464,6 +642,7 @@ impl ShaperFx {
         p: &ShaperParams,
         bpm: f64,
         pos_samples: Option<i64>,
+        slot_idx: usize,
         telemetry: &UiTelemetry,
     ) -> (f32, f32) {
         // Optional multiband split around 360 Hz (Full / Highs / Mids / Lows)
@@ -496,6 +675,7 @@ impl ShaperFx {
         let cycle_samples =
             (60.0 / bpm.clamp(20.0, 400.0) * cycle_beats * self.sample_rate as f64).max(256.0);
         let eff_cycle = cycle_samples.min((buf_len.saturating_sub(64)) as f64);
+        let step_len = (eff_cycle / SHAPER_POINTS as f64).max(32.0);
 
         let phase = if let Some(pos) = pos_samples {
             ((pos.max(0) as f64 % cycle_samples) / cycle_samples) as f32
@@ -522,126 +702,237 @@ impl ShaperFx {
         } else {
             0.0
         };
-        let sp = safe_phase * SHAPER_POINTS as f32;
-        let i0 = (sp as usize).min(SHAPER_POINTS - 1);
+        telemetry.store_slot_mod_phase(slot_idx, safe_phase);
+
+        let step_f = safe_phase * SHAPER_POINTS as f32;
+        let step_idx = (step_f as usize).min(SHAPER_POINTS - 1);
+        let step_phase = (step_f - step_idx as f32).clamp(0.0, 1.0);
+        if step_idx != self.last_step {
+            self.last_step = step_idx;
+            self.step_start_idx = self.write_idx;
+            self.step_sample_ctr = 0;
+            self.step_tape_pos = 0.0;
+            if p.steps[step_idx] != STEP_PASS {
+                telemetry.trigger_slot_pulse(slot_idx, 0.85);
+            }
+        } else {
+            self.step_sample_ctr = self.step_sample_ctr.saturating_add(1);
+        }
+
+        let i0 = step_idx;
         let i1 = (i0 + 1) % SHAPER_POINTS;
-        let f = sp - i0 as f32;
+        let f = step_phase;
         let t = 0.5 - 0.5 * (f * PI).cos();
         let raw_val = p.curve[i0] + (p.curve[i1] - p.curve[i0]) * t;
+        let raw_time = p.time_curve[i0] + (p.time_curve[i1] - p.time_curve[i0]) * t;
 
         let smooth_coeff = 1.0 - (0.996 - (1.0 - p.smooth.clamp(0.0, 1.0)) * 0.14);
         self.smooth_val += smooth_coeff * (raw_val - self.smooth_val);
+        self.smooth_time += smooth_coeff * (raw_time - self.smooth_time);
+
         let depth = p.depth.clamp(0.0, 1.0);
+        let time_depth = p.time_depth.clamp(0.0, 1.0);
+        let vol_depth = p.vol_depth.clamp(0.0, 1.0);
+        let retrig_rate = p.retrig_rate.clamp(0.0, 1.0);
         let res_tone = p.res_tone.clamp(0.0, 1.0);
         let val = 1.0 - depth * (1.0 - self.smooth_val);
         let fade_frac = (0.015 + p.smooth.clamp(0.0, 1.0) * 0.14).clamp(0.01, 0.22);
 
-        let (mut ol, mut or) = match p.target {
-            ShaperTarget::Volume => {
-                let (tl, tr) = self.tilt.process(proc_l * val, proc_r * val, (res_tone - 0.5) * 0.8);
-                (tl, tr)
-            }
-            ShaperTarget::HalfTime => {
-                let cur_pos = self.cycle_start as f64 + safe_phase as f64 * eff_cycle * 0.5;
-                let (mut hl, mut hr) = self.read_hermite(cur_pos);
-                if safe_phase < fade_frac {
-                    let (tl, tr) = self.read_hermite(self.prev_tail_pos);
-                    let (ti, tf) = wrap_buffer_pos_f64(self.prev_tail_pos + 0.5, buf_len);
-                    self.prev_tail_pos = ti as f64 + tf as f64;
-                    let x = (safe_phase / fade_frac).clamp(0.0, 1.0);
-                    let g_in = (x * FRAC_PI_2).sin();
-                    let g_out = (x * FRAC_PI_2).cos();
-                    hl = hl * g_in + tl * g_out;
-                    hr = hr * g_in + tr * g_out;
+        // Stage A: Continuous time-curve warp OR secondary ShaperTarget mode
+        let has_time_curve = time_depth > 0.005 && p.time_curve.iter().any(|&v| v < 0.995);
+        let (mut ol, mut or) = if p.target != ShaperTarget::Volume {
+            match p.target {
+                ShaperTarget::Volume => (proc_l, proc_r),
+                ShaperTarget::HalfTime => {
+                    let cur_pos = self.cycle_start as f64 + safe_phase as f64 * eff_cycle * 0.5;
+                    let (mut hl, mut hr) = self.read_hermite(cur_pos);
+                    if safe_phase < fade_frac {
+                        let (tl, tr) = self.read_hermite(self.prev_tail_pos);
+                        let (ti, tf) = wrap_buffer_pos_f64(self.prev_tail_pos + 0.5, buf_len);
+                        self.prev_tail_pos = ti as f64 + tf as f64;
+                        let x = (safe_phase / fade_frac).clamp(0.0, 1.0);
+                        let g_in = (x * FRAC_PI_2).sin();
+                        let g_out = (x * FRAC_PI_2).cos();
+                        hl = hl * g_in + tl * g_out;
+                        hr = hr * g_in + tr * g_out;
+                    }
+                    let mix = (depth * self.smooth_val).clamp(0.0, 1.0);
+                    let (tl, tr) = self.tilt.process(hl, hr, (res_tone - 0.5) * 0.6);
+                    (
+                        proc_l * (1.0 - mix) + tl * mix,
+                        proc_r * (1.0 - mix) + tr * mix,
+                    )
                 }
-                let mix = (depth * self.smooth_val).clamp(0.0, 1.0);
-                let (tl, tr) = self.tilt.process(hl, hr, (res_tone - 0.5) * 0.6);
-                (
-                    proc_l * (1.0 - mix) + tl * mix,
-                    proc_r * (1.0 - mix) + tr * mix,
-                )
+                ShaperTarget::TimeWarp => {
+                    let delay =
+                        (1.0 - self.smooth_val).clamp(0.0, 1.0) * depth * (eff_cycle * 0.5) as f32;
+                    let read_pos = self.write_idx as f64 - 2.0 - delay as f64;
+                    let (wl, wr) = self.read_hermite(read_pos);
+                    let mix = (depth * 0.95).clamp(0.0, 1.0);
+                    (
+                        proc_l * (1.0 - mix) + wl * mix,
+                        proc_r * (1.0 - mix) + wr * mix,
+                    )
+                }
+                ShaperTarget::Reverse => {
+                    let read_pos = self.cycle_start as f64 - safe_phase as f64 * eff_cycle;
+                    let (mut rl, mut rr) = self.read_hermite(read_pos);
+                    let win = if safe_phase < fade_frac {
+                        (safe_phase / fade_frac * FRAC_PI_2).sin()
+                    } else if safe_phase > 1.0 - fade_frac {
+                        ((1.0 - safe_phase) / fade_frac * FRAC_PI_2).sin()
+                    } else {
+                        1.0
+                    };
+                    rl *= win;
+                    rr *= win;
+                    let mix = (depth * self.smooth_val).clamp(0.0, 1.0);
+                    (
+                        proc_l * (1.0 - mix) + rl * mix,
+                        proc_r * (1.0 - mix) + rr * mix,
+                    )
+                }
+                ShaperTarget::TapeStop => {
+                    let curve_pow = 1.15 + res_tone * 2.0;
+                    let speed = (1.0 - safe_phase).clamp(0.0, 1.0).powf(curve_pow);
+                    self.tape_pos += speed as f64;
+                    let read_pos = self.cycle_start as f64 + self.tape_pos.min(eff_cycle);
+                    let (mut sl, mut sr) = self.read_hermite(read_pos);
+                    let env = (speed * 2.5).clamp(0.0, 1.0);
+                    sl *= env;
+                    sr *= env;
+                    let mix = (depth * self.smooth_val).clamp(0.0, 1.0);
+                    (
+                        proc_l * (1.0 - mix) + sl * mix,
+                        proc_r * (1.0 - mix) + sr * mix,
+                    )
+                }
+                ShaperTarget::Filter => {
+                    let cutoff = 95.0 * (18000.0_f32 / 95.0).powf(val.clamp(0.0, 1.0));
+                    let q = (0.08 + res_tone * 0.72).clamp(0.05, 0.85);
+                    self.svf.set_params(self.sample_rate, cutoff, q);
+                    self.svf.process_lp(proc_l, proc_r)
+                }
+                ShaperTarget::FilterHp => {
+                    let cutoff = 95.0 * (14000.0_f32 / 95.0).powf((1.0 - val).clamp(0.0, 1.0));
+                    let q = (0.08 + res_tone * 0.72).clamp(0.05, 0.85);
+                    self.svf.set_params(self.sample_rate, cutoff, q);
+                    self.svf.process_hp(proc_l, proc_r)
+                }
+                ShaperTarget::FilterBp => {
+                    let cutoff = 140.0 * (12000.0_f32 / 140.0).powf(val.clamp(0.0, 1.0));
+                    let q = (0.14 + res_tone * 0.72).clamp(0.08, 0.88);
+                    self.svf.set_params(self.sample_rate, cutoff, q);
+                    let (bl, br) = self.svf.process_bp(proc_l, proc_r);
+                    (bl * 1.35, br * 1.35)
+                }
+                ShaperTarget::Pan => {
+                    let pan = (0.5 + (self.smooth_val - 0.5) * depth).clamp(0.0, 1.0);
+                    let ang = pan * FRAC_PI_2;
+                    (proc_l * ang.cos() * 1.35, proc_r * ang.sin() * 1.35)
+                }
+                ShaperTarget::Width => {
+                    let mid = 0.5 * (proc_l + proc_r);
+                    let side = 0.5 * (proc_l - proc_r) * (val * 2.2);
+                    (mid + side, mid - side)
+                }
+                ShaperTarget::VolFilter => {
+                    let v_l = proc_l * (0.25 + 0.75 * val);
+                    let v_r = proc_r * (0.25 + 0.75 * val);
+                    let cutoff = 120.0 * (18000.0_f32 / 120.0).powf(val.clamp(0.0, 1.0));
+                    let q = (0.08 + res_tone * 0.65).clamp(0.05, 0.82);
+                    self.svf.set_params(self.sample_rate, cutoff, q);
+                    self.svf.process_lp(v_l, v_r)
+                }
             }
-            ShaperTarget::TimeWarp => {
-                let delay = (1.0 - self.smooth_val).clamp(0.0, 1.0) * depth * (eff_cycle * 0.5) as f32;
-                let read_pos = self.write_idx as f64 - 2.0 - delay as f64;
-                let (wl, wr) = self.read_hermite(read_pos);
-                let mix = (depth * 0.95).clamp(0.0, 1.0);
-                (
-                    proc_l * (1.0 - mix) + wl * mix,
-                    proc_r * (1.0 - mix) + wr * mix,
-                )
-            }
-            ShaperTarget::Reverse => {
-                let read_pos = self.cycle_start as f64 - safe_phase as f64 * eff_cycle;
-                let (mut rl, mut rr) = self.read_hermite(read_pos);
-                let win = if safe_phase < fade_frac {
-                    (safe_phase / fade_frac * FRAC_PI_2).sin()
-                } else if safe_phase > 1.0 - fade_frac {
-                    ((1.0 - safe_phase) / fade_frac * FRAC_PI_2).sin()
-                } else {
-                    1.0
-                };
-                rl *= win;
-                rr *= win;
-                let mix = (depth * self.smooth_val).clamp(0.0, 1.0);
-                (
-                    proc_l * (1.0 - mix) + rl * mix,
-                    proc_r * (1.0 - mix) + rr * mix,
-                )
-            }
-            ShaperTarget::TapeStop => {
-                let curve_pow = 1.15 + res_tone * 2.0;
-                let speed = (1.0 - safe_phase).clamp(0.0, 1.0).powf(curve_pow);
-                self.tape_pos += speed as f64;
-                let read_pos = self.cycle_start as f64 + self.tape_pos.min(eff_cycle);
-                let (mut sl, mut sr) = self.read_hermite(read_pos);
-                let env = (speed * 2.5).clamp(0.0, 1.0);
-                sl *= env;
-                sr *= env;
-                let mix = (depth * self.smooth_val).clamp(0.0, 1.0);
-                (
-                    proc_l * (1.0 - mix) + sl * mix,
-                    proc_r * (1.0 - mix) + sr * mix,
-                )
-            }
-            ShaperTarget::Filter => {
-                let cutoff = 95.0 * (18000.0_f32 / 95.0).powf(val.clamp(0.0, 1.0));
-                let q = (0.08 + res_tone * 0.72).clamp(0.05, 0.85);
-                self.svf.set_params(self.sample_rate, cutoff, q);
-                self.svf.process_lp(proc_l, proc_r)
-            }
-            ShaperTarget::FilterHp => {
-                let cutoff = 95.0 * (14000.0_f32 / 95.0).powf((1.0 - val).clamp(0.0, 1.0));
-                let q = (0.08 + res_tone * 0.72).clamp(0.05, 0.85);
-                self.svf.set_params(self.sample_rate, cutoff, q);
-                self.svf.process_hp(proc_l, proc_r)
-            }
-            ShaperTarget::FilterBp => {
-                let cutoff = 140.0 * (12000.0_f32 / 140.0).powf(val.clamp(0.0, 1.0));
-                let q = (0.14 + res_tone * 0.72).clamp(0.08, 0.88);
-                self.svf.set_params(self.sample_rate, cutoff, q);
-                let (bl, br) = self.svf.process_bp(proc_l, proc_r);
-                (bl * 1.35, br * 1.35)
-            }
-            ShaperTarget::Pan => {
-                let pan = (0.5 + (self.smooth_val - 0.5) * depth).clamp(0.0, 1.0);
-                let ang = pan * FRAC_PI_2;
-                (proc_l * ang.cos() * 1.35, proc_r * ang.sin() * 1.35)
-            }
-            ShaperTarget::Width => {
-                let mid = 0.5 * (proc_l + proc_r);
-                let side = 0.5 * (proc_l - proc_r) * (val * 2.2);
-                (mid + side, mid - side)
-            }
-            ShaperTarget::VolFilter => {
-                let v_l = proc_l * (0.25 + 0.75 * val);
-                let v_r = proc_r * (0.25 + 0.75 * val);
-                let cutoff = 120.0 * (18000.0_f32 / 120.0).powf(val.clamp(0.0, 1.0));
-                let q = (0.08 + res_tone * 0.65).clamp(0.05, 0.82);
-                self.svf.set_params(self.sample_rate, cutoff, q);
-                self.svf.process_lp(v_l, v_r)
-            }
+        } else if has_time_curve {
+            let delay = (1.0 - self.smooth_time).clamp(0.0, 1.0) * time_depth * (eff_cycle * 0.5) as f32;
+            let read_pos = self.write_idx as f64 - 2.0 - delay as f64;
+            let (wl, wr) = self.read_hermite(read_pos);
+            let (tl, tr) = self.tilt.process(wl, wr, (res_tone - 0.5) * 0.5);
+            (
+                proc_l * (1.0 - time_depth) + tl * time_depth,
+                proc_r * (1.0 - time_depth) + tr * time_depth,
+            )
+        } else {
+            (proc_l, proc_r)
         };
+
+        // Stage B: 16-Step Multi-FX Sequencer overlay
+        let step_fx = p.steps[step_idx];
+        if step_fx != STEP_PASS {
+            let edge_w = if step_phase < fade_frac {
+                (step_phase / fade_frac * FRAC_PI_2).sin()
+            } else if step_phase > 1.0 - fade_frac {
+                ((1.0 - step_phase) / fade_frac * FRAC_PI_2).sin()
+            } else {
+                1.0
+            };
+
+            let (sl, sr) = match step_fx {
+                STEP_HALF => {
+                    let pos = self.step_start_idx as f64 + self.step_sample_ctr as f64 * 0.5;
+                    self.read_hermite(pos)
+                }
+                STEP_TAPE => {
+                    let speed = (1.0 - step_phase).clamp(0.0, 1.0).powf(1.2 + res_tone * 1.8);
+                    self.step_tape_pos += speed as f64;
+                    let (tl, tr) = self.read_hermite(self.step_start_idx as f64 + self.step_tape_pos);
+                    let env = (speed * 2.4).clamp(0.0, 1.0);
+                    (tl * env, tr * env)
+                }
+                STEP_REV => {
+                    let pos = self.step_start_idx as f64 - self.step_sample_ctr as f64;
+                    self.read_hermite(pos)
+                }
+                STEP_RETRIG => {
+                    let mult = (2.0 + (retrig_rate * 6.0).round()).clamp(2.0, 8.0) as usize;
+                    let slice_len = (step_len as usize / mult).max(48);
+                    let offset = self.step_sample_ctr % slice_len;
+                    let mut env = 1.0_f32;
+                    if offset < 12 {
+                        env = offset as f32 / 12.0;
+                    } else if slice_len > 24 && offset + 12 >= slice_len {
+                        env = (slice_len - offset) as f32 / 12.0;
+                    }
+                    let (rl, rr) = self.read_hermite(self.step_start_idx as f64 + offset as f64);
+                    (rl * env, rr * env)
+                }
+                STEP_SCRATCH => {
+                    let waves = 1.5 + retrig_rate * 3.5;
+                    let swing = (step_phase * waves * TAU).sin() * 0.5 + 0.5;
+                    let delay = swing as f64 * step_len * 0.85;
+                    self.read_hermite(self.write_idx as f64 - 2.0 - delay)
+                }
+                STEP_CRUSH => {
+                    let dec_step = (0.04 + (1.0 - retrig_rate) * 0.36).clamp(0.04, 0.5);
+                    self.step_dec_phase += dec_step;
+                    if self.step_dec_phase >= 1.0 {
+                        self.step_dec_phase -= 1.0;
+                        let levels = (18.0 - res_tone * 14.0).clamp(3.0, 18.0);
+                        self.step_dec_l = (ol * levels).round() / levels;
+                        self.step_dec_r = (or * levels).round() / levels;
+                    }
+                    (self.step_dec_l, self.step_dec_r)
+                }
+                STEP_MUTE => (0.0, 0.0),
+                _ => (ol, or),
+            };
+
+            ol = ol * (1.0 - edge_w) + sl * edge_w;
+            or = or * (1.0 - edge_w) + sr * edge_w;
+        }
+
+        // Stage C: Simultaneous Volume / Gate envelope
+        if vol_depth > 0.005 {
+            let v_gain = (1.0 - vol_depth * (1.0 - self.smooth_val)).clamp(0.0, 1.0);
+            ol *= v_gain;
+            or *= v_gain;
+        } else if p.target == ShaperTarget::Volume && !has_time_curve && p.steps.iter().all(|&s| s == 0) {
+            let (tl, tr) = self.tilt.process(ol * val, or * val, (res_tone - 0.5) * 0.8);
+            ol = tl;
+            or = tr;
+        }
 
         self.write_idx += 1;
         if self.write_idx >= buf_len {

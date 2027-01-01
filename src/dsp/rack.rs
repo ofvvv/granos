@@ -458,7 +458,7 @@ impl RackEngine {
                     fx.process_sample(l, r, p, telemetry)
                 }
                 (FxInstance::Shaper(fx), FxSlotParams::Shaper(p)) => {
-                    fx.process_sample(l, r, p, bpm, pos_samples, telemetry)
+                    fx.process_sample(l, r, p, bpm, pos_samples, idx, telemetry)
                 }
                 (FxInstance::Reverb(fx), FxSlotParams::Reverb(p)) => fx.process_sample(l, r, p),
                 (FxInstance::Delay(fx), FxSlotParams::Delay(p)) => {

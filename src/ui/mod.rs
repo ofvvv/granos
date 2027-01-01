@@ -336,8 +336,13 @@ pub fn draw_ui(
             } else {
                 108.0 * s
             };
-            let rack_h = (content_rect.height() - fixed_h)
-                .clamp(92.0 * s, target_rack_h.max(108.0 * s));
+            let anim_rack_h = ctx.animate_value_with_time(
+                egui::Id::new("ofv_anim_rack_h"),
+                target_rack_h,
+                anim_time(ctx, 0.20),
+            );
+            let max_rack_h = (content_rect.height() - fixed_h).max(92.0 * s);
+            let rack_h = anim_rack_h.clamp(92.0 * s, max_rack_h);
 
             let mut y = content_rect.min.y;
             let x = content_rect.min.x;
@@ -1395,8 +1400,8 @@ mod tests {
     }
 
     #[test]
-    fn preset_library_has_50_plus_full_presets_and_35_fx_presets() {
-        assert!(ALL_PRESETS.len() >= 50, "Expected >= 50 presets, got {}", ALL_PRESETS.len());
+    fn preset_library_has_100_full_presets_and_180_fx_presets() {
+        assert_eq!(ALL_PRESETS.len(), 100, "Expected 100 full presets, got {}", ALL_PRESETS.len());
         for inst in PresetInstrument::ALL {
             assert!(ALL_PRESETS.iter().any(|p| p.instrument == inst));
         }
@@ -1406,9 +1411,11 @@ mod tests {
 
         let sr = 44100.0;
         let tel = UiTelemetry::new();
+        let mut total_fx = 0usize;
         for kind in FxKind::ALL {
             let list = fx_factory_presets(kind);
-            assert!(list.len() >= 5);
+            assert!(list.len() >= 25, "Expected >= 25 presets for {kind:?}, got {}", list.len());
+            total_fx += list.len();
             for fp in list {
                 let bridge = RackBridge::new(sr);
                 let mut engine = RackEngine::new(sr);
@@ -1421,6 +1428,7 @@ mod tests {
                 assert!(l.is_finite() && r.is_finite());
             }
         }
+        assert_eq!(total_fx, 180, "Expected 180 per-FX presets total, got {total_fx}");
     }
 
     #[test]

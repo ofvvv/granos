@@ -1,11 +1,11 @@
 use crate::dsp::rack::{FxKind, FxSlotConfig, FxSlotParams, RackBridge};
 use crate::fx_presets::fx_factory_presets;
-use crate::params::{FurnaceBand, FurnaceMode, ModMode};
+use crate::params::{FurnaceBand, FurnaceMode, ModMode, ShaperRate, ShaperTarget};
 use crate::telemetry::UiTelemetry;
 use crate::ui::dither_bg::{CardRippleSpawn, FxHaloSpec};
 use crate::ui::fx_visuals::{
     draw_delay_visual, draw_furnace_visual, draw_grain_delay_visual, draw_mod_space_visual,
-    draw_reverb_visual, draw_shaper_placeholder, ofv_delay_time_slider, ofv_fx_eq5_editor,
+    draw_reverb_visual, draw_shaper_unified_editor, ofv_delay_time_slider, ofv_fx_eq5_editor,
 };
 use crate::ui::i18n::{anim_time, tr_ctx};
 use crate::ui::surface::{paint_square_radial_dither, DitherSurfacePainter};
@@ -49,7 +49,7 @@ fn card_width(kind: FxKind, scale: f32) -> f32 {
     let base = match kind {
         FxKind::Databend => 282.0,
         FxKind::Furnace => 248.0,
-        FxKind::Shaper => 232.0,
+        FxKind::Shaper => 340.0,
         FxKind::Reverb => 248.0,
         FxKind::Delay => 248.0,
         FxKind::GrainDelay => 248.0,
@@ -457,7 +457,12 @@ fn build_halo_spec(
             0.0,
             telemetry.load_slot_mod_phase(idx),
         ),
-        FxSlotParams::Shaper(_) => (0.25, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0),
+        FxSlotParams::Shaper(p) => {
+            let phase = telemetry.load_slot_mod_phase(idx);
+            let step_idx = ((phase.clamp(0.0, 0.9999) * 16.0) as usize).min(15);
+            let step_on = if p.steps[step_idx] != 0 { 1.0 } else { 0.0 };
+            (p.time_depth, p.vol_depth, step_on, p.retrig_rate, 0.0, 0.0, 0.0, phase)
+        }
     };
 
     FxHaloSpec {
@@ -672,7 +677,7 @@ pub fn draw_fx_card_rack(
                     ));
                     if slot.enabled
                         && slot.mix > 0.02
-                        && matches!(slot.kind, FxKind::Delay | FxKind::GrainDelay)
+                        && matches!(slot.kind, FxKind::Delay | FxKind::GrainDelay | FxKind::Shaper)
                     {
                         let (seq, amp) = telemetry.load_slot_pulse(idx);
                         let prev_seq = last_pulse_seqs.get(&slot.id).copied().unwrap_or(seq);
@@ -680,6 +685,7 @@ pub fn draw_fx_card_rack(
                             let (is_gran, scatter, feedback, pingpong) = match &slot.params {
                                 FxSlotParams::Delay(p) => (false, 0.0, p.feedback, p.pingpong),
                                 FxSlotParams::GrainDelay(p) => (true, p.scatter, p.feedback, p.spread),
+                                FxSlotParams::Shaper(p) => (true, p.retrig_rate * 0.5, 0.35, 0.5),
                                 _ => (false, 0.0, 0.4, 0.5),
                             };
                             trigger_pulses.push(CardRippleSpawn {
@@ -1119,15 +1125,39 @@ pub fn draw_fx_card_rack(
                             });
                             card_ui.add_space(8.0 * scale);
                         }
-                        FxSlotParams::Shaper(_) => {
-                            draw_shaper_placeholder(
+                        FxSlotParams::Shaper(p) => {
+                            let phase = telemetry.load_slot_mod_phase(idx);
+                            if draw_shaper_unified_editor(
                                 &mut card_ui,
+                                id_base.with("sh_uni"),
+                                p,
+                                phase,
+                                vis_mix,
                                 live_accent,
                                 palette,
-                                egui::vec2(inner_w, 196.0 * scale),
+                                inner_w,
                                 scale,
-                            );
-                            card_ui.add_space(20.0 * scale);
+                            ) {
+                                slot_changed = true;
+                            }
+                            card_ui.add_space(8.0 * scale);
+                            card_ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 6.0 * scale;
+                                slot_changed |= ofv_raw_enum_combo::<ShaperRate>(ui, id_base.with("sr"), &mut p.rate, 76.0, "RATE", "Tempo-synced loop length for curves & 16-step sequencer", live_accent, palette, scale);
+                                slot_changed |= ofv_raw_enum_combo::<ShaperTarget>(ui, id_base.with("st"), &mut p.target, 128.0, "MODE", "Secondary modulation mode (Vol, Half-Time, Filter, Pan, Width, etc.)", live_accent, palette, scale);
+                                slot_changed |= ofv_raw_enum_combo::<FurnaceBand>(ui, id_base.with("sb"), &mut p.band, 90.0, "BAND", "Multiband target (Full, Highs, Mids, Lows)", live_accent, palette, scale);
+                            });
+                            card_ui.add_space(10.0 * scale);
+                            let kgap = ((inner_w - 5.0 * KNOB_SLOT_W * scale) / 4.0).max(2.0 * scale);
+                            card_ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = kgap;
+                                slot_changed |= ofv_float_knob(ui, dither_surface, id_base.with("std"), &mut p.time_depth, 0.0, 1.0, 0.85, "Time", "Amount of continuous time-warp curve", fmt_pct, live_accent, palette, scale);
+                                slot_changed |= ofv_float_knob(ui, dither_surface, id_base.with("svd"), &mut p.vol_depth, 0.0, 1.0, 0.0, "Vol", "Amount of simultaneous volume/gate curve", fmt_pct, live_accent, palette, scale);
+                                slot_changed |= ofv_float_knob(ui, dither_surface, id_base.with("ssm"), &mut p.smooth, 0.0, 1.0, 0.22, "Smooth", "Crossfade & curve smoothing across steps", fmt_pct, live_accent, palette, scale);
+                                slot_changed |= ofv_float_knob(ui, dither_surface, id_base.with("srtg"), &mut p.retrig_rate, 0.0, 1.0, 0.50, "Retrig", "Stutter repeat rate, scratch speed & crush decimation", fmt_pct, live_accent, palette, scale);
+                                slot_changed |= ofv_float_knob(ui, dither_surface, id_base.with("str"), &mut p.res_tone, 0.0, 1.0, 0.25, "Tone", "Filter resonance, tape curve & step crush grit", fmt_pct, live_accent, palette, scale);
+                            });
+                            card_ui.add_space(12.0 * scale);
                         }
                     }
 

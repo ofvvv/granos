@@ -475,16 +475,44 @@ fn shaper_all_modes_including_halftime_and_bands_are_stable() {
             },
             band: bands[ti % bands.len()],
             res_tone: 0.48,
+            ..Default::default()
         };
         let mut energy = 0.0_f32;
         for i in 0..32000 {
             let s = (TAU * 220.0 * i as f32 / sr).sin() * 0.5;
-            let (l, r) = fx.process_sample(s, -s, &p, 120.0, Some(i as i64), &tel);
+            let (l, r) = fx.process_sample(s, -s, &p, 120.0, Some(i as i64), 0, &tel);
             assert!(l.is_finite() && r.is_finite(), "Shaper {target:?} non-finite at {i}");
             assert!(l.abs() < 4.0 && r.abs() < 4.0, "Shaper {target:?} blew up at {i}");
             energy += l.abs() + r.abs();
         }
         assert!(energy > 10.0, "Shaper {target:?} produced silent output");
+    }
+
+    // Verify all 8 performance slot presets & all 8 step FX types (0..=7)
+    for slot in 0..8u8 {
+        let (tc, vc, steps, td, vd, rr) = crate::dsp::post::shaper_slot_preset(slot);
+        let mut fx = ShaperFx::new(sr);
+        let p = ShaperParams {
+            rate: ShaperRate::Bar1,
+            target: ShaperTarget::Volume,
+            time_curve: tc,
+            curve: vc,
+            steps,
+            time_depth: td,
+            vol_depth: vd,
+            retrig_rate: rr,
+            active_slot: slot,
+            ..Default::default()
+        };
+        let mut energy = 0.0_f32;
+        for i in 0..44100 {
+            let s = (TAU * 220.0 * i as f32 / sr).sin() * 0.5;
+            let (l, r) = fx.process_sample(s, -s, &p, 120.0, Some(i as i64), 1, &tel);
+            assert!(l.is_finite() && r.is_finite(), "Slot {slot} non-finite at {i}");
+            assert!(l.abs() < 4.0 && r.abs() < 4.0, "Slot {slot} blew up at {i}");
+            energy += l.abs() + r.abs();
+        }
+        assert!(energy > 10.0, "Slot {slot} produced silent output");
     }
 }
 

@@ -737,7 +737,7 @@ impl DitherBackground {
                                 FxKind::Databend => 0.10 + (h.p4.max(h.p5).max(h.p6)) * 0.08 * mix,
                                 FxKind::ModSpace => 0.10 + h.p2 * 0.08 * mix,
                                 FxKind::Delay | FxKind::GrainDelay => 0.065 + h.p2 * 0.06 * mix,
-                                FxKind::Shaper => 0.035,
+                                FxKind::Shaper => 0.075 + (h.p1.max(h.p2)) * 0.07 * mix,
                             };
                             let (sd, dx, dy) = box_sd_outside(nx, ny, h.rect_norm, aspect);
                             if sd <= 0.0 || sd > reach {
@@ -895,7 +895,30 @@ impl DitherBackground {
                                     }
                                 }
                                 FxKind::Shaper => {
-                                    field += fall2 * mix * 0.12;
+                                    // Tempo-synced time-slice scanline & step-glitch border halo
+                                    let t_amt = h.p1.clamp(0.0, 1.0);
+                                    let v_amt = h.p2.clamp(0.0, 1.0);
+                                    let step_on = h.p3;
+                                    let sweep_u = ((nx - h.rect_norm[0])
+                                        / (h.rect_norm[2] - h.rect_norm[0]).max(0.01))
+                                    .clamp(0.0, 1.0);
+                                    let scan_d = (sweep_u - h.phase).abs().min(1.0 - (sweep_u - h.phase).abs());
+                                    let scan = (-scan_d * scan_d * 240.0).exp() * (0.35 + t_amt * 0.65);
+                                    let slice = if step_on > 0.1 {
+                                        let band = ((y as u32 + (t_now * 14.0) as u32) % 7) == 0;
+                                        if band { 0.48 * step_on } else { 0.18 * step_on }
+                                    } else {
+                                        0.0
+                                    };
+                                    let chop = self.fast_sin(sd * 56.0 - h.phase * TAU * 2.0)
+                                        * 0.18
+                                        * (t_amt.max(v_amt));
+                                    let energy = (scan * 0.48 + slice + chop) * fall * mix;
+                                    field += energy;
+                                    halo_tint = Some((
+                                        h.accent_rgb,
+                                        ((scan * 0.62 + slice * 0.72 + fall2 * 0.18) * mix).min(0.75),
+                                    ));
                                 }
                             }
                         }

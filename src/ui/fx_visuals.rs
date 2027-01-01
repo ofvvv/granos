@@ -3,7 +3,9 @@
 
 use crate::dsp::eq5::{eval_eq5_response_db, Eq5Params, EQ5_BAND_COUNT};
 use crate::dsp::post::{
-    eval_furnace_curve, DelayParams, GrainDelayParams, ModSpaceParams, ReverbParams,
+    eval_furnace_curve, shaper_slot_preset, DelayParams, GrainDelayParams, ModSpaceParams,
+    ReverbParams, ShaperParams, STEP_CRUSH, STEP_HALF, STEP_MUTE, STEP_PASS, STEP_RETRIG,
+    STEP_REV, STEP_SCRATCH, STEP_TAPE,
 };
 use crate::params::{FurnaceMode, ModMode, SyncDiv};
 use crate::ui::i18n::{anim_time, is_reduce_motion, tr_ctx};
@@ -607,71 +609,303 @@ pub fn draw_mod_space_visual(
     }
 }
 
-/// 6. Placeholder window for Shaper (awaiting future redesign).
-pub fn draw_shaper_placeholder(
+/// 6. Unified Time-Curve + 16-Step Multi-FX Sequencer + Dual Volume-Curve + 8-Slot Shaper Editor.
+/// Combines smooth continuous time-warp drawing, slot-based instant performance triggers,
+/// and per-step glitch sequencing in a single borderless Bayer 4x4 editor.
+#[allow(clippy::too_many_arguments)]
+pub fn draw_shaper_unified_editor(
     ui: &mut egui::Ui,
+    id: egui::Id,
+    p: &mut ShaperParams,
+    phase: f32,
+    mix: f32,
     accent: [f32; 3],
     palette: &ThemePalette,
-    size: egui::Vec2,
+    width: f32,
     scale: f32,
-) {
-    let (rect, resp) = ui.allocate_exact_size(size, Sense::hover());
-    if resp.hovered() {
-        set_hover_hint(
-            ui.ctx(),
-            "SHAPER",
-            tr_ctx(
-                ui.ctx(),
-                "Placeholder module — full redesign coming soon",
-                "Módulo provisional — rediseño completo próximamente",
-            ),
-        );
-    }
-    let painter = ui.painter_at(rect);
-    painter.rect_filled(rect, 3.0 * scale, palette.well_fill);
+) -> bool {
+    let mut changed = false;
+    let layer_key = id.with("sh_layer_vol");
+    let brush_key = id.with("sh_brush");
+    let mut edit_vol: bool = ui.data(|d| d.get_temp(layer_key).unwrap_or(false));
+    let mut brush: u8 = ui.data(|d| d.get_temp(brush_key).unwrap_or(STEP_RETRIG));
+    let m = mix.clamp(0.0, 1.0);
+    let safe_phase = if phase.is_finite() { phase.clamp(0.0, 0.9999) } else { 0.0 };
+    let cur_step = ((safe_phase * 16.0) as usize).min(15);
 
-    // Subtle Bayer checkerboard wash
-    let cell = (3.0 * scale).round().max(2.0);
-    let cols = ((rect.width() / cell).floor() as usize).max(2);
-    let rows = ((rect.height() / cell).floor() as usize).max(2);
-    let mut mesh = Mesh::default();
-    let c_dim = accent_color(accent, 30);
-    for r in 0..rows {
-        for c in 0..cols {
-            if ((r + c) & 1) == 0 && (r == 0 || r + 1 == rows || c == 0 || c + 1 == cols || ((r + c) % 4 == 0)) {
-                push_solid_quad(
-                    &mut mesh,
-                    Rect::from_min_size(
-                        egui::pos2(rect.min.x + c as f32 * cell, rect.min.y + r as f32 * cell),
-                        egui::vec2(cell, cell),
-                    ),
-                    c_dim,
+    let step_meta: [(u8, &str, [f32; 3]); 8] = [
+        (STEP_PASS, "OFF", [110.0, 120.0, 138.0]),
+        (STEP_HALF, "1/2", [82.0, 168.0, 248.0]),
+        (STEP_TAPE, "STP", [244.0, 134.0, 74.0]),
+        (STEP_REV, "REV", [176.0, 114.0, 248.0]),
+        (STEP_RETRIG, "RTG", [82.0, 212.0, 182.0]),
+        (STEP_SCRATCH, "SCR", [240.0, 198.0, 76.0]),
+        (STEP_CRUSH, "CRS", [238.0, 86.0, 126.0]),
+        (STEP_MUTE, "MUT", [148.0, 156.0, 174.0]),
+    ];
+
+    let slot_names: [&str; 8] = ["HALF", "STOP", "REV", "STUT", "SCRT", "GATE", "DUCK", "GLCH"];
+
+    ui.allocate_ui(egui::vec2(width, 110.0 * scale), |ui| {
+        ui.set_width(width);
+        ui.vertical(|ui| {
+            ui.spacing_mut().item_spacing.y = 0.0;
+
+            // Row 1: TIME/VOL layer toggles + 8 performance slot buttons (16*s)
+            ui.horizontal(|ui| {
+                ui.set_height(16.0 * scale);
+                ui.spacing_mut().item_spacing.x = 2.5 * scale;
+                for (lbl, is_vol) in [("TIME", false), ("VOL", true)] {
+                    let act = edit_vol == is_vol;
+                    let (r, resp) = ui.allocate_exact_size(egui::vec2(30.0 * scale, 15.0 * scale), Sense::click());
+                    if resp.hovered() {
+                        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                        set_hover_hint(
+                            ui.ctx(),
+                            if is_vol { "VOL CURVE" } else { "TIME CURVE" },
+                            if is_vol {
+                                tr_ctx(ui.ctx(), "Draw volume/gate envelope curve", "Dibuja la curva de volumen/gate")
+                            } else {
+                                tr_ctx(ui.ctx(), "Draw continuous playhead time-warp curve", "Dibuja la curva de tiempo continua")
+                            },
+                        );
+                    }
+                    if resp.clicked() {
+                        edit_vol = is_vol;
+                    }
+                    let t = ui.ctx().animate_bool_with_time(id.with(("ly", is_vol)), act, anim_time(ui.ctx(), 0.14));
+                    let col = if is_vol { [238.0, 168.0, 74.0] } else { accent };
+                    ui.painter().rect_filled(r, 2.0 * scale, lerp_color(palette.well_fill, accent_color(col, 238), t));
+                    ui.painter().text(r.center(), egui::Align2::CENTER_CENTER, lbl, font_micro(scale * 0.80), lerp_color(palette.text_secondary, Color32::WHITE, t));
+                }
+                ui.add_space(3.0 * scale);
+                let slot_w = ((width - 68.0 * scale - 7.0 * 2.0 * scale) / 8.0).max(24.0 * scale);
+                for (si, sname) in slot_names.iter().enumerate() {
+                    let act = p.active_slot as usize == si;
+                    let (r, resp) = ui.allocate_exact_size(egui::vec2(slot_w, 15.0 * scale), Sense::click());
+                    if resp.hovered() {
+                        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                        set_hover_hint(ui.ctx(), sname, tr_ctx(ui.ctx(), "Instant time/step performance slot preset", "Slot instantáneo de patrón tiempo/pasos"));
+                    }
+                    if resp.clicked() {
+                        let (tc, vc, st, td, vd, rr) = shaper_slot_preset(si as u8);
+                        p.time_curve = tc;
+                        p.curve = vc;
+                        p.steps = st;
+                        p.time_depth = td;
+                        p.vol_depth = vd;
+                        p.retrig_rate = rr;
+                        p.active_slot = si as u8;
+                        changed = true;
+                    }
+                    let t = ui.ctx().animate_bool_with_time(id.with(("sl", si)), act, anim_time(ui.ctx(), 0.13));
+                    let h = ui.ctx().animate_bool_with_time(id.with(("slh", si)), resp.hovered(), anim_time(ui.ctx(), 0.10));
+                    let bg = lerp_color(lerp_color(palette.well_fill, palette.bg_elevated, h), accent_color(accent, 230), t);
+                    ui.painter().rect_filled(r, 2.0 * scale, bg);
+                    ui.painter().text(r.center(), egui::Align2::CENTER_CENTER, *sname, font_micro(scale * 0.72), lerp_color(palette.text_muted, Color32::WHITE, t));
+                }
+            });
+            ui.add_space(4.0 * scale);
+
+            // Row 2: Dual-Curve Interactive Graph (50*s)
+            let g_sz = egui::vec2(width, 50.0 * scale);
+            let (rect, resp) = ui.allocate_exact_size(g_sz, Sense::click_and_drag());
+            let inner = rect.shrink2(egui::vec2(4.0 * scale, 4.0 * scale));
+            let right_down = ui.input(|i| i.pointer.secondary_down());
+            if resp.hovered() || resp.dragged() {
+                ui.ctx().set_cursor_icon(CursorIcon::Crosshair);
+                set_hover_hint(
+                    ui.ctx(),
+                    if edit_vol { "VOLUME SHAPER" } else { "TIME SHAPER" },
+                    tr_ctx(ui.ctx(), "Left-drag to draw curve, right-click to flatten point", "Arrastra para dibujar curva, clic derecho para aplanar"),
                 );
             }
-        }
-    }
-    if !mesh.indices.is_empty() {
-        painter.add(egui::Shape::mesh(mesh));
-    }
+            if resp.clicked() || resp.dragged() || (resp.hovered() && right_down) {
+                if let Some(pos) = resp.interact_pointer_pos().or_else(|| ui.input(|i| i.pointer.latest_pos())) {
+                    let u = ((pos.x - inner.min.x) / inner.width().max(1.0)).clamp(0.0, 0.999);
+                    let idx = (u * 16.0) as usize;
+                    let val = if right_down {
+                        1.0
+                    } else {
+                        ((inner.max.y - pos.y) / inner.height().max(1.0)).clamp(0.0, 1.0)
+                    };
+                    let target = if edit_vol { &mut p.curve } else { &mut p.time_curve };
+                    if (target[idx] - val).abs() > 0.004 {
+                        target[idx] = val;
+                        changed = true;
+                    }
+                }
+            }
 
-    painter.text(
-        egui::pos2(rect.center().x, rect.center().y - 10.0 * scale),
-        egui::Align2::CENTER_CENTER,
-        tr_ctx(ui.ctx(), "SHAPER · REDESIGN", "SHAPER · EN REDISEÑO"),
-        font_micro(scale * 1.1),
-        accent_color(accent, 235),
-    );
-    painter.text(
-        egui::pos2(rect.center().x, rect.center().y + 10.0 * scale),
-        egui::Align2::CENTER_CENTER,
-        tr_ctx(
-            ui.ctx(),
-            "Placeholder — DSP kept active",
-            "Provisional — DSP activo",
-        ),
-        font_micro(scale),
-        palette.text_muted,
-    );
+            let painter = ui.painter_at(rect);
+            painter.rect_filled(rect, 3.0 * scale, palette.well_fill);
+
+            // Subtle 4-beat vertical grid
+            for g in 1..4 {
+                let gx = inner.min.x + inner.width() * (g as f32 * 0.25);
+                painter.line_segment([egui::pos2(gx, inner.min.y), egui::pos2(gx, inner.max.y)], Stroke::new(scale.max(0.7), palette.border));
+            }
+
+            let col_time = accent_color(accent, (120.0 + m * 135.0) as u8);
+            let col_vol = accent_color([238.0, 168.0, 74.0], (120.0 + m * 135.0) as u8);
+            let active_arr = if edit_vol { &p.curve } else { &p.time_curve };
+            let ghost_arr = if edit_vol { &p.time_curve } else { &p.curve };
+            let active_col = if edit_vol { col_vol } else { col_time };
+            let ghost_col = if edit_vol {
+                accent_color(accent, 80)
+            } else {
+                accent_color([238.0, 168.0, 74.0], 80)
+            };
+
+            // Bayer 4x4 halftone fill under active curve scaled by Mix
+            let cell = (2.0 * scale).round().max(2.0);
+            let cols = ((inner.width() / cell).floor() as usize).max(4);
+            let mut mesh = Mesh::default();
+            let fill_col = Color32::from_rgba_unmultiplied(active_col.r(), active_col.g(), active_col.b(), (24.0 + m * 86.0) as u8);
+            for cc in 0..cols {
+                let u = cc as f32 / (cols - 1) as f32;
+                let fp = u * 15.0;
+                let i0 = (fp as usize).min(15);
+                let i1 = (i0 + 1).min(15);
+                let v = active_arr[i0] + (active_arr[i1] - active_arr[i0]) * (fp - i0 as f32);
+                let py = inner.max.y - v * inner.height();
+                let rows = ((inner.max.y - py) / cell).floor() as usize;
+                for rr in 0..rows {
+                    if (0.28 + 0.55 * m) > BAYER_4X4[((rr & 3) << 2) + (cc & 3)] {
+                        push_solid_quad(
+                            &mut mesh,
+                            Rect::from_min_size(egui::pos2(inner.min.x + cc as f32 * cell, py + rr as f32 * cell), egui::vec2(cell, cell)),
+                            fill_col,
+                        );
+                    }
+                }
+            }
+            if !mesh.indices.is_empty() {
+                painter.add(egui::Shape::mesh(mesh));
+            }
+
+            // Inactive guide curve
+            let mut g_pts = Vec::with_capacity(16);
+            for i in 0..16 {
+                let px = inner.min.x + (i as f32 / 15.0) * inner.width();
+                let py = inner.max.y - ghost_arr[i] * inner.height();
+                g_pts.push(egui::pos2(px, py));
+            }
+            painter.add(egui::Shape::line(g_pts, Stroke::new(1.1 * scale, ghost_col)));
+
+            // Active crisp curve + nodes
+            let mut a_pts = Vec::with_capacity(16);
+            for i in 0..16 {
+                let px = inner.min.x + (i as f32 / 15.0) * inner.width();
+                let py = inner.max.y - active_arr[i] * inner.height();
+                a_pts.push(egui::pos2(px, py));
+            }
+            painter.add(egui::Shape::line(a_pts.clone(), Stroke::new(1.9 * scale, active_col)));
+            for &pt in &a_pts {
+                painter.circle_filled(pt, 2.0 * scale, active_col);
+            }
+
+            // Live animated playhead + tracking dot
+            let ph_x = inner.min.x + safe_phase * inner.width();
+            painter.line_segment([egui::pos2(ph_x, inner.min.y), egui::pos2(ph_x, inner.max.y)], Stroke::new(1.4 * scale, palette.text_primary));
+            let fp = safe_phase * 15.0;
+            let li = (fp as usize).min(15);
+            let ri = (li + 1).min(15);
+            let lv = active_arr[li] + (active_arr[ri] - active_arr[li]) * (fp - li as f32);
+            let dot = egui::pos2(ph_x, inner.max.y - lv * inner.height());
+            paint_square_radial_dither(&painter, dot, 9.0 * scale, accent_color(accent, (80.0 + m * 100.0) as u8), scale);
+            painter.circle_filled(dot, 2.8 * scale, palette.text_primary);
+            ui.add_space(4.0 * scale);
+
+            // Row 3: 16-Step Multi-FX Brush Strip (15*s)
+            ui.horizontal(|ui| {
+                ui.set_height(15.0 * scale);
+                ui.spacing_mut().item_spacing.x = 2.0 * scale;
+                let bw = ((width - 9.0 * 2.0 * scale) / 10.0).max(24.0 * scale);
+                for &(code, lbl, bcol) in &step_meta {
+                    let act = brush == code;
+                    let (r, resp) = ui.allocate_exact_size(egui::vec2(bw, 14.0 * scale), Sense::click());
+                    if resp.clicked() {
+                        brush = code;
+                    }
+                    let t = ui.ctx().animate_bool_with_time(id.with(("br", code)), act, anim_time(ui.ctx(), 0.12));
+                    let fill = lerp_color(palette.well_fill, accent_color(bcol, 238), t);
+                    ui.painter().rect_filled(r, 2.0 * scale, fill);
+                    ui.painter().text(r.center(), egui::Align2::CENTER_CENTER, lbl, font_micro(scale * 0.72), lerp_color(accent_color(bcol, 220), Color32::WHITE, t));
+                }
+                // RND button
+                let (rr, rresp) = ui.allocate_exact_size(egui::vec2(bw, 14.0 * scale), Sense::click());
+                if rresp.clicked() {
+                    let seed = (ui.input(|i| i.time) * 1000.0) as u32;
+                    for si in 0..16 {
+                        let h = bayer_hash(si, seed as usize);
+                        p.steps[si] = if h > 0.62 {
+                            1 + ((bayer_hash(si + 31, seed as usize + 7) * 7.0) as u8).min(6)
+                        } else {
+                            STEP_PASS
+                        };
+                    }
+                    changed = true;
+                }
+                ui.painter().rect_filled(rr, 2.0 * scale, palette.well_fill);
+                ui.painter().text(rr.center(), egui::Align2::CENTER_CENTER, "RND", font_micro(scale * 0.72), palette.text_secondary);
+
+                // CLR button
+                let (cr, cresp) = ui.allocate_exact_size(egui::vec2(bw, 14.0 * scale), Sense::click());
+                if cresp.clicked() {
+                    p.steps = [STEP_PASS; 16];
+                    changed = true;
+                }
+                ui.painter().rect_filled(cr, 2.0 * scale, palette.well_fill);
+                ui.painter().text(cr.center(), egui::Align2::CENTER_CENTER, "CLR", font_micro(scale * 0.72), palette.text_muted);
+            });
+            ui.add_space(3.0 * scale);
+
+            // Row 4: 16 Interactive Step Sequencer Tiles (18*s)
+            let (seq_rect, seq_resp) = ui.allocate_exact_size(egui::vec2(width, 18.0 * scale), Sense::click_and_drag());
+            let tile_gap = 2.0 * scale;
+            let tile_w = (width - 15.0 * tile_gap) / 16.0;
+            let s_right = ui.input(|i| i.pointer.secondary_down());
+            if seq_resp.hovered() || seq_resp.dragged() {
+                set_hover_hint(ui.ctx(), "STEP SEQUENCER", tr_ctx(ui.ctx(), "Paint per-step Half, Tape, Reverse, Retrig, Scratch, Crush, or Mute", "Pinta pasos: 1/2, Tape, Reversa, Stutter, Scratch, Crush o Mute"));
+            }
+            if seq_resp.clicked() || seq_resp.dragged() || (seq_resp.hovered() && s_right) {
+                if let Some(pos) = seq_resp.interact_pointer_pos().or_else(|| ui.input(|i| i.pointer.latest_pos())) {
+                    let si = (((pos.x - seq_rect.min.x) / (tile_w + tile_gap)) as isize).clamp(0, 15) as usize;
+                    let next = if s_right { STEP_PASS } else { brush };
+                    if p.steps[si] != next {
+                        p.steps[si] = next;
+                        changed = true;
+                    }
+                }
+            }
+
+            let sp = ui.painter_at(seq_rect);
+            for si in 0..16 {
+                let code = p.steps[si];
+                let (_, lbl, scol) = step_meta.iter().find(|&&(c, _, _)| c == code).copied().unwrap_or(step_meta[0]);
+                let tx = seq_rect.min.x + si as f32 * (tile_w + tile_gap);
+                let trect = Rect::from_min_size(egui::pos2(tx, seq_rect.min.y), egui::vec2(tile_w, seq_rect.height()));
+                let is_now = si == cur_step && !is_reduce_motion(ui.ctx());
+                let active_t = ui.ctx().animate_bool_with_time(id.with(("st", si)), code != STEP_PASS, anim_time(ui.ctx(), 0.12));
+                let now_t = ui.ctx().animate_bool_with_time(id.with(("sn", si)), is_now, anim_time(ui.ctx(), 0.08));
+                let base_col = lerp_color(palette.well_fill, accent_color(scol, (150.0 + m * 100.0) as u8), active_t);
+                let final_col = lerp_color(base_col, palette.text_primary, now_t * if code != STEP_PASS { 0.35 } else { 0.18 });
+                sp.rect_filled(trect, 2.0 * scale, final_col);
+                if code != STEP_PASS {
+                    sp.text(trect.center(), egui::Align2::CENTER_CENTER, lbl, font_micro(scale * 0.62), Color32::WHITE);
+                } else if si % 4 == 0 {
+                    sp.rect_filled(Rect::from_center_size(trect.center(), egui::vec2(2.0 * scale, 2.0 * scale)), 0.0, palette.border_strong);
+                }
+            }
+        });
+    });
+
+    ui.data_mut(|d| {
+        d.insert_temp(layer_key, edit_vol);
+        d.insert_temp(brush_key, brush);
+    });
+    changed
 }
 
 /// Horizontal Delay / Grain Delay time slider (`1/32..1/1/Free`) with adjacent **`HZ`** toggle button.
@@ -1124,14 +1358,30 @@ pub fn ofv_fx_eq5_editor(
                 let np = node_pos(i, eq);
                 let active_b = eq.band_is_active(i);
                 let is_hi = drag_band == Some(i) || hovered_band == Some(i);
-                let r = (if is_hi { 4.4 } else { 3.3 }) * scale;
-                let col = if is_hi {
-                    palette.text_primary
-                } else if active_b {
-                    accent_color(accent, 255)
-                } else {
-                    palette.text_muted
-                };
+                let hi_t = ui.ctx().animate_bool_with_time(
+                    id.with(("eqn_h", i)),
+                    is_hi,
+                    anim_time(ui.ctx(), 0.12),
+                );
+                let r = (3.3 + hi_t * 1.3) * scale;
+                if hi_t > 0.04 {
+                    paint_square_radial_dither(
+                        &painter,
+                        np,
+                        (7.0 + hi_t * 5.0) * scale,
+                        accent_color(accent, (hi_t * 145.0) as u8),
+                        scale,
+                    );
+                }
+                let col = lerp_color(
+                    if active_b {
+                        accent_color(accent, 255)
+                    } else {
+                        palette.text_muted
+                    },
+                    palette.text_primary,
+                    hi_t,
+                );
                 painter.circle_filled(np, r, col);
                 painter.circle_stroke(np, r, Stroke::new(scale.max(0.8), palette.card_bg));
             }
