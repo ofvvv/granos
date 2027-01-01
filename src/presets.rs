@@ -178,6 +178,7 @@ fn slot(b: &RackBridge, kind: FxKind, mix: f32, params: FxSlotParams) -> FxSlotC
         enabled: true,
         mix: mix.clamp(0.0, 1.0),
         params,
+        eq: crate::dsp::eq5::Eq5Params::default(),
     }
 }
 
@@ -211,6 +212,8 @@ fn fx_delay(b: &RackBridge, mix: f32, sync: SyncDiv, fb: f32, pp: f32, damp: f32
             damp,
             wow,
             duck,
+            hz_mode: false,
+            rate_hz: 4.0,
         }),
     )
 }
@@ -229,6 +232,8 @@ fn fx_gdly(b: &RackBridge, mix: f32, sync: SyncDiv, size_ms: f32, pitch: f32, fb
             scatter: scat,
             reverse: rev,
             spread: 0.85,
+            hz_mode: false,
+            rate_hz: 4.0,
         }),
     )
 }
@@ -1127,7 +1132,9 @@ pub fn apply_full_preset(
 
     set_e(setter, &params.engine, preset.engine);
     set_f(setter, &params.engine_morph, preset.morph);
-    set_b(setter, &params.freeze, preset.freeze);
+    set_b(setter, &params.freeze, preset.engine == EngineMode::Cloud && preset.freeze);
+    set_b(setter, &params.quantic_freeze, preset.engine == EngineMode::Quantic && preset.freeze);
+    set_b(setter, &params.stretch_freeze, preset.engine == EngineMode::Stretch && preset.freeze);
     set_f(setter, &params.grain_mix, preset.grain_mix);
     set_f(setter, &params.post_mix, preset.post_mix);
     set_f(setter, &params.output_db, preset.output_db);
@@ -1153,6 +1160,8 @@ pub fn capture_full_snapshot(
         engine: params.engine.value(),
         engine_morph: params.engine_morph.value(),
         freeze: params.freeze.value(),
+        quantic_freeze: params.quantic_freeze.value(),
+        stretch_freeze: params.stretch_freeze.value(),
         grain_mix: params.grain_mix.value(),
         post_mix: params.post_mix.value(),
         output_db: params.output_db.value(),
@@ -1211,6 +1220,8 @@ pub fn apply_full_snapshot(
     set_e(setter, &params.engine, snap.engine);
     set_f(setter, &params.engine_morph, snap.engine_morph);
     set_b(setter, &params.freeze, snap.freeze);
+    set_b(setter, &params.quantic_freeze, snap.quantic_freeze);
+    set_b(setter, &params.stretch_freeze, snap.stretch_freeze);
     set_f(setter, &params.grain_mix, snap.grain_mix);
     set_f(setter, &params.post_mix, snap.post_mix);
     set_f(setter, &params.output_db, snap.output_db);

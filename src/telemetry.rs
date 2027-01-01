@@ -15,6 +15,15 @@ pub struct UiTelemetry {
     pub waveform_peaks: [AtomicF32; WAVEFORM_BARS],
     pub write_head_norm: AtomicF32,
 
+    /// Strictly independent per-engine waveform peak buffers & write heads.
+    pub cloud_waveform_peaks: [AtomicF32; WAVEFORM_BARS],
+    pub quantic_waveform_peaks: [AtomicF32; WAVEFORM_BARS],
+    pub cloud_write_head_norm: AtomicF32,
+    pub quantic_write_head_norm: AtomicF32,
+    pub cloud_frozen: AtomicBool,
+    pub quantic_frozen: AtomicBool,
+    pub stretch_frozen: AtomicBool,
+
     pub grain_pos: [AtomicF32; MAX_VIS_GRAINS],
     pub grain_amp: [AtomicF32; MAX_VIS_GRAINS],
     pub grain_pitch: [AtomicF32; MAX_VIS_GRAINS],
@@ -47,6 +56,10 @@ pub struct UiTelemetry {
     pub paint_col_phase: AtomicF32,
     pub furnace_in_level: AtomicF32,
     pub slot_levels: [AtomicF32; MAX_VIS_FX_SLOTS],
+    pub slot_pulse_seq: [AtomicU32; MAX_VIS_FX_SLOTS],
+    pub slot_pulse_amp: [AtomicF32; MAX_VIS_FX_SLOTS],
+    pub slot_delay_sec: [AtomicF32; MAX_VIS_FX_SLOTS],
+    pub slot_mod_phase: [AtomicF32; MAX_VIS_FX_SLOTS],
 
     pub latency_samples: AtomicU32,
     pub sample_rate: AtomicF32,
@@ -64,6 +77,14 @@ impl UiTelemetry {
         Self {
             waveform_peaks: std::array::from_fn(|_| AtomicF32::new(0.0)),
             write_head_norm: AtomicF32::new(0.0),
+
+            cloud_waveform_peaks: std::array::from_fn(|_| AtomicF32::new(0.0)),
+            quantic_waveform_peaks: std::array::from_fn(|_| AtomicF32::new(0.0)),
+            cloud_write_head_norm: AtomicF32::new(0.0),
+            quantic_write_head_norm: AtomicF32::new(0.0),
+            cloud_frozen: AtomicBool::new(false),
+            quantic_frozen: AtomicBool::new(false),
+            stretch_frozen: AtomicBool::new(false),
 
             grain_pos: std::array::from_fn(|_| AtomicF32::new(0.0)),
             grain_amp: std::array::from_fn(|_| AtomicF32::new(0.0)),
@@ -94,6 +115,10 @@ impl UiTelemetry {
             paint_col_phase: AtomicF32::new(0.0),
             furnace_in_level: AtomicF32::new(0.0),
             slot_levels: std::array::from_fn(|_| AtomicF32::new(0.0)),
+            slot_pulse_seq: std::array::from_fn(|_| AtomicU32::new(0)),
+            slot_pulse_amp: std::array::from_fn(|_| AtomicF32::new(0.0)),
+            slot_delay_sec: std::array::from_fn(|_| AtomicF32::new(0.25)),
+            slot_mod_phase: std::array::from_fn(|_| AtomicF32::new(0.0)),
 
             latency_samples: AtomicU32::new(0),
             sample_rate: AtomicF32::new(44100.0),
@@ -123,6 +148,57 @@ impl UiTelemetry {
         if idx < MAX_VIS_FX_SLOTS {
             let prev = self.slot_levels[idx].load(Ordering::Relaxed);
             self.slot_levels[idx].store(prev.max(v.clamp(0.0, 1.0)), Ordering::Relaxed);
+        }
+    }
+
+    #[inline]
+    pub fn trigger_slot_pulse(&self, idx: usize, amp: f32) {
+        if idx < MAX_VIS_FX_SLOTS {
+            self.slot_pulse_amp[idx].store(amp.clamp(0.0, 1.0), Ordering::Relaxed);
+            self.slot_pulse_seq[idx].fetch_add(1, Ordering::Release);
+        }
+    }
+
+    #[inline]
+    pub fn load_slot_pulse(&self, idx: usize) -> (u32, f32) {
+        if idx < MAX_VIS_FX_SLOTS {
+            let seq = self.slot_pulse_seq[idx].load(Ordering::Acquire);
+            let amp = self.slot_pulse_amp[idx].load(Ordering::Relaxed).clamp(0.0, 1.0);
+            (seq, amp)
+        } else {
+            (0, 0.0)
+        }
+    }
+
+    #[inline]
+    pub fn store_slot_delay_sec(&self, idx: usize, sec: f32) {
+        if idx < MAX_VIS_FX_SLOTS {
+            self.slot_delay_sec[idx].store(sec.clamp(0.01, 2.0), Ordering::Relaxed);
+        }
+    }
+
+    #[inline]
+    pub fn load_slot_delay_sec(&self, idx: usize) -> f32 {
+        if idx < MAX_VIS_FX_SLOTS {
+            self.slot_delay_sec[idx].load(Ordering::Relaxed).clamp(0.01, 2.0)
+        } else {
+            0.25
+        }
+    }
+
+    #[inline]
+    pub fn store_slot_mod_phase(&self, idx: usize, phase: f32) {
+        if idx < MAX_VIS_FX_SLOTS {
+            self.slot_mod_phase[idx].store(phase.rem_euclid(1.0), Ordering::Relaxed);
+        }
+    }
+
+    #[inline]
+    pub fn load_slot_mod_phase(&self, idx: usize) -> f32 {
+        if idx < MAX_VIS_FX_SLOTS {
+            self.slot_mod_phase[idx].load(Ordering::Relaxed).rem_euclid(1.0)
+        } else {
+            0.0
         }
     }
 }

@@ -2270,7 +2270,8 @@ pub fn ofv_aspect_resize_handles(
     palette: &ThemePalette,
     scale: f32,
 ) {
-    use crate::ui::editor::{BASE_HEIGHT, BASE_WIDTH};
+    use crate::ui::editor::BASE_WIDTH;
+    let base_h = window_state.base_height();
 
     let screen = ctx.screen_rect();
     let edge = 10.0 * scale;
@@ -2308,7 +2309,7 @@ pub fn ofv_aspect_resize_handles(
             }
             if b_resp.dragged() {
                 if let Some(pos) = b_resp.interact_pointer_pos() {
-                    window_state.request_scale((pos.y - screen.min.y) / BASE_HEIGHT);
+                    window_state.request_scale((pos.y - screen.min.y) / base_h);
                 }
             }
             if b_resp.drag_stopped() {
@@ -2326,7 +2327,7 @@ pub fn ofv_aspect_resize_handles(
             if c_resp.dragged() {
                 if let Some(pos) = c_resp.interact_pointer_pos() {
                     let sx = (pos.x - screen.min.x) / BASE_WIDTH;
-                    let sy = (pos.y - screen.min.y) / BASE_HEIGHT;
+                    let sy = (pos.y - screen.min.y) / base_h;
                     window_state.request_scale(0.5 * (sx + sy));
                 }
             }

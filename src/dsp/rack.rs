@@ -1,4 +1,5 @@
 use crate::dsp::databend::{DatabendFx, DatabendParams};
+use crate::dsp::eq5::{Eq5Fx, Eq5Params};
 use crate::dsp::post::{
     DelayFx, DelayParams, FurnaceFx, FurnaceParams, GrainDelayFx, GrainDelayParams, ModSpaceFx,
     ModSpaceParams, ReverbFx, ReverbParams, ShaperFx, ShaperParams,
@@ -45,15 +46,8 @@ impl FxKind {
     }
 
     pub fn default_mix(self) -> f32 {
-        match self {
-            FxKind::Databend => 0.78,
-            FxKind::Furnace => 0.62,
-            FxKind::Shaper => 1.0,
-            FxKind::Reverb => 0.34,
-            FxKind::Delay => 0.32,
-            FxKind::GrainDelay => 0.38,
-            FxKind::ModSpace => 0.45,
-        }
+        // Every FX card starts cleanly at 50% dry/wet by default.
+        0.50
     }
 
     pub fn accent_rgb(self) -> [f32; 3] {
@@ -101,6 +95,8 @@ pub struct FxSlotConfig {
     pub enabled: bool,
     pub mix: f32,
     pub params: FxSlotParams,
+    #[serde(default)]
+    pub eq: Eq5Params,
 }
 
 pub enum FxInstance {
@@ -169,6 +165,7 @@ pub enum RackCommand {
         enabled: bool,
         mix: f32,
         params: FxSlotParams,
+        eq: Eq5Params,
     },
     ReplaceAll {
         slots: Vec<(FxSlotConfig, FxInstance)>,
@@ -234,6 +231,7 @@ impl RackBridge {
             enabled,
             mix: kind.default_mix(),
             params: FxSlotParams::default_for(kind),
+            eq: Eq5Params::default(),
         };
         let dsp = FxInstance::new(kind, self.sample_rate());
         if let Ok(mut slots) = self.ui_slots.lock() {
@@ -284,6 +282,7 @@ impl RackBridge {
                 enabled: slot.enabled,
                 mix: slot.mix,
                 params: slot.params.clone(),
+                eq: slot.eq,
             });
         }
     }
@@ -335,7 +334,8 @@ impl RackBridge {
             while let Some(cmd) = q.pop_front() {
                 match cmd {
                     RackCommand::Add { config, dsp } => {
-                        engine.slots.push(ActiveSlot { config, dsp });
+                        let eq = Eq5Fx::new(self.sample_rate());
+                        engine.slots.push(ActiveSlot { config, dsp, eq });
                     }
                     RackCommand::Remove { id } => {
                         if let Some(idx) = engine.slots.iter().position(|s| s.config.id == id) {
@@ -356,11 +356,13 @@ impl RackBridge {
                         enabled,
                         mix,
                         params,
+                        eq,
                     } => {
                         if let Some(slot) = engine.slots.iter_mut().find(|s| s.config.id == id) {
                             slot.config.enabled = enabled;
                             slot.config.mix = mix.clamp(0.0, 1.0);
                             slot.config.params = params;
+                            slot.config.eq = eq;
                         }
                     }
                     RackCommand::ReplaceAll { slots } => {
@@ -370,9 +372,14 @@ impl RackBridge {
                                 g.push(s.dsp);
                             }
                         }
+                        let sr = self.sample_rate();
                         engine.slots = slots
                             .into_iter()
-                            .map(|(config, dsp)| ActiveSlot { config, dsp })
+                            .map(|(config, dsp)| ActiveSlot {
+                                config,
+                                dsp,
+                                eq: Eq5Fx::new(sr),
+                            })
                             .collect();
                     }
                 }
@@ -384,6 +391,7 @@ impl RackBridge {
 struct ActiveSlot {
     config: FxSlotConfig,
     dsp: FxInstance,
+    eq: Eq5Fx,
 }
 
 /// Real-time serial modular FX engine supporting unlimited user-ordered cards.
@@ -397,7 +405,8 @@ impl RackEngine {
             .into_iter()
             .map(|config| {
                 let dsp = FxInstance::new(config.kind, sample_rate);
-                ActiveSlot { config, dsp }
+                let eq = Eq5Fx::new(sample_rate);
+                ActiveSlot { config, dsp, eq }
             })
             .collect();
         Self { slots }
@@ -406,12 +415,14 @@ impl RackEngine {
     pub fn set_sample_rate(&mut self, sr: f32) {
         for slot in &mut self.slots {
             slot.dsp.set_sample_rate(sr);
+            slot.eq.set_sample_rate(sr);
         }
     }
 
     pub fn reset(&mut self) {
         for slot in &mut self.slots {
             slot.dsp.reset();
+            slot.eq.reset();
         }
     }
 
@@ -450,15 +461,18 @@ impl RackEngine {
                     fx.process_sample(l, r, p, bpm, pos_samples, telemetry)
                 }
                 (FxInstance::Reverb(fx), FxSlotParams::Reverb(p)) => fx.process_sample(l, r, p),
-                (FxInstance::Delay(fx), FxSlotParams::Delay(p)) => fx.process_sample(l, r, p, bpm),
+                (FxInstance::Delay(fx), FxSlotParams::Delay(p)) => {
+                    fx.process_sample(l, r, p, bpm, idx, telemetry)
+                }
                 (FxInstance::GrainDelay(fx), FxSlotParams::GrainDelay(p)) => {
-                    fx.process_sample(l, r, p, bpm)
+                    fx.process_sample(l, r, p, bpm, idx, telemetry)
                 }
                 (FxInstance::ModSpace(fx), FxSlotParams::ModSpace(p)) => {
-                    fx.process_sample(l, r, p)
+                    fx.process_sample(l, r, p, idx, telemetry)
                 }
                 _ => (l, r),
             };
+            let (wl, wr) = slot.eq.process_sample(wl, wr, &slot.config.eq);
             let dl = wl - l;
             let dr = wr - r;
             let act = (dl.abs().max(dr.abs()) * 2.5).clamp(0.0, 1.0);

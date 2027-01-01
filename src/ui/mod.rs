@@ -1,6 +1,7 @@
 pub mod dither_bg;
 pub mod drag_drop;
 pub mod editor;
+pub mod fx_visuals;
 pub mod i18n;
 pub mod preset_browser;
 pub mod rack_ui;
@@ -16,8 +17,10 @@ use crate::dsp::recorder::{CaptureRecorder, CaptureState};
 use crate::params::{EngineMode, OfvGrainParams};
 use crate::presets::{apply_full_preset, ALL_PRESETS};
 use crate::telemetry::UiTelemetry;
-use crate::ui::dither_bg::DitherBackground;
-use crate::ui::editor::{AspectWindowState, BASE_HEIGHT, BASE_WIDTH};
+use crate::ui::dither_bg::{DitherBackground, FxHaloSpec};
+use crate::ui::editor::{
+    AspectWindowState, BASE_HEIGHT_COMPACT, BASE_HEIGHT_EXPANDED, BASE_WIDTH,
+};
 use crate::ui::i18n::{anim_time, set_reduce_motion, set_ui_lang, tr, UiLang};
 use crate::ui::preset_browser::{draw_preset_browser_overlay, PresetBrowserState};
 use crate::ui::rack_ui::draw_fx_card_rack;
@@ -71,6 +74,8 @@ pub struct EditorState {
     pub cached_capture_gen: u64,
     pub drag_status: String,
     pub last_panel_rects: Vec<Rect>,
+    pub fx_halos: Vec<FxHaloSpec>,
+    pub last_pulse_seqs: std::collections::HashMap<u64, u32>,
 }
 
 impl Default for EditorState {
@@ -106,6 +111,8 @@ impl Default for EditorState {
             cached_capture_gen: 0,
             drag_status: String::new(),
             last_panel_rects: Vec::with_capacity(8),
+            fx_halos: Vec::with_capacity(8),
+            last_pulse_seqs: std::collections::HashMap::new(),
         }
     }
 }
@@ -211,9 +218,18 @@ pub fn draw_ui(
     let cloud_acc = accent_for_theme(UiTab::Cloud.accent_rgb(), is_dark);
     let quantic_acc = accent_for_theme(UiTab::Quantic.accent_rgb(), is_dark);
 
+    let has_fx_slots = !rack_bridge.snapshot_ui_slots().is_empty();
+    let picker_open = ctx.data(|d| {
+        d.get_temp::<bool>(egui::Id::new("ofv_fx_picker_open"))
+            .unwrap_or(false)
+    });
+    let want_expanded = has_fx_slots || picker_open;
+    window_state.set_rack_expanded(want_expanded);
+    let base_h = window_state.base_height();
+
     let full_rect = ctx.screen_rect();
     let s = (full_rect.width() / BASE_WIDTH)
-        .min(full_rect.height() / BASE_HEIGHT)
+        .min(full_rect.height() / base_h)
         .clamp(0.65, 2.2);
 
     let style_key = (
@@ -278,10 +294,11 @@ pub fn draw_ui(
     let lat_samples = telemetry.latency_samples.load(Ordering::Relaxed);
     let sr = telemetry.sample_rate.load(Ordering::Relaxed).max(8000.0);
     let lat_ms = lat_samples as f32 * 1000.0 / sr;
-    let is_frozen = params.freeze.value();
+    let freeze_param = params.freeze_param_for(active_engine);
+    let is_frozen = freeze_param.value();
     let is_recording = recorder.state() == CaptureState::Recording;
 
-    let stage_size = egui::vec2(BASE_WIDTH * s, BASE_HEIGHT * s);
+    let stage_size = egui::vec2(BASE_WIDTH * s, base_h * s);
     let stage_rect = Rect::from_center_size(full_rect.center(), stage_size);
     let margin = OUTER_MARGIN * s;
     let content_rect = stage_rect.shrink(margin);
@@ -308,10 +325,20 @@ pub fn draw_ui(
                 bass,
                 mid,
                 treble,
+                &state.fx_halos,
             );
 
-            // Exact feather-safe vertical budget inside 1076*s x 796*s:
-            // 30 + 10 + 128 + 10 + 114 + 14 + 26 + 10 + 288 + 12 + 100 + 10 + 34 = 796*s
+            // Exact feather-safe vertical budget inside BASE_WIDTH x base_h (compact 650 / expanded 936):
+            // 30 + 10 + 128 + 10 + 114 + 14 + 26 + 10 + rack_h (108 or 394) + 12 + 100 + 10 + 34
+            let fixed_h = (30.0 + 10.0 + 128.0 + 10.0 + 114.0 + 14.0 + 26.0 + 10.0 + 12.0 + 100.0 + 10.0 + 34.0) * s;
+            let target_rack_h = if want_expanded {
+                (BASE_HEIGHT_EXPANDED - BASE_HEIGHT_COMPACT + 108.0) * s
+            } else {
+                108.0 * s
+            };
+            let rack_h = (content_rect.height() - fixed_h)
+                .clamp(92.0 * s, target_rack_h.max(108.0 * s));
+
             let mut y = content_rect.min.y;
             let x = content_rect.min.x;
 
@@ -342,16 +369,19 @@ pub fn draw_ui(
             let rect_morph = Rect::from_min_size(egui::pos2(x, y), egui::vec2(cw, 26.0 * s));
             y += (26.0 + 10.0) * s;
 
-            let rect_rack = Rect::from_min_size(egui::pos2(x, y), egui::vec2(cw, 288.0 * s));
-            y += (288.0 + 12.0) * s;
+            let rect_rack = Rect::from_min_size(egui::pos2(x, y), egui::vec2(cw, rack_h));
+            y += rack_h + 12.0 * s;
 
+            // SWAPPED Master Strip: Output Meter LEFT, Master Mix & Output knobs RIGHT
             let master_gap = 12.0 * s;
-            let master_left_w = 248.0 * s;
-            let rect_master_knobs =
-                Rect::from_min_size(egui::pos2(x, y), egui::vec2(master_left_w, 100.0 * s));
+            let master_right_w = 248.0 * s;
             let rect_master_meter = Rect::from_min_size(
-                egui::pos2(x + master_left_w + master_gap, y),
-                egui::vec2(cw - master_left_w - master_gap, 100.0 * s),
+                egui::pos2(x, y),
+                egui::vec2(cw - master_right_w - master_gap, 100.0 * s),
+            );
+            let rect_master_knobs = Rect::from_min_size(
+                egui::pos2(x + (cw - master_right_w - master_gap) + master_gap, y),
+                egui::vec2(master_right_w, 100.0 * s),
             );
             y += (100.0 + 10.0) * s;
 
@@ -363,8 +393,8 @@ pub fn draw_ui(
                 rect_engine,
                 rect_morph,
                 rect_rack,
-                rect_master_knobs,
                 rect_master_meter,
+                rect_master_knobs,
                 rect_capture,
             ]);
 
@@ -806,7 +836,7 @@ pub fn draw_ui(
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.spacing_mut().item_spacing.x = 6.0 * s;
                     if ofv_freeze_button(ui, &mut state.dither_surface, is_frozen, accent, &palette, 20.0, s).clicked() {
-                        toggle_bool(setter, &params.freeze);
+                        toggle_bool(setter, freeze_param);
                     }
                     if active_engine == EngineMode::Stretch {
                         let cap_on = params.stretch_capture.value();
@@ -931,17 +961,24 @@ pub fn draw_ui(
                     .max_rect(rect_rack)
                     .layout(egui::Layout::top_down(egui::Align::LEFT)),
             );
-            draw_fx_card_rack(
+            let rack_report = draw_fx_card_rack(
                 &mut rack_ui,
+                full_rect,
                 rack_bridge,
                 &params.fx_rack_json,
                 telemetry,
                 &mut state.dither_surface,
+                &mut state.last_pulse_seqs,
                 rect_rack.height(),
                 post_accent,
                 &palette,
                 s,
             );
+            state.fx_halos = rack_report.halos;
+            for sp in rack_report.trigger_pulses {
+                state.dither_bg.spawn_card_border_ripple(sp, now);
+            }
+            window_state.set_rack_expanded(rack_report.want_expanded);
 
             // ===== 6. MASTER STRIP =====
             let p_mk = ui.painter_at(rect_master_knobs);
@@ -1390,14 +1427,23 @@ mod tests {
     fn aspect_window_state_defaults_to_125_and_locks_4_to_3() {
         assert_eq!(crate::ui::user_store::DEFAULT_UI_SCALE, 1.25);
         let ws = AspectWindowState::from_scale(1.25);
-        assert_eq!(ws.size(), (1400, 1050));
+        assert_eq!(ws.size(), (1400, 813));
         assert!((ws.current_scale() - 1.25).abs() < 1e-4);
+        assert!((ws.base_height() - BASE_HEIGHT_COMPACT).abs() < 1.0);
+
+        ws.set_rack_expanded(true);
+        assert!((ws.base_height() - BASE_HEIGHT_EXPANDED).abs() < 1.0);
+        ws.set_rack_expanded(false);
+        assert!((ws.base_height() - BASE_HEIGHT_COMPACT).abs() < 1.0);
 
         for target_s in [0.75_f32, 1.0, 1.25, 1.5] {
-            ws.request_scale(target_s);
-            let (w, h) = crate::ui::editor::size_for_scale(target_s);
-            let ratio = w as f32 / h as f32;
-            assert!((ratio - (4.0 / 3.0)).abs() < 0.01);
+            let (cw, ch) = crate::ui::editor::size_for_scale_and_height(target_s, BASE_HEIGHT_COMPACT);
+            let cratio = cw as f32 / ch as f32;
+            assert!((cratio - (BASE_WIDTH / BASE_HEIGHT_COMPACT)).abs() < 0.01);
+
+            let (ew, eh) = crate::ui::editor::size_for_scale_and_height(target_s, BASE_HEIGHT_EXPANDED);
+            let eratio = ew as f32 / eh as f32;
+            assert!((eratio - (BASE_WIDTH / BASE_HEIGHT_EXPANDED)).abs() < 0.01);
         }
     }
 
@@ -1417,14 +1463,40 @@ mod tests {
         state.initialized = true;
         state.last_hover_hint = Some(("Density".to_string(), "Grain spawn rate in Hz".to_string()));
 
+        // 1. Compact mode (0 FX cards) — verify zero panel overlap & swapped Master row
+        let out_cmp = render_size(
+            &ctx,
+            &setter,
+            &params,
+            &telemetry,
+            &recorder,
+            &rack_bridge,
+            &window_state,
+            &mut state,
+            1400.0,
+            813.0,
+            0.05,
+        );
+        assert!(ctx.tessellate(out_cmp.shapes, 1.0).len() >= 3);
+        let crects = &state.last_panel_rects;
+        assert_eq!(crects.len(), 8);
+        // Output Meter (index 5) must be strictly LEFT of Master Mix & Output (index 6)
+        assert!(crects[5].max.x <= crects[6].min.x);
+        for i in 0..crects.len() {
+            for j in (i + 1)..crects.len() {
+                assert!(!crects[i].intersects(crects[j]));
+            }
+        }
+
+        // 2. Expanded mode (all 7 FX cards + inside visuals + EQ5 + halos + swapped Master)
         for kind in FxKind::ALL {
             rack_bridge.add_slot(kind, true);
         }
 
         for (idx, (w, h, dark)) in [
-            (840.0, 630.0, true),
-            (1400.0, 1050.0, true),
-            (1680.0, 1260.0, false),
+            (840.0, 702.0, true),
+            (1400.0, 1170.0, true),
+            (1680.0, 1404.0, false),
         ]
         .into_iter()
         .enumerate()
@@ -1455,6 +1527,7 @@ mod tests {
                 assert!(ctx.tessellate(out.shapes, 1.0).len() >= 3);
 
                 let rects = &state.last_panel_rects;
+                assert!(rects[5].max.x <= rects[6].min.x);
                 for i in 0..rects.len() {
                     for j in (i + 1)..rects.len() {
                         assert!(!rects[i].intersects(rects[j]));
@@ -1462,6 +1535,7 @@ mod tests {
                 }
             }
         }
+        assert_eq!(state.fx_halos.len(), 7);
 
         state.preset_browser.open = true;
         let out_pb = render_size(
@@ -1474,7 +1548,7 @@ mod tests {
             &window_state,
             &mut state,
             1400.0,
-            1050.0,
+            1170.0,
             0.5,
         );
         assert!(ctx.tessellate(out_pb.shapes, 1.0).len() >= 4);
@@ -1498,7 +1572,7 @@ mod tests {
             &window_state,
             &mut state,
             1400.0,
-            1050.0,
+            1170.0,
             0.6,
         );
         assert!(ctx2.tessellate(out2.shapes, 1.0).len() >= 3);
@@ -1604,7 +1678,7 @@ mod tests {
             let input = egui::RawInput {
                 screen_rect: Some(Rect::from_min_size(
                     egui::pos2(0.0, 0.0),
-                    egui::vec2(1400.0, 1050.0),
+                    egui::vec2(1400.0, 1170.0),
                 )),
                 time: Some(time),
                 events,
@@ -1632,15 +1706,14 @@ mod tests {
         let s = 1.25_f32;
         let rack_rect = state.last_panel_rects[4];
         // Exact grip center of card 0 inside rack:
-        // outer_rect.min.x = rack_rect.min.x, inner_rect.min = (+14*s, rack_rect.min.y + 24*s + 12*s)
         // LED (10*s) + item_spacing (5*s) + half grip (9*s) = 24*s from inner_rect.min.x
         let grip_pos = egui::pos2(
             rack_rect.min.x + (14.0 + 10.0 + 5.0 + 9.0) * s,
             rack_rect.min.y + (24.0 + 12.0 + 9.0) * s,
         );
-        // Drop well past card 1's center (card 0 width = 276*s, gap = 12*s, card 1 width = 228*s)
+        // Drop well past card 1's center (card 0 width = 282*s, gap = 14*s, card 1 width = 248*s)
         let drop_pos = egui::pos2(
-            rack_rect.min.x + (276.0 + 12.0 + 180.0) * s,
+            rack_rect.min.x + (282.0 + 14.0 + 190.0) * s,
             grip_pos.y,
         );
 

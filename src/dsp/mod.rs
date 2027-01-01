@@ -1,6 +1,7 @@
 pub mod buffer;
 pub mod cloud;
 pub mod databend;
+pub mod eq5;
 pub mod post;
 pub mod quantic;
 pub mod rack;

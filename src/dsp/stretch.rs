@@ -38,7 +38,7 @@ impl StretchParamsSnapshot {
             gate: p.stretch_gate.value(),
             tilt: p.stretch_tilt.value(),
             width: p.stretch_width.value(),
-            freeze: p.freeze.value(),
+            freeze: p.stretch_freeze.value(),
             capture: p.stretch_capture.value(),
         }
     }

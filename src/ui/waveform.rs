@@ -86,12 +86,17 @@ impl WaveformVisual {
             let a1 = telemetry.spectrum_bins[i1].load(Ordering::Relaxed);
             (a0 + (a1 - a0) * frac).clamp(0.02, 1.0)
         } else {
+            let peaks = if tab == UiTab::Quantic {
+                &telemetry.quantic_waveform_peaks
+            } else {
+                &telemetry.cloud_waveform_peaks
+            };
             let f = u.clamp(0.0, 0.9999) * (WAVEFORM_BARS - 1) as f32;
             let i0 = (f as usize).min(WAVEFORM_BARS - 1);
             let i1 = (i0 + 1).min(WAVEFORM_BARS - 1);
             let frac = f - i0 as f32;
-            let a0 = telemetry.waveform_peaks[i0].load(Ordering::Relaxed);
-            let a1 = telemetry.waveform_peaks[i1].load(Ordering::Relaxed);
+            let a0 = peaks[i0].load(Ordering::Relaxed);
+            let a1 = peaks[i1].load(Ordering::Relaxed);
             (a0 + (a1 - a0) * frac).clamp(0.015, 1.0)
         }
     }
@@ -186,10 +191,17 @@ impl WaveformVisual {
             .unwrap_or(-2.0);
         let is_hovering = hover_u >= 0.0;
 
-        let head_norm = telemetry
-            .write_head_norm
-            .load(Ordering::Relaxed)
-            .clamp(0.0, 1.0);
+        let head_norm = if tab == UiTab::Quantic {
+            telemetry
+                .quantic_write_head_norm
+                .load(Ordering::Relaxed)
+                .clamp(0.0, 1.0)
+        } else {
+            telemetry
+                .cloud_write_head_norm
+                .load(Ordering::Relaxed)
+                .clamp(0.0, 1.0)
+        };
         let q_pos = telemetry
             .quantic_playhead_norm
             .load(Ordering::Relaxed)

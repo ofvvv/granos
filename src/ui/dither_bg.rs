@@ -1,3 +1,4 @@
+use crate::dsp::rack::FxKind;
 use crate::ui::theme::ThemePalette;
 use nih_plug_egui::egui::{self, Color32, ColorImage, Rect, TextureHandle, TextureOptions};
 use std::f32::consts::TAU;
@@ -80,6 +81,81 @@ struct WaterRipple {
     power: f32,
 }
 
+/// Outside-border expanding water-drop ripple emitted exclusively from a Delay or Grain Delay card.
+#[derive(Clone, Copy)]
+struct CardBorderRipple {
+    rect_norm: [f32; 4], // [x0, y0, x1, y1]
+    accent_rgb: [f32; 3],
+    born_at: f64,
+    life_s: f64,
+    max_dist: f32,
+    power: f32,
+    is_granular: bool,
+    scatter: f32,
+    pingpong: f32,
+    seed: f32,
+}
+
+/// Snapshot passed from `rack_ui` into `DitherBackground` each frame so every active FX card
+/// transforms the procedural Bayer 4x4 background strictly outside its frame.
+#[derive(Clone, Copy, Debug)]
+pub struct FxHaloSpec {
+    pub slot_id: u64,
+    pub kind: FxKind,
+    pub rect_norm: [f32; 4], // [x0, y0, x1, y1] in 0..1 of full_rect
+    pub accent_rgb: [f32; 3],
+    pub mix: f32,
+    pub p1: f32,
+    pub p2: f32,
+    pub p3: f32,
+    pub p4: f32,
+    pub p5: f32,
+    pub p6: f32,
+    pub p7: f32,
+    pub phase: f32,
+}
+
+/// Parameters to spawn an audio-synced water-drop ripple from a card's rectangular border.
+#[derive(Clone, Copy, Debug)]
+pub struct CardRippleSpawn {
+    pub rect_norm: [f32; 4],
+    pub accent_rgb: [f32; 3],
+    pub power: f32,
+    pub is_granular: bool,
+    pub scatter: f32,
+    pub feedback: f32,
+    pub pingpong: f32,
+    pub seed: f32,
+}
+
+/// Signed distance from point `(nx, ny)` to axis-aligned box `[x0, y0, x1, y1]`
+/// corrected for screen `aspect`. Strictly `> 0` outside the card border.
+#[inline]
+fn box_sd_outside(nx: f32, ny: f32, r: [f32; 4], aspect: f32) -> (f32, f32, f32) {
+    let cx = 0.5 * (r[0] + r[2]);
+    let cy = 0.5 * (r[1] + r[3]);
+    let hx = 0.5 * (r[2] - r[0]).max(0.001) * aspect;
+    let hy = 0.5 * (r[3] - r[1]).max(0.001);
+    let dx = (nx - cx) * aspect;
+    let dy = ny - cy;
+    let qx = dx.abs() - hx;
+    let qy = dy.abs() - hy;
+    let ox = qx.max(0.0);
+    let oy = qy.max(0.0);
+    let out_dist = (ox * ox + oy * oy).sqrt();
+    let in_dist = qx.max(qy).min(0.0);
+    (out_dist + in_dist, dx, dy)
+}
+
+#[inline]
+fn hash_u32(mut x: u32) -> f32 {
+    x = x.wrapping_mul(0x27D4_EB2D);
+    x ^= x >> 15;
+    x = x.wrapping_mul(0x85EB_CA6B);
+    x ^= x >> 13;
+    (x & 0x00FF_FFFF) as f32 / 16_777_215.0
+}
+
 #[inline]
 fn lerp_rgb(a: [f32; 3], b: [f32; 3], t: f32) -> [f32; 3] {
     let t = t.clamp(0.0, 1.0);
@@ -115,8 +191,9 @@ pub struct DitherBackground {
     prev_bass: f32,
     last_auto_ripple: f64,
     ripples: Vec<WaterRipple>,
+    card_ripples: Vec<CardBorderRipple>,
     rng_state: u32,
-    last_static_key: (u32, bool, [u8; 3], bool),
+    last_static_key: (u32, bool, [u8; 3], bool, usize),
 }
 
 impl Default for DitherBackground {
@@ -148,9 +225,31 @@ impl DitherBackground {
             prev_bass: 0.0,
             last_auto_ripple: -10.0,
             ripples: Vec::with_capacity(10),
+            card_ripples: Vec::with_capacity(16),
             rng_state: 0x1F2E_3D4C,
-            last_static_key: (0, false, [0, 0, 0], false),
+            last_static_key: (0, false, [0, 0, 0], false, 0),
         }
+    }
+
+    /// Emit a Delay / Grain Delay water-drop ripple radiating exclusively from the card border.
+    pub fn spawn_card_border_ripple(&mut self, spawn: CardRippleSpawn, now: f64) {
+        if self.card_ripples.len() >= 16 {
+            self.card_ripples.remove(0);
+        }
+        let life_s = (0.85 + spawn.feedback.clamp(0.0, 1.0) * 0.85) as f64;
+        let max_dist = 0.14 + spawn.feedback.clamp(0.0, 1.0) * 0.16;
+        self.card_ripples.push(CardBorderRipple {
+            rect_norm: spawn.rect_norm,
+            accent_rgb: spawn.accent_rgb,
+            born_at: now,
+            life_s,
+            max_dist,
+            power: spawn.power.clamp(0.15, 1.0),
+            is_granular: spawn.is_granular,
+            scatter: spawn.scatter.clamp(0.0, 1.0),
+            pingpong: spawn.pingpong.clamp(0.0, 1.0),
+            seed: spawn.seed,
+        });
     }
 
     /// Force texture recreation on the next frame (fixes blank/black texture after close/reopen).
@@ -316,11 +415,13 @@ impl DitherBackground {
         bass: f32,
         mid: f32,
         treble: f32,
+        fx_halos: &[FxHaloSpec],
     ) {
         let now = ctx.input(|i| i.time);
 
         if reduce_motion {
             self.ripples.clear();
+            self.card_ripples.clear();
             self.morph_blend = 1.0;
             let static_key = (
                 self.last_seed,
@@ -331,6 +432,7 @@ impl DitherBackground {
                     engine_accent[2].round() as u8,
                 ],
                 is_recording,
+                fx_halos.len(),
             );
             let should_update = self.texture.is_none() || static_key != self.last_static_key;
             if !should_update {
@@ -349,7 +451,7 @@ impl DitherBackground {
             self.smooth_mid = 0.0;
             self.smooth_treble = 0.0;
         } else {
-            self.last_static_key = (0, false, [0, 0, 0], false);
+            self.last_static_key = (0, false, [0, 0, 0], false, 0);
         }
 
         // Reliable interactive water ripple on click anywhere
@@ -386,11 +488,17 @@ impl DitherBackground {
         }
         self.prev_bass = bass_clamped;
 
+        let has_active_halos = fx_halos.iter().any(|h| h.mix > 0.01);
         let min_dt = if reduce_motion {
             0.0
         } else if is_modal_open {
             0.11
-        } else if !self.ripples.is_empty() || self.morph_blend < 1.0 || bass_clamped > 0.015 {
+        } else if !self.ripples.is_empty()
+            || !self.card_ripples.is_empty()
+            || self.morph_blend < 1.0
+            || bass_clamped > 0.015
+            || has_active_halos
+        {
             0.042
         } else {
             0.080
@@ -403,6 +511,7 @@ impl DitherBackground {
         if should_update {
             self.last_time = now;
             self.ripples.retain(|r| (now - r.born_at) < r.life_s);
+            self.card_ripples.retain(|r| (now - r.born_at) < r.life_s);
 
             if !reduce_motion {
                 self.smooth_bass = self.smooth_bass * 0.70 + bass_clamped * 0.30;
@@ -448,11 +557,34 @@ impl DitherBackground {
                 0.22 + self.smooth_bass * 0.12
             };
 
-            let aspect = BG_W as f32 / BG_H as f32;
+            let aspect = (rect.width() / rect.height().max(1.0)).clamp(0.8, 2.5);
             let amp = 0.24 + self.smooth_bass * 0.26 + self.smooth_mid * 0.12;
             let blend = self.morph_blend;
             let cur_g = self.target_genome;
             let old_g = self.prev_genome;
+
+            let prepared_cards: Vec<([f32; 4], [f32; 3], f32, f32, f32, bool, f32, f32, f32)> = self
+                .card_ripples
+                .iter()
+                .map(|cr| {
+                    let age = ((now - cr.born_at) / cr.life_s) as f32;
+                    let radius = age * cr.max_dist;
+                    let decay = (1.0 - age).max(0.0).powf(1.25);
+                    (
+                        cr.rect_norm,
+                        cr.accent_rgb,
+                        radius,
+                        decay,
+                        cr.power,
+                        cr.is_granular,
+                        cr.scatter,
+                        cr.pingpong,
+                        cr.seed,
+                    )
+                })
+                .collect();
+            let has_card_ripples = !prepared_cards.is_empty();
+            let t_now = now as f32;
 
             let prepared: Vec<(f32, f32, f32, f32, f32, u8, f32, f32, f32, f32, f32)> = self
                 .ripples
@@ -587,9 +719,247 @@ impl DitherBackground {
                         v = vo * (1.0 - blend) + v * blend;
                     }
 
-                    let field = 0.38 + v * amp + ripple_off;
-                    if field > threshold + 0.42 {
-                        self.pixels[row_off + x] = if is_morph_row {
+                    let mut field = 0.38 + v * amp + ripple_off;
+                    let mut halo_tint: Option<([f32; 3], f32)> = None;
+                    let mut ca_shift = 0.0_f32;
+                    let mut dropout_hit = false;
+
+                    // Per-FX outside-border background modulation (scaled strictly by card mix)
+                    if has_active_halos {
+                        for h in fx_halos {
+                            let mix = h.mix.clamp(0.0, 1.0);
+                            if mix <= 0.01 {
+                                continue;
+                            }
+                            let reach = match h.kind {
+                                FxKind::Furnace => 0.11 + h.p1 * 0.09 * mix,
+                                FxKind::Reverb => 0.13 + h.p1 * 0.11 * mix,
+                                FxKind::Databend => 0.10 + (h.p4.max(h.p5).max(h.p6)) * 0.08 * mix,
+                                FxKind::ModSpace => 0.10 + h.p2 * 0.08 * mix,
+                                FxKind::Delay | FxKind::GrainDelay => 0.065 + h.p2 * 0.06 * mix,
+                                FxKind::Shaper => 0.035,
+                            };
+                            let (sd, dx, dy) = box_sd_outside(nx, ny, h.rect_norm, aspect);
+                            if sd <= 0.0 || sd > reach {
+                                continue;
+                            }
+                            let fall = (1.0 - sd / reach.max(0.001)).max(0.0);
+                            let fall2 = fall * fall;
+
+                            match h.kind {
+                                FxKind::Furnace => {
+                                    // Heat-distortion warp + 3-tap blur + RGB chromatic aberration halo
+                                    let drive = h.p1.clamp(0.0, 1.0);
+                                    let bias = h.p2.clamp(-1.0, 1.0);
+                                    let str_k = mix * (0.28 + drive * 0.72) * fall2;
+                                    let warp = self.fast_sin(ny * 44.0 + t_now * 6.5 + bias * 3.0)
+                                        * 0.022
+                                        * str_k;
+                                    let b0 = self.eval_genome(
+                                        &cur_g,
+                                        sx + warp,
+                                        sy - warp * 0.6,
+                                        self.phase,
+                                        self.smooth_bass,
+                                        self.smooth_mid,
+                                    );
+                                    let b1 = self.eval_genome(
+                                        &cur_g,
+                                        sx + 0.014 * fall,
+                                        sy + 0.011 * fall,
+                                        self.phase,
+                                        self.smooth_bass,
+                                        self.smooth_mid,
+                                    );
+                                    field = field * (1.0 - str_k * 0.65)
+                                        + (0.44 + (b0 + b1) * 0.5 * amp + 0.24 * drive * fall)
+                                            * (str_k * 0.65);
+                                    ca_shift = ca_shift.max(str_k * (0.55 + drive * 0.85));
+                                    halo_tint = Some((h.accent_rgb, (str_k * 0.78).min(0.82)));
+                                }
+                                FxKind::Databend => {
+                                    // Progressive information loss / corruption around the card frame
+                                    let paint_a = h.p1;
+                                    let tel_a = h.p2;
+                                    let loss_a = h.p3;
+                                    let dec_a = h.p4;
+                                    let crush_a = h.p5;
+                                    let rot_a = h.p6;
+                                    let block = 1usize + ((crush_a * mix * 6.0) as usize);
+                                    let qx = ((x / block) * block) as f32 * inv_w;
+                                    let qy = if dec_a > 0.08 {
+                                        let row_b = 1usize + ((dec_a * mix * 4.0) as usize);
+                                        ((y / row_b) * row_b) as f32 * inv_h
+                                    } else {
+                                        ny
+                                    };
+                                    let corrupted = self.eval_genome(
+                                        &cur_g,
+                                        qx,
+                                        qy,
+                                        self.phase,
+                                        self.smooth_bass,
+                                        self.smooth_mid,
+                                    );
+                                    let c_amt = mix * fall;
+                                    field = field * (1.0 - c_amt * 0.55)
+                                        + (0.38 + corrupted * amp * 1.15) * (c_amt * 0.55);
+
+                                    // Missing-data dropout holes & cassette scanline skips
+                                    let frame_tick = (t_now * 7.5) as u32;
+                                    let cell_id = ((x / block.max(2)) as u32)
+                                        .wrapping_mul(73856093)
+                                        ^ ((y / 2) as u32).wrapping_mul(19349663)
+                                        ^ frame_tick;
+                                    let rnd = hash_u32(cell_id);
+                                    let drop_prob = (loss_a * 0.42 + rot_a * 0.36 + tel_a * 0.16)
+                                        * mix
+                                        * fall;
+                                    let scan_skip = rot_a > 0.08
+                                        && ((y as u32).wrapping_add(frame_tick * 5) % 11 == 0)
+                                        && rnd < (rot_a * mix * fall * 0.9);
+                                    if rnd < drop_prob || scan_skip {
+                                        dropout_hit = true;
+                                    } else if paint_a > 0.12 {
+                                        let sweep = ((nx - h.rect_norm[0])
+                                            / (h.rect_norm[2] - h.rect_norm[0]).max(0.01)
+                                            - h.phase)
+                                            .abs();
+                                        if sweep < 0.08 {
+                                            field += 0.28 * paint_a * mix * fall;
+                                            halo_tint = Some((h.accent_rgb, (0.55 * mix * fall).min(0.7)));
+                                        }
+                                    }
+                                    if halo_tint.is_none() && (tel_a + crush_a) > 0.15 {
+                                        halo_tint = Some((h.accent_rgb, (0.32 * mix * fall2).min(0.5)));
+                                    }
+                                }
+                                FxKind::Reverb => {
+                                    // Soft 4-tap diffuse blur + 3 stepped "mini-delay" ghost echo outlines
+                                    let size = h.p1.clamp(0.1, 1.0);
+                                    let decay = h.p2.clamp(0.1, 1.0);
+                                    let damp = h.p3.clamp(0.0, 1.0);
+                                    let shim = h.p4.clamp(0.0, 1.0);
+                                    let pre = h.p5.clamp(0.0, 1.0);
+                                    let eps = 0.010 + damp * 0.016;
+                                    let blur_v = 0.25
+                                        * (self.eval_genome(&cur_g, sx + eps, sy, self.phase, self.smooth_bass, self.smooth_mid)
+                                            + self.eval_genome(&cur_g, sx - eps, sy, self.phase, self.smooth_bass, self.smooth_mid)
+                                            + self.eval_genome(&cur_g, sx, sy + eps, self.phase, self.smooth_bass, self.smooth_mid)
+                                            + self.eval_genome(&cur_g, sx, sy - eps, self.phase, self.smooth_bass, self.smooth_mid));
+                                    let blur_k = mix * fall * (0.35 + decay * 0.45);
+                                    field = field * (1.0 - blur_k) + (0.38 + blur_v * amp) * blur_k;
+
+                                    let mut echo = 0.0_f32;
+                                    for ring in 0..3 {
+                                        let r_pos = (0.018 + pre * 0.030)
+                                            + ring as f32 * (0.022 + size * 0.024);
+                                        let rd = (sd - r_pos).abs();
+                                        let w = (-rd * rd * 1400.0).exp()
+                                            * (0.72 - ring as f32 * 0.20)
+                                            * decay;
+                                        echo += w;
+                                    }
+                                    let shim_spark = shim
+                                        * self.fast_sin(dx * 55.0 + dy * 48.0 - t_now * 4.0)
+                                            .max(0.0)
+                                        * fall2
+                                        * 0.22;
+                                    let add = (echo * 0.42 + shim_spark) * mix;
+                                    field += add;
+                                    halo_tint = Some((
+                                        h.accent_rgb,
+                                        ((echo * 0.55 + fall2 * 0.25 * decay) * mix).min(0.68),
+                                    ));
+                                }
+                                FxKind::ModSpace => {
+                                    // Stereo orbital phase-wave interference halo
+                                    let depth = h.p2.clamp(0.0, 1.0);
+                                    let fdbk = h.p3.clamp(0.0, 1.0);
+                                    let width = h.p4.clamp(0.0, 2.0);
+                                    let ph = h.phase * TAU;
+                                    let side_sign = if dx >= 0.0 { 1.0 } else { -1.0 };
+                                    let ang = dy.atan2(dx);
+                                    let w1 = self.fast_sin(sd * (48.0 + fdbk * 34.0) - ph * side_sign);
+                                    let w2 = self.fast_cos(ang * (2.0 + width * 2.0) + ph);
+                                    let wave = (w1 * 0.65 + w2 * 0.35) * (0.28 + depth * 0.52) * fall * mix;
+                                    field += wave;
+                                    halo_tint = Some((h.accent_rgb, (wave.abs() * 1.15 + fall2 * 0.16 * mix).min(0.65)));
+                                }
+                                FxKind::Delay | FxKind::GrainDelay => {
+                                    // Subtle glowing edge priming around Delay / Grain Delay frame
+                                    let glow = fall2 * fall * mix * 0.24;
+                                    field += glow;
+                                    if glow > 0.04 {
+                                        halo_tint = Some((h.accent_rgb, (glow * 1.6).min(0.45)));
+                                    }
+                                }
+                                FxKind::Shaper => {
+                                    field += fall2 * mix * 0.12;
+                                }
+                            }
+                        }
+                    }
+
+                    // Water-drop border ripples triggered strictly by Delay / Grain Delay hits
+                    if has_card_ripples {
+                        for &(rn, cr_rgb, radius, decay, power, is_gran, scatter, pp, seed) in
+                            &prepared_cards
+                        {
+                            let (sd, dx, dy) = box_sd_outside(nx, ny, rn, aspect);
+                            if sd <= 0.0 {
+                                continue;
+                            }
+                            let mut eff_sd = sd;
+                            if is_gran && scatter > 0.05 {
+                                let ang = dy.atan2(dx);
+                                let grain_n = self.fast_sin(ang * 14.0 + seed * 13.0) * 0.014 * scatter;
+                                eff_sd += grain_n;
+                            }
+                            let delta = eff_sd - radius;
+                            if delta > 0.075 || delta < -0.095 {
+                                continue;
+                            }
+                            let env = (-delta * delta * 520.0).exp() * decay;
+                            let side_bias = if dx >= 0.0 {
+                                1.0 + pp * 0.25 * self.fast_sin(seed * 9.0)
+                            } else {
+                                1.0 - pp * 0.25 * self.fast_sin(seed * 9.0)
+                            };
+                            let wave = self.fast_sin(delta * if is_gran { 74.0 } else { 58.0 }) * env * power * side_bias;
+                            if is_gran && scatter > 0.18 {
+                                let fleck = hash_u32(
+                                    (x as u32).wrapping_mul(374761393)
+                                        ^ (y as u32).wrapping_mul(668265263)
+                                        ^ ((seed * 999.0) as u32),
+                                );
+                                if fleck < 0.22 * scatter {
+                                    continue;
+                                }
+                            }
+                            field += wave * 0.72;
+                            if env > 0.12 {
+                                halo_tint = Some((cr_rgb, (env * power * 0.78).min(0.85)));
+                            }
+                        }
+                    }
+
+                    let mut out_col = if dropout_hit {
+                        // Carved "missing information" void pixels for Databend corruption halo
+                        if ((x + y) & 3) == 0 {
+                            col_mid
+                        } else {
+                            col_base
+                        }
+                    } else if field > threshold + 0.42 {
+                        if let Some((h_rgb, h_amt)) = halo_tint {
+                            let z = lerp_rgb(base_zone_rgb, h_rgb, h_amt);
+                            Color32::from_rgb(
+                                (base_f[0] * (1.0 - hi_mix) + z[0] * hi_mix).round() as u8,
+                                (base_f[1] * (1.0 - hi_mix) + z[1] * hi_mix).round() as u8,
+                                (base_f[2] * (1.0 - hi_mix) + z[2] * hi_mix).round() as u8,
+                            )
+                        } else if is_morph_row {
                             let h_rgb = lerp_rgb(cloud_accent, quantic_accent, nx);
                             let z_rgb = lerp_rgb(base_zone_rgb, h_rgb, w_morph * 0.85);
                             Color32::from_rgb(
@@ -599,9 +969,16 @@ impl DitherBackground {
                             )
                         } else {
                             row_hi_col
-                        };
+                        }
                     } else if field > threshold + 0.16 {
-                        self.pixels[row_off + x] = if is_morph_row {
+                        if let Some((h_rgb, h_amt)) = halo_tint {
+                            let z = lerp_rgb(base_zone_rgb, h_rgb, h_amt);
+                            Color32::from_rgb(
+                                (mid_f[0] * (1.0 - accent_mix) + z[0] * accent_mix).round() as u8,
+                                (mid_f[1] * (1.0 - accent_mix) + z[1] * accent_mix).round() as u8,
+                                (mid_f[2] * (1.0 - accent_mix) + z[2] * accent_mix).round() as u8,
+                            )
+                        } else if is_morph_row {
                             let h_rgb = lerp_rgb(cloud_accent, quantic_accent, nx);
                             let z_rgb = lerp_rgb(base_zone_rgb, h_rgb, w_morph * 0.85);
                             Color32::from_rgb(
@@ -611,12 +988,35 @@ impl DitherBackground {
                             )
                         } else {
                             row_acc_col
-                        };
+                        }
                     } else if field > threshold {
-                        self.pixels[row_off + x] = col_mid;
+                        col_mid
                     } else {
-                        self.pixels[row_off + x] = col_base;
+                        col_base
+                    };
+
+                    // Real RGB chromatic aberration fringe around active Furnace cards
+                    if ca_shift > 0.08 && !dropout_hit {
+                        let shift = (ca_shift * 52.0) as i16;
+                        let r_boost = (out_col.r() as i16 + shift).clamp(0, 255) as u8;
+                        let b_drop = (out_col.b() as i16 - shift / 2).clamp(0, 255) as u8;
+                        let g_shift = if (x & 1) == 0 {
+                            (out_col.g() as i16 + shift / 4).clamp(0, 255) as u8
+                        } else {
+                            (out_col.g() as i16 - shift / 5).clamp(0, 255) as u8
+                        };
+                        out_col = Color32::from_rgb(
+                            if (x & 1) == 0 { r_boost } else { out_col.r() },
+                            g_shift,
+                            if (x & 1) == 1 {
+                                (out_col.b() as i16 + shift * 3 / 4).clamp(0, 255) as u8
+                            } else {
+                                b_drop
+                            },
+                        );
                     }
+
+                    self.pixels[row_off + x] = out_col;
                 }
             }
 

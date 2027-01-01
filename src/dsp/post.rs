@@ -106,6 +106,26 @@ impl Default for ReverbParams {
     }
 }
 
+fn default_delay_hz() -> f32 {
+    4.0
+}
+
+/// Effective delay period in seconds for either rhythmic BPM Sync or free Hz mode.
+#[inline]
+pub fn effective_delay_seconds(
+    sync: SyncDiv,
+    hz_mode: bool,
+    rate_hz: f32,
+    time_ms: f32,
+    bpm: f64,
+) -> f32 {
+    if hz_mode {
+        (1.0 / rate_hz.clamp(0.5, 20.0)).clamp(0.02, 1.8)
+    } else {
+        sync_div_to_seconds(sync, bpm, (time_ms * 0.001).clamp(0.01, 1.5))
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct DelayParams {
     pub time_ms: f32,
@@ -115,6 +135,10 @@ pub struct DelayParams {
     pub damp: f32,
     pub wow: f32,
     pub duck: f32,
+    #[serde(default)]
+    pub hz_mode: bool,
+    #[serde(default = "default_delay_hz")]
+    pub rate_hz: f32,
 }
 
 impl Default for DelayParams {
@@ -127,6 +151,8 @@ impl Default for DelayParams {
             damp: 0.38,
             wow: 0.25,
             duck: 0.20,
+            hz_mode: false,
+            rate_hz: 4.0,
         }
     }
 }
@@ -141,19 +167,25 @@ pub struct GrainDelayParams {
     pub scatter: f32,
     pub reverse: f32,
     pub spread: f32,
+    #[serde(default)]
+    pub hz_mode: bool,
+    #[serde(default = "default_delay_hz")]
+    pub rate_hz: f32,
 }
 
 impl Default for GrainDelayParams {
     fn default() -> Self {
         Self {
             time_ms: 260.0,
-            sync: SyncDiv::Free,
+            sync: SyncDiv::D1_8,
             size_ms: 90.0,
             pitch: 12.0,
             feedback: 0.36,
             scatter: 0.55,
             reverse: 0.25,
             spread: 0.82,
+            hz_mode: false,
+            rate_hz: 4.0,
         }
     }
 }
@@ -774,7 +806,7 @@ impl ReverbFx {
     }
 }
 
-// ===== 4. DELAY FX (Tape / Ping-Pong / Ducking) =====
+// ===== 4. DELAY FX (Tape / Ping-Pong / Ducking — pure wet output!) =====
 pub struct DelayFx {
     sample_rate: f32,
     buf_l: Vec<f32>,
@@ -784,6 +816,7 @@ pub struct DelayFx {
     lp: OnePoleLp,
     lfo_phase: f32,
     duck_env: f32,
+    pulse_ctr: f32,
 }
 
 impl DelayFx {
@@ -799,6 +832,7 @@ impl DelayFx {
             lp: OnePoleLp::default(),
             lfo_phase: 0.0,
             duck_env: 0.0,
+            pulse_ctr: 0.0,
         }
     }
 
@@ -817,11 +851,24 @@ impl DelayFx {
         self.write = 0;
         self.lp.reset();
         self.duck_env = 0.0;
+        self.pulse_ctr = 0.0;
     }
 
+    /// Returns **100% pure wet** delayed signal so the rack's `mix` knob blends
+    /// strictly `dry * (1 - mix) + wet * mix` (`100%` = zero dry bleed, `50%` = 50/50).
     #[inline]
-    pub fn process_sample(&mut self, l: f32, r: f32, p: &DelayParams, bpm: f64) -> (f32, f32) {
-        let delay_sec = sync_div_to_seconds(p.sync, bpm, (p.time_ms * 0.001).clamp(0.01, 1.5));
+    pub fn process_sample(
+        &mut self,
+        l: f32,
+        r: f32,
+        p: &DelayParams,
+        bpm: f64,
+        slot_idx: usize,
+        telemetry: &UiTelemetry,
+    ) -> (f32, f32) {
+        let delay_sec = effective_delay_seconds(p.sync, p.hz_mode, p.rate_hz, p.time_ms, bpm);
+        telemetry.store_slot_delay_sec(slot_idx, delay_sec);
+
         self.lfo_phase = (self.lfo_phase + 0.42 / self.sample_rate) % 1.0;
         let wow = (TAU * self.lfo_phase).sin() * p.wow * 0.0028 * self.sample_rate;
         let delay_samps = (delay_sec * self.sample_rate + wow).clamp(16.0, (self.len - 8) as f32);
@@ -851,7 +898,20 @@ impl DelayFx {
             self.duck_env = self.duck_env * 0.9992 + mag * 0.0008;
         }
         let duck_gain = (1.0 - self.duck_env * p.duck * 2.2).clamp(0.18, 1.0);
-        (l + dl * duck_gain, r + dr * duck_gain)
+        let wet_l = dl * duck_gain;
+        let wet_r = dr * duck_gain;
+
+        // Emit border water-ripple pulse each delay echo period when audible energy flows
+        self.pulse_ctr -= 1.0;
+        if self.pulse_ctr <= 0.0 {
+            let energy = wet_l.abs().max(wet_r.abs()).max(mag * 0.65);
+            if energy > 0.012 {
+                telemetry.trigger_slot_pulse(slot_idx, (energy * 1.4).clamp(0.25, 1.0));
+            }
+            self.pulse_ctr = delay_samps.max((self.sample_rate * 0.09).max(1200.0));
+        }
+
+        (wet_l, wet_r)
     }
 }
 
@@ -874,6 +934,7 @@ pub struct GrainDelayFx {
     len: usize,
     write: usize,
     spawn_ctr: f32,
+    pulse_cooldown: f32,
     fb_l: f32,
     fb_r: f32,
     lp: OnePoleLp,
@@ -892,6 +953,7 @@ impl GrainDelayFx {
             len,
             write: 0,
             spawn_ctr: 0.0,
+            pulse_cooldown: 0.0,
             fb_l: 0.0,
             fb_r: 0.0,
             lp: OnePoleLp::default(),
@@ -914,6 +976,7 @@ impl GrainDelayFx {
         self.buf_r.fill(0.0);
         self.write = 0;
         self.spawn_ctr = 0.0;
+        self.pulse_cooldown = 0.0;
         self.fb_l = 0.0;
         self.fb_r = 0.0;
         self.lp.reset();
@@ -923,17 +986,29 @@ impl GrainDelayFx {
     }
 
     #[inline]
-    pub fn process_sample(&mut self, l: f32, r: f32, p: &GrainDelayParams, bpm: f64) -> (f32, f32) {
+    pub fn process_sample(
+        &mut self,
+        l: f32,
+        r: f32,
+        p: &GrainDelayParams,
+        bpm: f64,
+        slot_idx: usize,
+        telemetry: &UiTelemetry,
+    ) -> (f32, f32) {
         let (fl, fr) = self.lp.process(self.fb_l, self.fb_r, 0.25);
         let fb = p.feedback.clamp(0.0, 0.86);
         self.buf_l[self.write] = (l + fl * fb).clamp(-2.0, 2.0);
         self.buf_r[self.write] = (r + fr * fb).clamp(-2.0, 2.0);
         self.write = (self.write + 1) % self.len;
 
-        let delay_sec = sync_div_to_seconds(p.sync, bpm, (p.time_ms * 0.001).clamp(0.02, 1.0));
+        let delay_sec = effective_delay_seconds(p.sync, p.hz_mode, p.rate_hz, p.time_ms, bpm);
+        telemetry.store_slot_delay_sec(slot_idx, delay_sec);
         let base_delay = (delay_sec * self.sample_rate).clamp(128.0, (self.len - 512) as f32);
         let size_samples = (p.size_ms * 0.001 * self.sample_rate).clamp(256.0, (self.len / 2) as f32);
 
+        if self.pulse_cooldown > 0.0 {
+            self.pulse_cooldown -= 1.0;
+        }
         self.spawn_ctr -= 1.0;
         if self.spawn_ctr <= 0.0 {
             if let Some(slot) = self.grains.iter_mut().find(|g| !g.active) {
@@ -953,6 +1028,13 @@ impl GrainDelayFx {
                     pan_l: pan.cos(),
                     pan_r: pan.sin(),
                 };
+                if self.pulse_cooldown <= 0.0 {
+                    let energy = l.abs().max(r.abs()).max(self.fb_l.abs()).max(self.fb_r.abs());
+                    if energy > 0.012 {
+                        telemetry.trigger_slot_pulse(slot_idx, (energy * 1.4).clamp(0.25, 1.0));
+                        self.pulse_cooldown = (self.sample_rate * 0.095).max(1600.0);
+                    }
+                }
             }
             self.spawn_ctr = (size_samples * 0.24).max(80.0);
         }
@@ -1077,13 +1159,21 @@ impl ModSpaceFx {
     }
 
     #[inline]
-    pub fn process_sample(&mut self, l: f32, r: f32, p: &ModSpaceParams) -> (f32, f32) {
+    pub fn process_sample(
+        &mut self,
+        l: f32,
+        r: f32,
+        p: &ModSpaceParams,
+        slot_idx: usize,
+        telemetry: &UiTelemetry,
+    ) -> (f32, f32) {
         let mask = MOD_BUF_LEN - 1;
         let fb = p.feedback.clamp(0.0, 0.85);
         self.buf_l[self.write] = (l + self.fb_l * fb).clamp(-2.0, 2.0);
         self.buf_r[self.write] = (r + self.fb_r * fb).clamp(-2.0, 2.0);
 
         self.phase = (self.phase + p.rate / self.sample_rate) % 1.0;
+        telemetry.store_slot_mod_phase(slot_idx, self.phase);
         let s1 = (TAU * self.phase).sin();
         let s2 = (TAU * (self.phase + 0.333)).sin();
         let s3 = (TAU * (self.phase + 0.666)).sin();

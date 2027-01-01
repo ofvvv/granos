@@ -1,6 +1,7 @@
 //! Persistent user storage: UI scale preference, per-FX user presets,
 //! and full-state user plugin presets stored under `%APPDATA%\OFV Audio\ofv_grain`.
 
+use crate::dsp::eq5::Eq5Params;
 use crate::dsp::rack::{FxKind, FxSlotConfig, FxSlotParams};
 use crate::params::{
     EngineMode, GrainEnvPreset, PitchScale, SyncDiv,
@@ -161,6 +162,8 @@ pub struct FxUserPreset {
     pub name: String,
     pub mix: f32,
     pub params: FxSlotParams,
+    #[serde(default)]
+    pub eq: Eq5Params,
 }
 
 fn fx_presets_path(kind: FxKind) -> PathBuf {
@@ -192,6 +195,7 @@ pub fn save_fx_user_preset(kind: FxKind, preset: FxUserPreset) -> bool {
         name: name.to_string(),
         mix: preset.mix.clamp(0.0, 1.0),
         params: preset.params,
+        eq: preset.eq,
     };
     if let Some(existing) = list.iter_mut().find(|p| p.name.eq_ignore_ascii_case(name)) {
         *existing = clean;
@@ -223,6 +227,10 @@ pub struct FullPluginSnapshot {
     pub engine: EngineMode,
     pub engine_morph: f32,
     pub freeze: bool,
+    #[serde(default)]
+    pub quantic_freeze: bool,
+    #[serde(default)]
+    pub stretch_freeze: bool,
     pub grain_mix: f32,
     pub post_mix: f32,
     pub output_db: f32,

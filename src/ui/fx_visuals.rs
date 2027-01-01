@@ -1,0 +1,1157 @@
+//! Inside-card Bayer 4x4 visual windows, Delay Sync/Hz slider, and interactive
+//! 5-band parametric EQ editor shared across every modular FX card.
+
+use crate::dsp::eq5::{eval_eq5_response_db, Eq5Params, EQ5_BAND_COUNT};
+use crate::dsp::post::{
+    eval_furnace_curve, DelayParams, GrainDelayParams, ModSpaceParams, ReverbParams,
+};
+use crate::params::{FurnaceMode, ModMode, SyncDiv};
+use crate::ui::i18n::{anim_time, is_reduce_motion, tr_ctx};
+use crate::ui::surface::{paint_square_radial_dither, push_solid_quad};
+use crate::ui::theme::{accent_color, font_micro, lerp_color, set_hover_hint, ThemePalette};
+use nih_plug_egui::egui::{self, Color32, CursorIcon, Mesh, Rect, Sense, Stroke};
+use std::f32::consts::TAU;
+
+const BAYER_4X4: [f32; 16] = [
+    0.5 / 16.0, 8.5 / 16.0, 2.5 / 16.0, 10.5 / 16.0,
+    12.5 / 16.0, 4.5 / 16.0, 14.5 / 16.0, 6.5 / 16.0,
+    3.5 / 16.0, 11.5 / 16.0, 1.5 / 16.0, 9.5 / 16.0,
+    15.5 / 16.0, 7.5 / 16.0, 13.5 / 16.0, 5.5 / 16.0,
+];
+
+const SYNC_SLIDER_STEPS: [SyncDiv; 9] = [
+    SyncDiv::D1_32,
+    SyncDiv::D1_16T,
+    SyncDiv::D1_16,
+    SyncDiv::D1_8T,
+    SyncDiv::D1_8,
+    SyncDiv::D1_4,
+    SyncDiv::D1_2,
+    SyncDiv::D1_1,
+    SyncDiv::Free,
+];
+
+fn sync_label(div: SyncDiv) -> &'static str {
+    match div {
+        SyncDiv::D1_64 => "1/64",
+        SyncDiv::D1_32 => "1/32",
+        SyncDiv::D1_32T => "1/32T",
+        SyncDiv::D1_16 => "1/16",
+        SyncDiv::D1_16T => "1/16T",
+        SyncDiv::D1_8 => "1/8",
+        SyncDiv::D1_8T => "1/8T",
+        SyncDiv::D1_4 => "1/4",
+        SyncDiv::D1_2 => "1/2",
+        SyncDiv::D1_1 => "1/1",
+        SyncDiv::Free => "FREE",
+    }
+}
+
+fn sync_to_step(div: SyncDiv) -> usize {
+    SYNC_SLIDER_STEPS
+        .iter()
+        .position(|&d| d == div)
+        .unwrap_or(4)
+}
+
+#[inline]
+fn bayer_hash(a: usize, b: usize) -> f32 {
+    let mut x = (a as u32).wrapping_mul(374_761_393) ^ (b as u32).wrapping_mul(668_265_263);
+    x = (x ^ (x >> 13)).wrapping_mul(1_274_126_177);
+    ((x ^ (x >> 16)) & 0xFFFF) as f32 / 65535.0
+}
+
+#[inline]
+fn freq_to_norm(freq: f32) -> f32 {
+    let lo = 20.0_f32.ln();
+    let hi = 20000.0_f32.ln();
+    ((freq.clamp(20.0, 20000.0).ln() - lo) / (hi - lo)).clamp(0.0, 1.0)
+}
+
+#[inline]
+fn norm_to_freq(u: f32) -> f32 {
+    let lo = 20.0_f32.ln();
+    let hi = 20000.0_f32.ln();
+    (lo + u.clamp(0.0, 1.0) * (hi - lo)).exp()
+}
+
+fn fmt_freq(f: f32) -> String {
+    if f >= 1000.0 {
+        format!("{:.1}k", f / 1000.0)
+    } else {
+        format!("{:.0}Hz", f)
+    }
+}
+
+/// 1. Furnace transfer curve visualizer — visibly morphs from dry `y=x` to distorted curve by `mix`.
+#[allow(clippy::too_many_arguments)]
+pub fn draw_furnace_visual(
+    ui: &mut egui::Ui,
+    mode: FurnaceMode,
+    drive: f32,
+    bias: f32,
+    in_level: f32,
+    mix: f32,
+    accent: [f32; 3],
+    palette: &ThemePalette,
+    size: egui::Vec2,
+    scale: f32,
+) {
+    let (rect, resp) = ui.allocate_exact_size(size, Sense::hover());
+    if resp.hovered() {
+        set_hover_hint(
+            ui.ctx(),
+            "TRANSFER CURVE",
+            tr_ctx(
+                ui.ctx(),
+                "Live waveshaper curve blended by card Mix (0% = linear dry line)",
+                "Curva de distorsión en vivo modulada por Mix (0% = línea seca)",
+            ),
+        );
+    }
+    let painter = ui.painter_at(rect);
+    painter.rect_filled(rect, 3.0 * scale, palette.well_fill);
+
+    let m = mix.clamp(0.0, 1.0);
+    let c = rect.center();
+    let inner = rect.shrink2(egui::vec2(6.0 * scale, 5.0 * scale));
+    let iw = inner.width();
+    let ih = inner.height() * 0.46;
+
+    // Axes
+    painter.line_segment(
+        [egui::pos2(inner.min.x, c.y), egui::pos2(inner.max.x, c.y)],
+        Stroke::new(scale.max(0.8), palette.border),
+    );
+    painter.line_segment(
+        [egui::pos2(c.x, inner.min.y), egui::pos2(c.x, inner.max.y)],
+        Stroke::new(scale.max(0.8), palette.border),
+    );
+
+    // Bayer 4x4 halftone shaded area scaled by mix
+    let cell = (2.0 * scale).round().max(2.0);
+    let cols = ((iw / cell).floor() as usize).max(2);
+    let sz = egui::vec2(cell, cell);
+    let shade_col = accent_color(accent, (22.0 + m * 90.0) as u8);
+    let mut mesh = Mesh::default();
+    for col in 0..cols {
+        let u = col as f32 / (cols - 1) as f32;
+        let x = -1.0 + 2.0 * u;
+        let wet_y = eval_furnace_curve(x, mode, drive, bias).clamp(-1.05, 1.05);
+        let yv = x * (1.0 - m) + wet_y * m;
+        let px = inner.min.x + col as f32 * cell;
+        let py = c.y - yv * ih;
+        let (y0, y1) = if py < c.y { (py, c.y) } else { (c.y, py) };
+        let rows = ((y1 - y0) / cell).floor() as usize;
+        for r in 0..rows {
+            let yy = y0 + r as f32 * cell;
+            let dist_curve = (yy - py).abs() / (y1 - y0).max(1.0);
+            let cov = ((0.10 + (1.0 - dist_curve) * 0.65) * (0.2 + m * 0.8)).clamp(0.0, 0.85);
+            if cov > BAYER_4X4[((r & 3) << 2) + (col & 3)] {
+                push_solid_quad(&mut mesh, Rect::from_min_size(egui::pos2(px, yy), sz), shade_col);
+            }
+        }
+    }
+    if !mesh.indices.is_empty() {
+        painter.add(egui::Shape::mesh(mesh));
+    }
+
+    let segs = 44usize;
+    let mut pts = Vec::with_capacity(segs + 1);
+    for i in 0..=segs {
+        let x = -1.0 + 2.0 * (i as f32 / segs as f32);
+        let wet_y = eval_furnace_curve(x, mode, drive, bias).clamp(-1.05, 1.05);
+        let y = x * (1.0 - m) + wet_y * m;
+        pts.push(egui::pos2(inner.min.x + (x * 0.5 + 0.5) * iw, c.y - y * ih));
+    }
+    painter.add(egui::Shape::line(
+        pts,
+        Stroke::new(2.0 * scale, accent_color(accent, (110.0 + m * 145.0) as u8)),
+    ));
+
+    let sx = in_level.clamp(0.0, 1.0);
+    let sy = sx * (1.0 - m) + eval_furnace_curve(sx, mode, drive, bias).clamp(-1.05, 1.05) * m;
+    let dot = egui::pos2(inner.min.x + (sx * 0.5 + 0.5) * iw, c.y - sy * ih);
+    paint_square_radial_dither(
+        &painter,
+        dot,
+        (7.0 + m * 7.0) * scale,
+        accent_color(accent, (60.0 + m * 120.0) as u8),
+        scale,
+    );
+    painter.circle_filled(dot, 2.8 * scale, palette.text_primary);
+}
+
+/// 2. Delay visual window: bright original grain on the left + trailing echoes scaled by `mix`.
+#[allow(clippy::too_many_arguments)]
+pub fn draw_delay_visual(
+    ui: &mut egui::Ui,
+    p: &DelayParams,
+    delay_sec: f32,
+    mix: f32,
+    activity: f32,
+    accent: [f32; 3],
+    palette: &ThemePalette,
+    size: egui::Vec2,
+    scale: f32,
+) {
+    let (rect, resp) = ui.allocate_exact_size(size, Sense::hover());
+    if resp.hovered() {
+        set_hover_hint(
+            ui.ctx(),
+            "DELAY ECHOES",
+            tr_ctx(
+                ui.ctx(),
+                "Original grain on left followed by decaying echo taps scaled by Mix",
+                "Grano original a la izquierda seguido de repeticiones moduladas por Mix",
+            ),
+        );
+    }
+    let painter = ui.painter_at(rect);
+    painter.rect_filled(rect, 3.0 * scale, palette.well_fill);
+
+    let m = mix.clamp(0.0, 1.0);
+    let inner = rect.shrink2(egui::vec2(8.0 * scale, 6.0 * scale));
+    let base_y = inner.center().y;
+    let time = if is_reduce_motion(ui.ctx()) {
+        0.0
+    } else {
+        ui.input(|i| i.time as f32)
+    };
+
+    painter.line_segment(
+        [egui::pos2(inner.min.x, base_y), egui::pos2(inner.max.x, base_y)],
+        Stroke::new(scale.max(0.8), palette.border),
+    );
+
+    // Original dry grain anchor (left)
+    let dry_alpha = (255.0 * (1.0 - m * 0.55)).clamp(90.0, 255.0) as u8;
+    let dry_x = inner.min.x + 12.0 * scale;
+    let dry_h = inner.height() * (0.40 + activity * 0.08);
+    painter.rect_filled(
+        Rect::from_center_size(egui::pos2(dry_x, base_y), egui::vec2(5.5 * scale, dry_h * 2.0)),
+        2.0 * scale,
+        Color32::from_rgba_unmultiplied(
+            palette.text_primary.r(),
+            palette.text_primary.g(),
+            palette.text_primary.b(),
+            dry_alpha,
+        ),
+    );
+    painter.text(
+        egui::pos2(dry_x, inner.max.y - 2.0 * scale),
+        egui::Align2::CENTER_BOTTOM,
+        "DRY",
+        font_micro(scale * 0.85),
+        palette.text_muted,
+    );
+
+    // Echo spacing mapped from delay_sec (0.04..1.0s)
+    let usable_w = (inner.width() - 28.0 * scale).max(20.0);
+    let step_x = ((delay_sec / 0.85).clamp(0.14, 1.0) * usable_w * 0.42).max(16.0 * scale);
+    let taps = ((usable_w / step_x).ceil() as usize).clamp(2, 8);
+    let cell = (2.0 * scale).round().max(2.0);
+    let fb = p.feedback.clamp(0.05, 0.96);
+    let pp = p.pingpong.clamp(0.0, 1.0);
+    let damp = p.damp.clamp(0.0, 1.0);
+    let period = delay_sec.clamp(0.08, 1.5);
+    let phase_idx = ((time / period) % taps as f32).floor() as usize;
+
+    let mut mesh = Mesh::default();
+    for i in 1..=taps {
+        let amp = fb.powi(i as i32) * (0.20 + m * 0.80);
+        if amp < 0.03 {
+            break;
+        }
+        let wow_dx = (time * 2.6 + i as f32 * 0.9).sin() * p.wow * 4.0 * scale;
+        let ex = dry_x + i as f32 * step_x + wow_dx;
+        if ex > inner.max.x - 4.0 * scale {
+            break;
+        }
+        let pan_dir = if i & 1 == 1 { -1.0 } else { 1.0 };
+        let ey = base_y + pan_dir * pp * inner.height() * 0.22;
+        let eh = (inner.height() * 0.36 * amp).max(3.0 * scale);
+        let ew = (4.5 + damp * 5.0) * scale;
+        let active_pulse = if i == (phase_idx + 1) && !is_reduce_motion(ui.ctx()) {
+            1.0
+        } else {
+            0.0
+        };
+        let col = if active_pulse > 0.5 {
+            lerp_color(accent_color(accent, 255), palette.text_primary, 0.35)
+        } else {
+            accent_color(accent, ((90.0 + amp * 165.0) * (0.25 + 0.75 * m)).min(255.0) as u8)
+        };
+
+        // Bayer-dithered echo bar (gets softer/dithered as Damp rises or taps decay)
+        let bx0 = ex - ew * 0.5;
+        let by0 = ey - eh;
+        let cols_b = ((ew / cell).ceil() as usize).max(2);
+        let rows_b = (((eh * 2.0) / cell).ceil() as usize).max(2);
+        for rr in 0..rows_b {
+            let vdist = ((rr as f32 + 0.5) / rows_b as f32 - 0.5).abs() * 2.0;
+            for cc in 0..cols_b {
+                let cov = (amp * (1.1 - vdist * (0.4 + damp * 0.5))).clamp(0.08, 0.98);
+                if cov > BAYER_4X4[((rr & 3) << 2) + (cc & 3)] {
+                    push_solid_quad(
+                        &mut mesh,
+                        Rect::from_min_size(
+                            egui::pos2(bx0 + cc as f32 * cell, by0 + rr as f32 * cell),
+                            egui::vec2(cell, cell),
+                        ),
+                        col,
+                    );
+                }
+            }
+        }
+        if active_pulse > 0.5 && m > 0.05 {
+            paint_square_radial_dither(
+                &painter,
+                egui::pos2(ex, ey),
+                (10.0 + m * 6.0) * scale,
+                accent_color(accent, (m * 140.0) as u8),
+                scale,
+            );
+        }
+    }
+    if !mesh.indices.is_empty() {
+        painter.add(egui::Shape::mesh(mesh));
+    }
+}
+
+/// 3. Grain Delay visual window: original grain + scattered, pitch-offset, reversed micro-grains.
+#[allow(clippy::too_many_arguments)]
+pub fn draw_grain_delay_visual(
+    ui: &mut egui::Ui,
+    p: &GrainDelayParams,
+    delay_sec: f32,
+    mix: f32,
+    accent: [f32; 3],
+    palette: &ThemePalette,
+    size: egui::Vec2,
+    scale: f32,
+) {
+    let (rect, resp) = ui.allocate_exact_size(size, Sense::hover());
+    if resp.hovered() {
+        set_hover_hint(
+            ui.ctx(),
+            "GRAIN DELAY CLOUD",
+            tr_ctx(
+                ui.ctx(),
+                "Original grain followed by scattered, pitch-shifted micro-grain echoes",
+                "Grano original seguido de micro-granos dispersos con pitch y reversa",
+            ),
+        );
+    }
+    let painter = ui.painter_at(rect);
+    painter.rect_filled(rect, 3.0 * scale, palette.well_fill);
+
+    let m = mix.clamp(0.0, 1.0);
+    let inner = rect.shrink2(egui::vec2(8.0 * scale, 6.0 * scale));
+    let base_y = inner.center().y;
+    let time = if is_reduce_motion(ui.ctx()) {
+        0.0
+    } else {
+        ui.input(|i| i.time as f32)
+    };
+
+    painter.line_segment(
+        [egui::pos2(inner.min.x, base_y), egui::pos2(inner.max.x, base_y)],
+        Stroke::new(scale.max(0.8), palette.border),
+    );
+
+    // Original dry grain anchor
+    let dry_x = inner.min.x + 12.0 * scale;
+    painter.rect_filled(
+        Rect::from_center_size(
+            egui::pos2(dry_x, base_y),
+            egui::vec2(5.0 * scale, inner.height() * 0.72),
+        ),
+        2.0 * scale,
+        Color32::from_rgba_unmultiplied(
+            palette.text_primary.r(),
+            palette.text_primary.g(),
+            palette.text_primary.b(),
+            (255.0 * (1.0 - m * 0.55)).clamp(90.0, 255.0) as u8,
+        ),
+    );
+
+    let pitch_bias = (p.pitch / 24.0).clamp(-1.0, 1.0) * inner.height() * 0.24;
+    let usable_w = (inner.width() - 26.0 * scale).max(20.0);
+    let step_x = ((delay_sec / 0.85).clamp(0.16, 1.0) * usable_w * 0.36).max(16.0 * scale);
+    let fb = p.feedback.clamp(0.10, 0.94);
+    let scat = p.scatter.clamp(0.0, 1.0);
+    let rev = p.reverse.clamp(0.0, 1.0);
+    let size_n = ((p.size_ms - 15.0) / 265.0).clamp(0.0, 1.0);
+    let cell = (2.0 * scale).round().max(2.0);
+    let tick = (time * 3.5).floor() as usize;
+
+    let mut mesh = Mesh::default();
+    for tap in 1..=5usize {
+        let base_amp = fb.powi(tap as i32) * (0.22 + m * 0.78);
+        let base_x = dry_x + tap as f32 * step_x;
+        if base_x > inner.max.x - 4.0 * scale {
+            break;
+        }
+        let sub_grains = 3usize;
+        for g in 0..sub_grains {
+            let h0 = bayer_hash(tap * 13 + g, tick / 2 + 17) - 0.5;
+            let h1 = bayer_hash(tap * 29 + g, tick / 3 + 41) - 0.5;
+            let h2 = bayer_hash(tap * 7 + g, 99);
+            let gx = (base_x + h0 * scat * 26.0 * scale)
+                .clamp(dry_x + 8.0 * scale, inner.max.x - 6.0 * scale);
+            let gy = (base_y - pitch_bias * (tap as f32 * 0.25).min(1.0) + h1 * (0.25 + scat) * inner.height() * 0.45)
+                .clamp(inner.min.y + 4.0 * scale, inner.max.y - 4.0 * scale);
+            let gw = (3.0 + size_n * 8.0) * scale;
+            let gh = (4.0 + base_amp * 14.0) * scale;
+            let is_rev = h2 < rev;
+            let col = if is_rev {
+                lerp_color(accent_color(accent, 235), palette.text_primary, 0.35)
+            } else {
+                accent_color(accent, ((95.0 + base_amp * 160.0) * (0.22 + 0.78 * m)).min(255.0) as u8)
+            };
+            let cols_b = ((gw / cell).ceil() as usize).max(2);
+            let rows_b = ((gh / cell).ceil() as usize).max(2);
+            for rr in 0..rows_b {
+                for cc in 0..cols_b {
+                    if base_amp > BAYER_4X4[((rr & 3) << 2) + (cc & 3)] {
+                        push_solid_quad(
+                            &mut mesh,
+                            Rect::from_min_size(
+                                egui::pos2(gx - gw * 0.5 + cc as f32 * cell, gy - gh * 0.5 + rr as f32 * cell),
+                                egui::vec2(cell, cell),
+                            ),
+                            col,
+                        );
+                    }
+                }
+            }
+        }
+    }
+    if !mesh.indices.is_empty() {
+        painter.add(egui::Shape::mesh(mesh));
+    }
+}
+
+/// 4. Reverb visual window: pre-delay gap + decaying Bayer-dithered reflection cloud & shimmer.
+#[allow(clippy::too_many_arguments)]
+pub fn draw_reverb_visual(
+    ui: &mut egui::Ui,
+    p: &ReverbParams,
+    mix: f32,
+    accent: [f32; 3],
+    palette: &ThemePalette,
+    size: egui::Vec2,
+    scale: f32,
+) {
+    let (rect, resp) = ui.allocate_exact_size(size, Sense::hover());
+    if resp.hovered() {
+        set_hover_hint(
+            ui.ctx(),
+            "REVERB DECAY",
+            tr_ctx(
+                ui.ctx(),
+                "Pre-delay gap, diffuse room tail, damping, and shimmer scaled by Mix",
+                "Pre-delay, cola difusa, amortiguación y shimmer escalados por Mix",
+            ),
+        );
+    }
+    let painter = ui.painter_at(rect);
+    painter.rect_filled(rect, 3.0 * scale, palette.well_fill);
+
+    let m = mix.clamp(0.0, 1.0);
+    let inner = rect.shrink2(egui::vec2(6.0 * scale, 5.0 * scale));
+    let time = if is_reduce_motion(ui.ctx()) {
+        0.0
+    } else {
+        ui.input(|i| i.time as f32)
+    };
+
+    let pre_frac = (p.predelay_ms / 120.0).clamp(0.0, 0.30);
+    let pre_x = inner.min.x + inner.width() * (0.06 + pre_frac);
+    let cell = (2.0 * scale).round().max(2.0);
+    let cols = ((inner.width() / cell).floor() as usize).max(4);
+    let rows = ((inner.height() / cell).floor() as usize).max(4);
+    let decay_len = (0.30 + p.decay.clamp(0.1, 1.0) * 0.68) * (0.45 + p.size * 0.55);
+    let damp = p.damp.clamp(0.0, 1.0);
+    let shim = p.shimmer.clamp(0.0, 1.0);
+
+    // Dry impulse spike
+    painter.rect_filled(
+        Rect::from_min_max(
+            egui::pos2(inner.min.x + 3.0 * scale, inner.min.y + 4.0 * scale),
+            egui::pos2(inner.min.x + 6.5 * scale, inner.max.y - 4.0 * scale),
+        ),
+        scale,
+        Color32::from_rgba_unmultiplied(
+            palette.text_primary.r(),
+            palette.text_primary.g(),
+            palette.text_primary.b(),
+            (255.0 * (1.0 - m * 0.5)).clamp(100.0, 255.0) as u8,
+        ),
+    );
+
+    let mut mesh = Mesh::default();
+    let col_body = accent_color(accent, (65.0 + m * 175.0) as u8);
+    let col_shim = lerp_color(accent_color(accent, 255), Color32::WHITE, 0.55);
+    for c in 0..cols {
+        let px = inner.min.x + c as f32 * cell;
+        if px < pre_x {
+            continue;
+        }
+        let u = (px - pre_x) / (inner.max.x - pre_x).max(1.0);
+        let env = (-u * (2.6 / decay_len.max(0.2))).exp() * (0.18 + m * 0.82);
+        let shimmer_wave = (u * 14.0 - time * 3.0).sin() * 0.5 + 0.5;
+        for r in 0..rows {
+            let v = r as f32 / (rows - 1).max(1) as f32; // 0 = top (highs), 1 = bottom (lows)
+            let high_damp = 1.0 - damp * (1.0 - v) * u * 1.4;
+            let cov = (env * high_damp * (0.55 + v * 0.45)).clamp(0.0, 0.95);
+            let thr = BAYER_4X4[((r & 3) << 2) + (c & 3)];
+            if cov > thr {
+                let is_shim = shim > 0.08 && v < 0.35 && shimmer_wave * shim > 0.42;
+                push_solid_quad(
+                    &mut mesh,
+                    Rect::from_min_size(
+                        egui::pos2(px, inner.min.y + r as f32 * cell),
+                        egui::vec2(cell, cell),
+                    ),
+                    if is_shim { col_shim } else { col_body },
+                );
+            }
+        }
+    }
+    if !mesh.indices.is_empty() {
+        painter.add(egui::Shape::mesh(mesh));
+    }
+}
+
+/// 5. Mod / Space visual window: dual stereo L/R phase wave & mode-specific orbital interference.
+#[allow(clippy::too_many_arguments)]
+pub fn draw_mod_space_visual(
+    ui: &mut egui::Ui,
+    p: &ModSpaceParams,
+    phase: f32,
+    mix: f32,
+    accent: [f32; 3],
+    palette: &ThemePalette,
+    size: egui::Vec2,
+    scale: f32,
+) {
+    let (rect, resp) = ui.allocate_exact_size(size, Sense::hover());
+    if resp.hovered() {
+        set_hover_hint(
+            ui.ctx(),
+            "STEREO MOD PHASE",
+            tr_ctx(
+                ui.ctx(),
+                "L/R phase trajectories & stereo spread scaled by card Mix",
+                "Trayectorias de fase L/R y apertura estéreo escaladas por Mix",
+            ),
+        );
+    }
+    let painter = ui.painter_at(rect);
+    painter.rect_filled(rect, 3.0 * scale, palette.well_fill);
+
+    let m = mix.clamp(0.0, 1.0);
+    let inner = rect.shrink2(egui::vec2(6.0 * scale, 5.0 * scale));
+    let cy = inner.center().y;
+    let ph = if is_reduce_motion(ui.ctx()) {
+        0.0
+    } else {
+        phase * TAU
+    };
+
+    painter.line_segment(
+        [egui::pos2(inner.min.x, cy), egui::pos2(inner.max.x, cy)],
+        Stroke::new(scale.max(0.8), palette.border),
+    );
+
+    let amp = inner.height() * 0.36 * (0.20 + p.depth * 0.80) * (0.25 + m * 0.75);
+    let voices = match p.mode {
+        ModMode::Ensemble => 3,
+        ModMode::Phaser => 4,
+        _ => 2,
+    };
+    let segs = 40usize;
+    for v_idx in 0..voices {
+        let mut pts = Vec::with_capacity(segs + 1);
+        let phase_off = match p.mode {
+            ModMode::Chorus => v_idx as f32 * 1.57,
+            ModMode::Ensemble => v_idx as f32 * (TAU / 3.0),
+            ModMode::Flanger => v_idx as f32 * 3.14 * p.feedback.clamp(0.1, 1.0),
+            ModMode::Phaser => v_idx as f32 * 0.9,
+            ModMode::HaasWide => v_idx as f32 * 1.9 * p.width.clamp(0.2, 2.0),
+        };
+        let freq = match p.mode {
+            ModMode::Flanger => 2.6 + p.feedback * 2.0,
+            ModMode::Phaser => 1.5 + v_idx as f32 * 0.65,
+            ModMode::HaasWide => 1.2,
+            _ => 1.8,
+        };
+        for i in 0..=segs {
+            let u = i as f32 / segs as f32;
+            let x = inner.min.x + u * inner.width();
+            let y = cy + (u * TAU * freq + ph + phase_off).sin() * amp;
+            pts.push(egui::pos2(x, y));
+        }
+        let col = if v_idx == 0 {
+            accent_color(accent, (105.0 + m * 150.0) as u8)
+        } else {
+            lerp_color(
+                accent_color(accent, (75.0 + m * 135.0) as u8),
+                palette.text_primary,
+                0.28 + (v_idx as f32 * 0.12).min(0.4),
+            )
+        };
+        painter.add(egui::Shape::line(pts, Stroke::new(1.5 * scale, col)));
+    }
+}
+
+/// 6. Placeholder window for Shaper (awaiting future redesign).
+pub fn draw_shaper_placeholder(
+    ui: &mut egui::Ui,
+    accent: [f32; 3],
+    palette: &ThemePalette,
+    size: egui::Vec2,
+    scale: f32,
+) {
+    let (rect, resp) = ui.allocate_exact_size(size, Sense::hover());
+    if resp.hovered() {
+        set_hover_hint(
+            ui.ctx(),
+            "SHAPER",
+            tr_ctx(
+                ui.ctx(),
+                "Placeholder module — full redesign coming soon",
+                "Módulo provisional — rediseño completo próximamente",
+            ),
+        );
+    }
+    let painter = ui.painter_at(rect);
+    painter.rect_filled(rect, 3.0 * scale, palette.well_fill);
+
+    // Subtle Bayer checkerboard wash
+    let cell = (3.0 * scale).round().max(2.0);
+    let cols = ((rect.width() / cell).floor() as usize).max(2);
+    let rows = ((rect.height() / cell).floor() as usize).max(2);
+    let mut mesh = Mesh::default();
+    let c_dim = accent_color(accent, 30);
+    for r in 0..rows {
+        for c in 0..cols {
+            if ((r + c) & 1) == 0 && (r == 0 || r + 1 == rows || c == 0 || c + 1 == cols || ((r + c) % 4 == 0)) {
+                push_solid_quad(
+                    &mut mesh,
+                    Rect::from_min_size(
+                        egui::pos2(rect.min.x + c as f32 * cell, rect.min.y + r as f32 * cell),
+                        egui::vec2(cell, cell),
+                    ),
+                    c_dim,
+                );
+            }
+        }
+    }
+    if !mesh.indices.is_empty() {
+        painter.add(egui::Shape::mesh(mesh));
+    }
+
+    painter.text(
+        egui::pos2(rect.center().x, rect.center().y - 10.0 * scale),
+        egui::Align2::CENTER_CENTER,
+        tr_ctx(ui.ctx(), "SHAPER · REDESIGN", "SHAPER · EN REDISEÑO"),
+        font_micro(scale * 1.1),
+        accent_color(accent, 235),
+    );
+    painter.text(
+        egui::pos2(rect.center().x, rect.center().y + 10.0 * scale),
+        egui::Align2::CENTER_CENTER,
+        tr_ctx(
+            ui.ctx(),
+            "Placeholder — DSP kept active",
+            "Provisional — DSP activo",
+        ),
+        font_micro(scale),
+        palette.text_muted,
+    );
+}
+
+/// Horizontal Delay / Grain Delay time slider (`1/32..1/1/Free`) with adjacent **`HZ`** toggle button.
+/// Shows crisp ticks and a clear highlighted readout badge while adjusting.
+#[allow(clippy::too_many_arguments)]
+pub fn ofv_delay_time_slider(
+    ui: &mut egui::Ui,
+    id: egui::Id,
+    sync: &mut SyncDiv,
+    hz_mode: &mut bool,
+    rate_hz: &mut f32,
+    width: f32,
+    accent: [f32; 3],
+    palette: &ThemePalette,
+    scale: f32,
+) -> bool {
+    let mut changed = false;
+    let h = 22.0 * scale;
+    let btn_w = 32.0 * scale;
+    let gap = 5.0 * scale;
+    let sl_w = (width - btn_w - gap).max(90.0 * scale);
+
+    ui.allocate_ui_with_layout(
+        egui::vec2(width, h),
+        egui::Layout::left_to_right(egui::Align::Center),
+        |ui| {
+            ui.spacing_mut().item_spacing.x = gap;
+            let (rect, resp) = ui.allocate_exact_size(egui::vec2(sl_w, h), Sense::click_and_drag());
+            let active = resp.dragged() || resp.hovered();
+            if active {
+                ui.ctx().set_cursor_icon(CursorIcon::ResizeHorizontal);
+                set_hover_hint(
+                    ui.ctx(),
+                    if *hz_mode { "DELAY HZ" } else { "DELAY TIME" },
+                    if *hz_mode {
+                        tr_ctx(
+                            ui.ctx(),
+                            "Drag to sweep free delay repetition rate in Hz (0.5–20 Hz)",
+                            "Arrastra para ajustar la velocidad libre en Hz (0.5–20 Hz)",
+                        )
+                    } else {
+                        tr_ctx(
+                            ui.ctx(),
+                            "Drag to step rhythmic division (1/32, 1/16T, 1/16, 1/8T, 1/8, 1/4, 1/2, 1/1)",
+                            "Arrastra para cambiar la figura rítmica (1/32..1/1)",
+                        )
+                    },
+                );
+            }
+
+            let pad_x = 8.0 * scale;
+            let track_x0 = rect.min.x + pad_x;
+            let track_x1 = rect.max.x - pad_x;
+            let track_w = (track_x1 - track_x0).max(12.0);
+            let cy = rect.center().y;
+
+            if resp.clicked() || resp.dragged() {
+                if let Some(pos) = resp.interact_pointer_pos() {
+                    let u = ((pos.x - track_x0) / track_w).clamp(0.0, 1.0);
+                    if *hz_mode {
+                        let lo = 0.5_f32.ln();
+                        let hi = 20.0_f32.ln();
+                        let next = (lo + u * (hi - lo)).exp().clamp(0.5, 20.0);
+                        if (next - *rate_hz).abs() > 0.01 {
+                            *rate_hz = next;
+                            changed = true;
+                        }
+                    } else {
+                        let step = ((u * (SYNC_SLIDER_STEPS.len() - 1) as f32).round() as usize)
+                            .min(SYNC_SLIDER_STEPS.len() - 1);
+                        let next = SYNC_SLIDER_STEPS[step];
+                        if next != *sync {
+                            *sync = next;
+                            changed = true;
+                        }
+                    }
+                }
+            }
+
+            let u_cur = if *hz_mode {
+                let lo = 0.5_f32.ln();
+                let hi = 20.0_f32.ln();
+                ((rate_hz.clamp(0.5, 20.0).ln() - lo) / (hi - lo)).clamp(0.0, 1.0)
+            } else {
+                sync_to_step(*sync) as f32 / (SYNC_SLIDER_STEPS.len() - 1) as f32
+            };
+            let anim_u = ui.ctx().animate_value_with_time(
+                id.with("u"),
+                u_cur,
+                anim_time(ui.ctx(), 0.09),
+            );
+            let ht = ui.ctx().animate_bool_with_time(
+                id.with("h"),
+                active,
+                anim_time(ui.ctx(), 0.12),
+            );
+
+            let p = ui.painter_at(rect);
+            p.rect_filled(
+                rect,
+                2.5 * scale,
+                lerp_color(palette.well_fill, palette.bg_elevated, ht * 0.7),
+            );
+
+            // Track line + notch ticks
+            p.line_segment(
+                [egui::pos2(track_x0, cy), egui::pos2(track_x1, cy)],
+                Stroke::new(1.5 * scale, palette.border_strong),
+            );
+            if !*hz_mode {
+                for i in 0..SYNC_SLIDER_STEPS.len() {
+                    let tx = track_x0 + (i as f32 / (SYNC_SLIDER_STEPS.len() - 1) as f32) * track_w;
+                    p.line_segment(
+                        [
+                            egui::pos2(tx, cy - 3.5 * scale),
+                            egui::pos2(tx, cy + 3.5 * scale),
+                        ],
+                        Stroke::new(scale.max(0.8), palette.text_muted),
+                    );
+                }
+            }
+
+            let tx = track_x0 + anim_u * track_w;
+            p.line_segment(
+                [egui::pos2(track_x0, cy), egui::pos2(tx, cy)],
+                Stroke::new(2.5 * scale, accent_color(accent, 240)),
+            );
+
+            let badge_txt = if *hz_mode {
+                format!("{:.1}Hz", *rate_hz)
+            } else {
+                sync_label(*sync).to_string()
+            };
+            let badge_w = (36.0 * scale + ht * 6.0 * scale).min(track_w * 0.48);
+            let bx = tx.clamp(track_x0 + badge_w * 0.5 - 2.0 * scale, track_x1 - badge_w * 0.5 + 2.0 * scale);
+            let badge_rect = Rect::from_center_size(
+                egui::pos2(bx, cy),
+                egui::vec2(badge_w, (15.0 + ht * 2.0) * scale),
+            );
+            p.rect_filled(
+                badge_rect,
+                2.5 * scale,
+                lerp_color(accent_color(accent, 225), accent_color(accent, 255), ht),
+            );
+            p.text(
+                badge_rect.center(),
+                egui::Align2::CENTER_CENTER,
+                badge_txt,
+                font_micro(scale),
+                Color32::WHITE,
+            );
+
+            // Adjacent HZ toggle button
+            let (brect, bresp) = ui.allocate_exact_size(egui::vec2(btn_w, h), Sense::click());
+            if bresp.hovered() {
+                ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                set_hover_hint(
+                    ui.ctx(),
+                    "HZ MODE",
+                    tr_ctx(
+                        ui.ctx(),
+                        "Switch delay slider between BPM note divisions and Hz rate",
+                        "Alterna entre figuras rítmicas (BPM) y modo libre en Hz",
+                    ),
+                );
+            }
+            if bresp.clicked() {
+                *hz_mode = !*hz_mode;
+                changed = true;
+            }
+            let b_on = ui.ctx().animate_bool_with_time(
+                id.with("hz_on"),
+                *hz_mode,
+                anim_time(ui.ctx(), 0.14),
+            );
+            let bp = ui.painter_at(brect);
+            bp.rect_filled(
+                brect,
+                2.5 * scale,
+                lerp_color(palette.well_fill, accent_color(accent, 240), b_on),
+            );
+            bp.text(
+                brect.center(),
+                egui::Align2::CENTER_CENTER,
+                "HZ",
+                font_micro(scale),
+                lerp_color(palette.text_secondary, Color32::WHITE, b_on),
+            );
+        },
+    );
+
+    changed
+}
+
+/// Interactive 5-band parametric EQ editor attached to every FX card.
+/// - Band 0 = Highpass (left edge)
+/// - Bands 1..3 = Peaks
+/// - Band 4 = Lowpass (right edge)
+/// - Mouse wheel over any node adjusts its **Q** and sets `wheel_consumed = true`
+///   so the horizontal FX rack does not scroll simultaneously.
+/// Returns `(changed, wheel_consumed)`.
+#[allow(clippy::too_many_arguments)]
+pub fn ofv_fx_eq5_editor(
+    ui: &mut egui::Ui,
+    id: egui::Id,
+    eq: &mut Eq5Params,
+    sample_rate: f32,
+    accent: [f32; 3],
+    palette: &ThemePalette,
+    width: f32,
+    scale: f32,
+) -> (bool, bool) {
+    let mut changed = false;
+    let mut wheel_consumed = false;
+    let sr = sample_rate.max(8000.0);
+
+    let drag_key = id.with("eq_drag_band");
+    let mut drag_band: Option<usize> = ui.data(|d| d.get_temp::<usize>(drag_key));
+    let mut active_info: Option<String> = None;
+
+    ui.allocate_ui(egui::vec2(width, 62.0 * scale), |ui| {
+        ui.set_width(width);
+        ui.vertical(|ui| {
+            ui.spacing_mut().item_spacing.y = 0.0;
+            // Header strip: EQ 5 · SCROLL=Q   [FLAT]
+            ui.horizontal(|ui| {
+                ui.set_height(15.0 * scale);
+                ui.label(
+                    egui::RichText::new(tr_ctx(ui.ctx(), "EQ 5 · WHEEL = Q", "EQ 5 · RUEDA = Q"))
+                        .font(font_micro(scale * 0.92))
+                        .color(palette.text_muted),
+                );
+                let is_flat = eq.is_flat();
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let (frect, fresp) = ui.allocate_exact_size(
+                        egui::vec2(34.0 * scale, 13.0 * scale),
+                        Sense::click(),
+                    );
+                    if fresp.hovered() {
+                        set_hover_hint(
+                            ui.ctx(),
+                            "EQ FLAT",
+                            tr_ctx(
+                                ui.ctx(),
+                                "Reset all 5 EQ bands (HPF, 3 Peaks, LPF) to completely flat",
+                                "Reinicia las 5 bandas de EQ (HPF, 3 Peaks, LPF) a plano",
+                            ),
+                        );
+                    }
+                    if fresp.clicked() && !is_flat {
+                        *eq = Eq5Params::default();
+                        changed = true;
+                    }
+                    let fp = ui.painter_at(frect);
+                    fp.rect_filled(
+                        frect,
+                        2.0 * scale,
+                        if is_flat {
+                            palette.well_fill
+                        } else {
+                            accent_color(accent, 210)
+                        },
+                    );
+                    fp.text(
+                        frect.center(),
+                        egui::Align2::CENTER_CENTER,
+                        tr_ctx(ui.ctx(), "FLAT", "PLANO"),
+                        font_micro(scale * 0.85),
+                        if is_flat {
+                            palette.text_muted
+                        } else {
+                            Color32::WHITE
+                        },
+                    );
+                });
+            });
+            ui.add_space(2.0 * scale);
+
+            // EQ graph canvas (44 * scale)
+            let canvas_sz = egui::vec2(width, 44.0 * scale);
+            let (rect, resp) = ui.allocate_exact_size(canvas_sz, Sense::click_and_drag());
+            let inner = rect.shrink2(egui::vec2(6.0 * scale, 4.0 * scale));
+            let mid_y = inner.center().y;
+            let db_to_y = |db: f32| -> f32 {
+                (mid_y - (db.clamp(-18.0, 18.0) / 18.0) * (inner.height() * 0.46))
+                    .clamp(inner.min.y, inner.max.y)
+            };
+            let node_pos = |i: usize, params: &Eq5Params| -> egui::Pos2 {
+                let b = params.bands[i];
+                let x = inner.min.x + freq_to_norm(b.freq) * inner.width();
+                let y = match i {
+                    0 | 4 => mid_y,
+                    _ => db_to_y(b.gain_db),
+                };
+                egui::pos2(x, y)
+            };
+
+            let pointer_pos = ui.input(|i| i.pointer.hover_pos().or_else(|| i.pointer.latest_pos()));
+            let hovered_band = pointer_pos
+                .filter(|p| rect.contains(*p))
+                .and_then(|p| {
+                    let mut best: Option<(usize, f32)> = None;
+                    for i in 0..EQ5_BAND_COUNT {
+                        let d = node_pos(i, eq).distance(p);
+                        if d < 14.0 * scale && best.map_or(true, |(_, bd)| d < bd) {
+                            best = Some((i, d));
+                        }
+                    }
+                    best.map(|(i, _)| i)
+                });
+
+            if resp.hovered() {
+                set_hover_hint(
+                    ui.ctx(),
+                    "5-BAND EQ",
+                    tr_ctx(
+                        ui.ctx(),
+                        "Drag nodes (HPF, 3 Peaks, LPF). Hover node + scroll wheel = Q. Double-click = reset.",
+                        "Arrastra nodos (HPF, 3 Peaks, LPF). Rueda encima = Q. Doble clic = reset.",
+                    ),
+                );
+            }
+
+            if resp.drag_started() {
+                drag_band = hovered_band;
+                if let Some(b) = drag_band {
+                    ui.data_mut(|d| d.insert_temp::<usize>(drag_key, b));
+                }
+            }
+            if let Some(bi) = drag_band {
+                if resp.dragged() {
+                    if let Some(pos) = resp.interact_pointer_pos() {
+                        let u = ((pos.x - inner.min.x) / inner.width().max(1.0)).clamp(0.0, 1.0);
+                        let raw_f = norm_to_freq(u);
+                        let b = &mut eq.bands[bi];
+                        match bi {
+                            0 => b.freq = raw_f.clamp(20.0, 4000.0),
+                            4 => b.freq = raw_f.clamp(600.0, 20000.0),
+                            _ => {
+                                b.freq = raw_f.clamp(40.0, 16000.0);
+                                let gn = ((mid_y - pos.y) / (inner.height() * 0.46)).clamp(-1.0, 1.0);
+                                b.gain_db = (gn * 15.0).clamp(-15.0, 15.0);
+                            }
+                        }
+                        changed = true;
+                    }
+                }
+            }
+            if resp.drag_stopped() {
+                drag_band = None;
+                ui.data_mut(|d| d.remove::<usize>(drag_key));
+            }
+
+            if resp.double_clicked() {
+                if let Some(bi) = hovered_band {
+                    eq.reset_band(bi);
+                    changed = true;
+                }
+            }
+
+            // Mouse wheel controls Q on hovered (or actively dragged) band
+            if let Some(bi) = drag_band.or(hovered_band) {
+                let wheel_y = ui.input(|i| i.smooth_scroll_delta.y);
+                if wheel_y.abs() > 0.1 {
+                    let b = &mut eq.bands[bi];
+                    let (min_q, max_q) = if bi == 0 || bi == 4 {
+                        (0.4, 6.0)
+                    } else {
+                        (0.35, 8.0)
+                    };
+                    let delta = wheel_y * 0.012;
+                    let next_q = (b.q * (1.0 + delta)).clamp(min_q, max_q);
+                    if (next_q - b.q).abs() > 0.005 {
+                        b.q = next_q;
+                        changed = true;
+                    }
+                    wheel_consumed = true;
+                }
+                let b = eq.bands[bi];
+                active_info = Some(match bi {
+                    0 => format!("HP {} Q{:.1}", fmt_freq(b.freq), b.q),
+                    4 => format!("LP {} Q{:.1}", fmt_freq(b.freq), b.q),
+                    _ => format!("P{} {} {:+.1}dB Q{:.1}", bi, fmt_freq(b.freq), b.gain_db, b.q),
+                });
+            }
+
+            let painter = ui.painter_at(rect);
+            painter.rect_filled(rect, 2.5 * scale, palette.well_fill);
+
+            // 0 dB line
+            painter.line_segment(
+                [egui::pos2(inner.min.x, mid_y), egui::pos2(inner.max.x, mid_y)],
+                Stroke::new(scale.max(0.7), palette.border),
+            );
+
+            // Response curve + Bayer 4x4 shaded area
+            let is_flat = eq.is_flat();
+            let segs = ((inner.width() / (2.0 * scale)).floor() as usize).clamp(16, 120);
+            let mut pts = Vec::with_capacity(segs + 1);
+            let cell = (2.0 * scale).round().max(2.0);
+            let mut mesh = Mesh::default();
+            let fill_col = accent_color(accent, if is_flat { 36 } else { 98 });
+
+            for i in 0..=segs {
+                let u = i as f32 / segs as f32;
+                let freq = norm_to_freq(u);
+                let db = if is_flat {
+                    0.0
+                } else {
+                    eval_eq5_response_db(eq, freq, sr)
+                };
+                let px = inner.min.x + u * inner.width();
+                let py = db_to_y(db);
+                pts.push(egui::pos2(px, py));
+
+                if !is_flat && (py - mid_y).abs() > 1.5 {
+                    let (y0, y1) = if py < mid_y { (py, mid_y) } else { (mid_y, py) };
+                    let rows = ((y1 - y0) / cell).floor() as usize;
+                    for rr in 0..rows {
+                        if 0.65 > BAYER_4X4[((rr & 3) << 2) + (i & 3)] {
+                            push_solid_quad(
+                                &mut mesh,
+                                Rect::from_min_size(
+                                    egui::pos2(px, y0 + rr as f32 * cell),
+                                    egui::vec2(cell, cell),
+                                ),
+                                fill_col,
+                            );
+                        }
+                    }
+                }
+            }
+            if !mesh.indices.is_empty() {
+                painter.add(egui::Shape::mesh(mesh));
+            }
+            painter.add(egui::Shape::line(
+                pts,
+                Stroke::new(
+                    1.6 * scale,
+                    if is_flat {
+                        palette.text_muted
+                    } else {
+                        accent_color(accent, 255)
+                    },
+                ),
+            ));
+
+            // 5 draggable nodes
+            for i in 0..EQ5_BAND_COUNT {
+                let np = node_pos(i, eq);
+                let active_b = eq.band_is_active(i);
+                let is_hi = drag_band == Some(i) || hovered_band == Some(i);
+                let r = (if is_hi { 4.4 } else { 3.3 }) * scale;
+                let col = if is_hi {
+                    palette.text_primary
+                } else if active_b {
+                    accent_color(accent, 255)
+                } else {
+                    palette.text_muted
+                };
+                painter.circle_filled(np, r, col);
+                painter.circle_stroke(np, r, Stroke::new(scale.max(0.8), palette.card_bg));
+            }
+
+            if let Some(txt) = active_info {
+                let badge = Rect::from_min_size(
+                    egui::pos2(inner.min.x + 2.0 * scale, inner.min.y + 1.0 * scale),
+                    egui::vec2((txt.len() as f32 * 5.2 + 8.0) * scale, 13.0 * scale),
+                );
+                painter.rect_filled(badge, 2.0 * scale, palette.card_bg);
+                painter.text(
+                    badge.center(),
+                    egui::Align2::CENTER_CENTER,
+                    txt,
+                    font_micro(scale * 0.85),
+                    palette.text_primary,
+                );
+            }
+        });
+    });
+
+    (changed, wheel_consumed)
+}

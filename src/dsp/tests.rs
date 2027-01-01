@@ -404,10 +404,10 @@ fn buffer_and_fx_survive_sub_ulp_negative_wrap_and_nan() {
         let (rl, rr) = reverb.process_sample(s, -s, &rev_p);
         assert!(rl.is_finite() && rr.is_finite(), "reverb non-finite at {i}");
 
-        let (dl, dr) = delay.process_sample(s, -s, &dly_p, 120.0);
+        let (dl, dr) = delay.process_sample(s, -s, &dly_p, 120.0, 0, &tel);
         assert!(dl.is_finite() && dr.is_finite(), "delay non-finite at {i}");
 
-        let (gl, gr) = gdelay.process_sample(s, -s, &gdly_p, 120.0);
+        let (gl, gr) = gdelay.process_sample(s, -s, &gdly_p, 120.0, 1, &tel);
         assert!(gl.is_finite() && gr.is_finite(), "grain delay non-finite at {i}");
 
         let mode = match i % 5 {
@@ -422,7 +422,7 @@ fn buffer_and_fx_survive_sub_ulp_negative_wrap_and_nan() {
             depth: 1.0,
             ..Default::default()
         };
-        let (ml, mr) = modfx.process_sample(s, -s, &mod_p);
+        let (ml, mr) = modfx.process_sample(s, -s, &mod_p, 2, &tel);
         assert!(ml.is_finite() && mr.is_finite(), "modspace non-finite at {i}");
 
         let (bl, br) = databend.process_sample(s, -s, &db_p, 120.0, Some(i as i64), &tel);
@@ -541,4 +541,133 @@ fn ableton_and_daw_variable_buffers_and_sample_rates() {
         stretch.reset();
         rack.reset();
     }
+}
+
+#[test]
+fn independent_freeze_per_engine_and_defaults_unfrozen() {
+    use crate::params::EngineMode;
+    let params = OfvGrainParams::default();
+    assert!(!params.freeze.value());
+    assert!(!params.quantic_freeze.value());
+    assert!(!params.stretch_freeze.value());
+    assert!(!params.freeze_param_for(EngineMode::Cloud).value());
+    assert!(!params.freeze_param_for(EngineMode::Quantic).value());
+    assert!(!params.freeze_param_for(EngineMode::Stretch).value());
+
+    let c_ptr = params.freeze_param_for(EngineMode::Cloud) as *const _;
+    let q_ptr = params.freeze_param_for(EngineMode::Quantic) as *const _;
+    let s_ptr = params.freeze_param_for(EngineMode::Stretch) as *const _;
+    assert_ne!(c_ptr, q_ptr);
+    assert_ne!(q_ptr, s_ptr);
+    assert_ne!(c_ptr, s_ptr);
+}
+
+#[test]
+fn fx_default_mix_is_50_and_delay_100_wet_has_zero_dry_bleed() {
+    use crate::dsp::post::{DelayFx, DelayParams};
+    use crate::params::SyncDiv;
+
+    for kind in FxKind::ALL {
+        assert!((kind.default_mix() - 0.50).abs() < 1e-6);
+    }
+
+    let sr = 44100.0;
+    let tel = UiTelemetry::new();
+    let mut dly = DelayFx::new(sr);
+    let p = DelayParams {
+        sync: SyncDiv::Free,
+        time_ms: 200.0,
+        feedback: 0.5,
+        pingpong: 0.0,
+        damp: 0.0,
+        wow: 0.0,
+        duck: 0.0,
+        hz_mode: false,
+        rate_hz: 4.0,
+    };
+
+    // First impulse sample at mix = 100% wet MUST output zero dry bleed!
+    let (wl, wr) = dly.process_sample(1.0, 1.0, &p, 120.0, 0, &tel);
+    assert!(
+        wl.abs() < 1e-5 && wr.abs() < 1e-5,
+        "Expected 0 dry bleed on sample 0 of Delay, got ({wl}, {wr})"
+    );
+
+    // After ~200 ms, delayed echo MUST arrive and emit a ripple pulse!
+    let mut max_echo = 0.0_f32;
+    for _ in 0..10_000 {
+        let (l, r) = dly.process_sample(0.0, 0.0, &p, 120.0, 0, &tel);
+        max_echo = max_echo.max(l.abs().max(r.abs()));
+    }
+    assert!(max_echo > 0.25, "Expected delayed echo after 200ms, got {max_echo}");
+    assert!(tel.load_slot_pulse(0).0 >= 1, "Expected Delay to emit ripple pulse telemetry");
+}
+
+#[test]
+fn eq5_is_flat_by_default_and_shapes_hp_peaks_lp() {
+    use crate::dsp::eq5::{eval_eq5_response_db, Eq5Fx, Eq5Params};
+
+    let sr = 48000.0;
+    let mut eq_fx = Eq5Fx::new(sr);
+    let flat = Eq5Params::default();
+    assert!(flat.is_flat());
+    assert_eq!(eval_eq5_response_db(&flat, 100.0, sr), 0.0);
+    assert_eq!(eval_eq5_response_db(&flat, 1000.0, sr), 0.0);
+    let (l, r) = eq_fx.process_sample(0.42, -0.31, &flat);
+    assert_eq!((l, r), (0.42, -0.31));
+
+    let mut shaped = flat;
+    shaped.bands[0].freq = 500.0;
+    shaped.bands[2].freq = 1500.0;
+    shaped.bands[2].gain_db = 9.0;
+    shaped.bands[2].q = 2.0;
+    shaped.bands[4].freq = 6000.0;
+    assert!(!shaped.is_flat());
+    assert!(eval_eq5_response_db(&shaped, 60.0, sr) < -15.0);
+    assert!(eval_eq5_response_db(&shaped, 1500.0, sr) > 6.0);
+    assert!(eval_eq5_response_db(&shaped, 16000.0, sr) < -10.0);
+
+    for i in 0..2048 {
+        let s = (TAU * 440.0 * i as f32 / sr).sin() * 0.3;
+        let (ol, or) = eq_fx.process_sample(s, -s, &shaped);
+        assert!(ol.is_finite() && or.is_finite());
+    }
+}
+
+#[test]
+fn delay_and_grain_delay_hz_and_sync_modes_are_stable() {
+    use crate::dsp::post::{effective_delay_seconds, DelayFx, DelayParams, GrainDelayFx, GrainDelayParams};
+    use crate::params::SyncDiv;
+
+    let d_sync = effective_delay_seconds(SyncDiv::D1_8, false, 4.0, 300.0, 120.0);
+    assert!((d_sync - 0.25).abs() < 1e-4);
+    let d_hz = effective_delay_seconds(SyncDiv::D1_8, true, 5.0, 300.0, 120.0);
+    assert!((d_hz - 0.20).abs() < 1e-4);
+
+    let sr = 44100.0;
+    let tel = UiTelemetry::new();
+    let mut dly = DelayFx::new(sr);
+    let mut gdly = GrainDelayFx::new(sr);
+    let dp = DelayParams {
+        hz_mode: true,
+        rate_hz: 8.0,
+        ..Default::default()
+    };
+    let gp = GrainDelayParams {
+        hz_mode: true,
+        rate_hz: 6.0,
+        scatter: 0.7,
+        ..Default::default()
+    };
+
+    let mut g_energy = 0.0_f32;
+    for i in 0..16000 {
+        let s = (TAU * 220.0 * i as f32 / sr).sin() * 0.4;
+        let (dl, dr) = dly.process_sample(s, -s, &dp, 120.0, 1, &tel);
+        let (gl, gr) = gdly.process_sample(s, -s, &gp, 120.0, 2, &tel);
+        assert!(dl.is_finite() && dr.is_finite() && gl.is_finite() && gr.is_finite());
+        g_energy += gl.abs() + gr.abs();
+    }
+    assert!(g_energy > 10.0);
+    assert!(tel.load_slot_pulse(2).0 >= 1, "Expected GrainDelay to emit ripple pulses");
 }

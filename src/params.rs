@@ -332,6 +332,12 @@ pub struct OfvGrainParams {
     #[id = "freeze"]
     pub freeze: BoolParam,
 
+    #[id = "quantic_freeze"]
+    pub quantic_freeze: BoolParam,
+
+    #[id = "stretch_freeze"]
+    pub stretch_freeze: BoolParam,
+
     /// Independent Wet/Dry for the granular / stretch engine ONLY
     #[id = "mix"]
     pub grain_mix: FloatParam,
@@ -473,7 +479,9 @@ impl Default for OfvGrainParams {
                 .with_smoother(SmoothingStyle::Linear(15.0))
                 .with_value_to_string(pct_formatter())
                 .with_string_to_value(pct_parser()),
-            freeze: BoolParam::new("Freeze", false),
+            freeze: BoolParam::new("Cloud Freeze", false),
+            quantic_freeze: BoolParam::new("Quantic Freeze", false),
+            stretch_freeze: BoolParam::new("Stretch Freeze", false),
             grain_mix: FloatParam::new("Grain Mix", 0.50, FloatRange::Linear { min: 0.0, max: 1.0 })
                 .with_smoother(SmoothingStyle::Linear(12.0))
                 .with_value_to_string(pct_formatter())
@@ -618,6 +626,14 @@ impl Default for OfvGrainParams {
 }
 
 impl OfvGrainParams {
+    pub fn freeze_param_for(&self, engine: EngineMode) -> &BoolParam {
+        match engine {
+            EngineMode::Cloud => &self.freeze,
+            EngineMode::Quantic => &self.quantic_freeze,
+            EngineMode::Stretch => &self.stretch_freeze,
+        }
+    }
+
     pub fn preset_index_for(&self, engine: EngineMode) -> usize {
         let m = match engine {
             EngineMode::Cloud => &self.preset_idx_cloud,

@@ -22,33 +22,44 @@ extern "system" {
 }
 
 pub const BASE_WIDTH: f32 = 1120.0;
-pub const BASE_HEIGHT: f32 = 840.0;
+pub const BASE_HEIGHT_COMPACT: f32 = 650.0;
+pub const BASE_HEIGHT_EXPANDED: f32 = 936.0;
+pub const BASE_HEIGHT: f32 = BASE_HEIGHT_COMPACT;
 pub const DEFAULT_SCALE: f32 = 1.25;
 pub const MIN_SCALE: f32 = 0.75;
 pub const MAX_SCALE: f32 = 1.85;
 
-/// Snap any `(width, height)` to exact 4:3 aspect ratio clamped to `[MIN_SCALE, MAX_SCALE]`.
+/// Snap any `(width, height)` to the active base aspect ratio clamped to `[MIN_SCALE, MAX_SCALE]`.
+#[inline]
+pub fn snap_to_aspect_size_for_height(width: u32, height: u32, base_h: f32) -> (u32, u32) {
+    let bh = base_h.max(400.0);
+    let sx = width as f32 / BASE_WIDTH;
+    let sy = height as f32 / bh;
+    let s = (0.5 * (sx + sy)).clamp(MIN_SCALE, MAX_SCALE);
+    ((BASE_WIDTH * s).round() as u32, (bh * s).round() as u32)
+}
+
 #[inline]
 pub fn snap_to_aspect_size(width: u32, height: u32) -> (u32, u32) {
-    let sx = width as f32 / BASE_WIDTH;
-    let sy = height as f32 / BASE_HEIGHT;
-    let s = (0.5 * (sx + sy)).clamp(MIN_SCALE, MAX_SCALE);
+    snap_to_aspect_size_for_height(width, height, BASE_HEIGHT_COMPACT)
+}
+
+#[inline]
+pub fn size_for_scale_and_height(scale: f32, base_h: f32) -> (u32, u32) {
+    let s = scale.clamp(MIN_SCALE, MAX_SCALE);
     (
         (BASE_WIDTH * s).round() as u32,
-        (BASE_HEIGHT * s).round() as u32,
+        (base_h.max(400.0) * s).round() as u32,
     )
 }
 
 #[inline]
 pub fn size_for_scale(scale: f32) -> (u32, u32) {
-    let s = scale.clamp(MIN_SCALE, MAX_SCALE);
-    (
-        (BASE_WIDTH * s).round() as u32,
-        (BASE_HEIGHT * s).round() as u32,
-    )
+    size_for_scale_and_height(scale, BASE_HEIGHT_COMPACT)
 }
 
-/// Persistent window state locked to exact 4:3 (`BASE_WIDTH : BASE_HEIGHT`) scaling.
+/// Persistent window state locked to exact uniform scaling while supporting dynamic
+/// compact (0 FX cards) ↔ expanded (1+ FX cards or picker open) height transitions.
 #[derive(Debug, Serialize, Deserialize)]
 pub struct AspectWindowState {
     #[serde(with = "nih_plug::params::persist::serialize_atomic_cell")]
@@ -58,13 +69,28 @@ pub struct AspectWindowState {
     requested_size: AtomicCell<Option<(u32, u32)>>,
 
     #[serde(skip)]
+    base_height: AtomicCell<f32>,
+
+    #[serde(skip)]
+    user_scale: AtomicCell<f32>,
+
+    #[serde(skip)]
     open: AtomicBool,
 }
 
 impl<'a> PersistentField<'a, AspectWindowState> for Arc<AspectWindowState> {
     fn set(&self, new_value: AspectWindowState) {
         let (w, h) = new_value.size.load();
-        self.size.store(snap_to_aspect_size(w, h));
+        let bh = if h as f32 / (w.max(1) as f32) > 0.72 {
+            BASE_HEIGHT_EXPANDED
+        } else {
+            BASE_HEIGHT_COMPACT
+        };
+        let snapped = snap_to_aspect_size_for_height(w, h, bh);
+        self.base_height.store(bh);
+        self.user_scale
+            .store((snapped.0 as f32 / BASE_WIDTH).clamp(MIN_SCALE, MAX_SCALE));
+        self.size.store(snapped);
     }
 
     fn map<F, R>(&self, f: F) -> R
@@ -77,16 +103,57 @@ impl<'a> PersistentField<'a, AspectWindowState> for Arc<AspectWindowState> {
 
 impl AspectWindowState {
     pub fn from_size(width: u32, height: u32) -> Arc<Self> {
+        let bh = if height as f32 / (width.max(1) as f32) > 0.72 {
+            BASE_HEIGHT_EXPANDED
+        } else {
+            BASE_HEIGHT_COMPACT
+        };
+        let snapped = snap_to_aspect_size_for_height(width, height, bh);
+        let scale = (snapped.0 as f32 / BASE_WIDTH).clamp(MIN_SCALE, MAX_SCALE);
         Arc::new(Self {
-            size: AtomicCell::new(snap_to_aspect_size(width, height)),
+            size: AtomicCell::new(snapped),
             requested_size: AtomicCell::new(None),
+            base_height: AtomicCell::new(bh),
+            user_scale: AtomicCell::new(scale),
             open: AtomicBool::new(false),
         })
     }
 
     pub fn from_scale(scale: f32) -> Arc<Self> {
-        let (w, h) = size_for_scale(scale);
-        Self::from_size(w, h)
+        let clamped = scale.clamp(MIN_SCALE, MAX_SCALE);
+        let sz = size_for_scale_and_height(clamped, BASE_HEIGHT_COMPACT);
+        Arc::new(Self {
+            size: AtomicCell::new(sz),
+            requested_size: AtomicCell::new(None),
+            base_height: AtomicCell::new(BASE_HEIGHT_COMPACT),
+            user_scale: AtomicCell::new(clamped),
+            open: AtomicBool::new(false),
+        })
+    }
+
+    pub fn base_height(&self) -> f32 {
+        let bh = self.base_height.load();
+        if bh < 400.0 {
+            BASE_HEIGHT_COMPACT
+        } else {
+            bh
+        }
+    }
+
+    pub fn set_rack_expanded(&self, expanded: bool) {
+        let target_bh = if expanded {
+            BASE_HEIGHT_EXPANDED
+        } else {
+            BASE_HEIGHT_COMPACT
+        };
+        let cur_bh = self.base_height();
+        if (target_bh - cur_bh).abs() > 1.0 {
+            self.base_height.store(target_bh);
+            let scale = self.current_scale();
+            self.user_scale.store(scale);
+            self.requested_size
+                .store(Some(size_for_scale_and_height(scale, target_bh)));
+        }
     }
 
     pub fn size(&self) -> (u32, u32) {
@@ -94,14 +161,21 @@ impl AspectWindowState {
     }
 
     pub fn current_scale(&self) -> f32 {
+        let us = self.user_scale.load();
+        if us >= MIN_SCALE && us <= MAX_SCALE {
+            return us;
+        }
         let (w, h) = self.size.load();
+        let bh = self.base_height();
         (w as f32 / BASE_WIDTH)
-            .min(h as f32 / BASE_HEIGHT)
+            .min(h as f32 / bh)
             .clamp(MIN_SCALE, MAX_SCALE)
     }
 
     pub fn request_scale(&self, scale: f32) {
-        let next = size_for_scale(scale);
+        let clamped = scale.clamp(MIN_SCALE, MAX_SCALE);
+        self.user_scale.store(clamped);
+        let next = size_for_scale_and_height(clamped, self.base_height());
         self.requested_size.store(Some(next));
     }
 
@@ -233,7 +307,8 @@ where
                 let setter = ParamSetter::new(context.as_ref());
 
                 if let Some(new_size) = window_state.requested_size.swap(None) {
-                    let locked = snap_to_aspect_size(new_size.0, new_size.1);
+                    let bh = window_state.base_height();
+                    let locked = snap_to_aspect_size_for_height(new_size.0, new_size.1, bh);
                     window_state.size.store(locked);
                     if context.request_resize() {
                         let sf = scaling_factor.unwrap_or_else(|| egui_ctx.pixels_per_point());
@@ -251,7 +326,9 @@ where
                             egui_ctx.screen_rect().height().round() as u32,
                         );
                         if cur.0 >= 100 && cur.1 >= 100 {
-                            window_state.size.store(snap_to_aspect_size(cur.0, cur.1));
+                            window_state
+                                .size
+                                .store(snap_to_aspect_size_for_height(cur.0, cur.1, bh));
                         }
                     }
                 }

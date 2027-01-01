@@ -27,7 +27,9 @@ pub struct OfvGrain {
     recorder: Arc<CaptureRecorder>,
     rack_bridge: Arc<RackBridge>,
 
-    ring_buffer: StereoRingBuffer,
+    cloud_buffer: StereoRingBuffer,
+    quantic_buffer: StereoRingBuffer,
+    stretch_buffer: StereoRingBuffer,
     cloud: CloudEngine,
     quantic: QuanticEngine,
     stretch: StretchEngine,
@@ -63,7 +65,9 @@ impl Default for OfvGrain {
             telemetry: Arc::new(UiTelemetry::new()),
             recorder: Arc::new(CaptureRecorder::new(sr)),
             rack_bridge,
-            ring_buffer: StereoRingBuffer::new(sr),
+            cloud_buffer: StereoRingBuffer::new(sr),
+            quantic_buffer: StereoRingBuffer::new(sr),
+            stretch_buffer: StereoRingBuffer::new(sr),
             cloud: CloudEngine::new(sr),
             quantic: QuanticEngine::new(sr),
             stretch: StretchEngine::new(),
@@ -151,7 +155,9 @@ impl Plugin for OfvGrain {
     ) -> bool {
         let sr = buffer_config.sample_rate.max(8000.0);
         self.sample_rate = sr;
-        self.ring_buffer.resize(sr);
+        self.cloud_buffer.resize(sr);
+        self.quantic_buffer.resize(sr);
+        self.stretch_buffer.resize(sr);
         self.cloud.set_sample_rate(sr);
         self.quantic.set_sample_rate(sr);
         self.stretch.reset();
@@ -182,7 +188,9 @@ impl Plugin for OfvGrain {
     }
 
     fn reset(&mut self) {
-        self.ring_buffer.clear();
+        self.cloud_buffer.clear();
+        self.quantic_buffer.clear();
+        self.stretch_buffer.clear();
         self.cloud.reset();
         self.quantic.reset();
         self.stretch.reset();
@@ -206,9 +214,15 @@ impl Plugin for OfvGrain {
         // Apply any queued dynamic FX card changes (non-blocking try_lock, zero alloc/free!)
         self.rack.sync_commands(&self.rack_bridge);
 
-        let freeze = self.params.freeze.value();
-        self.ring_buffer
-            .set_mode(if freeze { BufferMode::Frozen } else { BufferMode::Live });
+        let c_freeze = self.params.freeze.value();
+        let q_freeze = self.params.quantic_freeze.value();
+        let s_freeze = self.params.stretch_freeze.value();
+        self.cloud_buffer
+            .set_mode(if c_freeze { BufferMode::Frozen } else { BufferMode::Live });
+        self.quantic_buffer
+            .set_mode(if q_freeze { BufferMode::Frozen } else { BufferMode::Live });
+        self.stretch_buffer
+            .set_mode(if s_freeze { BufferMode::Frozen } else { BufferMode::Live });
 
         // Dynamic PDC: 0 samples for CLOUD/QUANTIC (including morph), 16384 ONLY in STRETCH.
         // Playheads are strictly independent across CLOUD, QUANTIC, and STRETCH!
@@ -281,8 +295,35 @@ impl Plugin for OfvGrain {
             let grain_mix = self.params.grain_mix.smoothed.next().clamp(0.0, 1.0);
             let post_mix = self.params.post_mix.smoothed.next().clamp(0.0, 1.0);
 
-            self.ring_buffer.push(dry_l, dry_r);
-            self.ring_buffer.update_telemetry(&self.telemetry);
+            self.cloud_buffer.push(dry_l, dry_r);
+            self.quantic_buffer.push(dry_l, dry_r);
+            self.stretch_buffer.push(dry_l, dry_r);
+            self.cloud_buffer.update_telemetry_target(
+                &self.telemetry.cloud_waveform_peaks,
+                &self.telemetry.cloud_write_head_norm,
+                &self.telemetry.cloud_frozen,
+            );
+            self.quantic_buffer.update_telemetry_target(
+                &self.telemetry.quantic_waveform_peaks,
+                &self.telemetry.quantic_write_head_norm,
+                &self.telemetry.quantic_frozen,
+            );
+            self.telemetry
+                .stretch_frozen
+                .store(s_freeze, Ordering::Relaxed);
+            // Keep legacy fields mirrored to the currently active engine
+            let active_frozen = match self.active_engine {
+                EngineMode::Cloud => c_freeze,
+                EngineMode::Quantic => q_freeze,
+                EngineMode::Stretch => s_freeze,
+            };
+            self.telemetry.is_frozen.store(active_frozen, Ordering::Relaxed);
+            let active_head = if self.active_engine == EngineMode::Quantic {
+                self.telemetry.quantic_write_head_norm.load(Ordering::Relaxed)
+            } else {
+                self.telemetry.cloud_write_head_norm.load(Ordering::Relaxed)
+            };
+            self.telemetry.write_head_norm.store(active_head, Ordering::Relaxed);
 
             // Stage 1: Active Granular / Spectral Stretch Engine (0-ms parallel CLOUD ↔ QUANTIC morph)
             let (eng_l, eng_r) = if grain_mix <= 0.001 {
@@ -291,20 +332,20 @@ impl Plugin for OfvGrain {
             } else {
                 let (mut wl, mut wr) = if self.active_engine == EngineMode::Stretch {
                     self.stretch
-                        .process_sample(&self.ring_buffer, &stretch_p, &self.telemetry)
+                        .process_sample(&self.stretch_buffer, &stretch_p, &self.telemetry)
                 } else if morph <= 0.004 {
                     self.cloud
-                        .process_sample(&mut self.ring_buffer, &cloud_p, &self.telemetry)
+                        .process_sample(&mut self.cloud_buffer, &cloud_p, &self.telemetry)
                 } else if morph >= 0.996 {
                     self.quantic
-                        .process_sample(&self.ring_buffer, &quantic_p, &self.telemetry)
+                        .process_sample(&self.quantic_buffer, &quantic_p, &self.telemetry)
                 } else {
                     let (cl, cr) = self
                         .cloud
-                        .process_sample(&mut self.ring_buffer, &cloud_p, &self.telemetry);
+                        .process_sample(&mut self.cloud_buffer, &cloud_p, &self.telemetry);
                     let (ql, qr) = self
                         .quantic
-                        .process_sample(&self.ring_buffer, &quantic_p, &self.telemetry);
+                        .process_sample(&self.quantic_buffer, &quantic_p, &self.telemetry);
                     let g_q = (morph * FRAC_PI_2).sin();
                     let g_c = (morph * FRAC_PI_2).cos();
                     (cl * g_c + ql * g_q, cr * g_c + qr * g_q)
@@ -314,15 +355,15 @@ impl Plugin for OfvGrain {
                     let (pl, pr) = match self.prev_engine {
                         EngineMode::Cloud => {
                             self.cloud
-                                .process_sample(&mut self.ring_buffer, &cloud_p, &self.telemetry)
+                                .process_sample(&mut self.cloud_buffer, &cloud_p, &self.telemetry)
                         }
                         EngineMode::Quantic => {
                             self.quantic
-                                .process_sample(&self.ring_buffer, &quantic_p, &self.telemetry)
+                                .process_sample(&self.quantic_buffer, &quantic_p, &self.telemetry)
                         }
                         EngineMode::Stretch => {
                             self.stretch
-                                .process_sample(&self.ring_buffer, &stretch_p, &self.telemetry)
+                                .process_sample(&self.stretch_buffer, &stretch_p, &self.telemetry)
                         }
                     };
                     let g_new = (self.xfade_pos * FRAC_PI_2).sin();

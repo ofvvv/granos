@@ -127,19 +127,34 @@ impl StereoRingBuffer {
     /// Update the lock-free UI waveform display peak array periodically.
     #[inline]
     pub fn update_telemetry(&mut self, telemetry: &UiTelemetry) {
-        telemetry.is_frozen.store(self.mode == BufferMode::Frozen, Ordering::Relaxed);
+        self.update_telemetry_target(
+            &telemetry.waveform_peaks,
+            &telemetry.write_head_norm,
+            &telemetry.is_frozen,
+        );
+    }
+
+    /// Update an arbitrary per-engine waveform peak buffer + write head + frozen indicator.
+    #[inline]
+    pub fn update_telemetry_target(
+        &mut self,
+        peaks: &[atomic_float::AtomicF32; WAVEFORM_BARS],
+        write_head: &atomic_float::AtomicF32,
+        frozen_flag: &std::sync::atomic::AtomicBool,
+    ) {
+        frozen_flag.store(self.mode == BufferMode::Frozen, Ordering::Relaxed);
         let head_norm = self.write_idx as f32 / self.len as f32;
-        telemetry.write_head_norm.store(head_norm, Ordering::Relaxed);
+        write_head.store(head_norm, Ordering::Relaxed);
 
         if self.mode == BufferMode::Live && self.samples_since_peak >= 64 {
             let bar = ((self.write_idx * WAVEFORM_BARS) / self.len).min(WAVEFORM_BARS - 1);
             let peak = self.peak_acc.min(1.0);
             if bar != self.last_bar_idx {
-                telemetry.waveform_peaks[bar].store(peak, Ordering::Relaxed);
+                peaks[bar].store(peak, Ordering::Relaxed);
                 self.last_bar_idx = bar;
             } else {
-                let prev = telemetry.waveform_peaks[bar].load(Ordering::Relaxed);
-                telemetry.waveform_peaks[bar].store(prev.max(peak), Ordering::Relaxed);
+                let prev = peaks[bar].load(Ordering::Relaxed);
+                peaks[bar].store(prev.max(peak), Ordering::Relaxed);
             }
             self.peak_acc *= 0.25;
             self.samples_since_peak = 0;

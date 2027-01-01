@@ -423,6 +423,8 @@ const DELAY_PRESETS: &[FxFactoryPreset] = &[
                 damp: 0.34,
                 wow: 0.14,
                 duck: 0.22,
+                hz_mode: false,
+                rate_hz: 4.0,
             })
         },
     },
@@ -438,6 +440,8 @@ const DELAY_PRESETS: &[FxFactoryPreset] = &[
                 damp: 0.68,
                 wow: 0.56,
                 duck: 0.28,
+                hz_mode: false,
+                rate_hz: 4.0,
             })
         },
     },
@@ -453,6 +457,8 @@ const DELAY_PRESETS: &[FxFactoryPreset] = &[
                 damp: 0.48,
                 wow: 0.10,
                 duck: 0.0,
+                hz_mode: false,
+                rate_hz: 4.0,
             })
         },
     },
@@ -468,6 +474,8 @@ const DELAY_PRESETS: &[FxFactoryPreset] = &[
                 damp: 0.40,
                 wow: 0.22,
                 duck: 0.68,
+                hz_mode: false,
+                rate_hz: 4.0,
             })
         },
     },
@@ -483,6 +491,8 @@ const DELAY_PRESETS: &[FxFactoryPreset] = &[
                 damp: 0.52,
                 wow: 0.40,
                 duck: 0.16,
+                hz_mode: false,
+                rate_hz: 4.0,
             })
         },
     },
@@ -502,6 +512,8 @@ const GRAIN_DELAY_PRESETS: &[FxFactoryPreset] = &[
                 scatter: 0.58,
                 reverse: 0.18,
                 spread: 0.86,
+                hz_mode: false,
+                rate_hz: 4.0,
             })
         },
     },
@@ -518,6 +530,8 @@ const GRAIN_DELAY_PRESETS: &[FxFactoryPreset] = &[
                 scatter: 0.72,
                 reverse: 0.94,
                 spread: 0.92,
+                hz_mode: false,
+                rate_hz: 4.0,
             })
         },
     },
@@ -534,6 +548,8 @@ const GRAIN_DELAY_PRESETS: &[FxFactoryPreset] = &[
                 scatter: 0.88,
                 reverse: 0.32,
                 spread: 0.96,
+                hz_mode: false,
+                rate_hz: 4.0,
             })
         },
     },
@@ -550,6 +566,8 @@ const GRAIN_DELAY_PRESETS: &[FxFactoryPreset] = &[
                 scatter: 0.22,
                 reverse: 0.10,
                 spread: 0.74,
+                hz_mode: false,
+                rate_hz: 4.0,
             })
         },
     },
@@ -566,6 +584,8 @@ const GRAIN_DELAY_PRESETS: &[FxFactoryPreset] = &[
                 scatter: 0.64,
                 reverse: 0.38,
                 spread: 0.90,
+                hz_mode: false,
+                rate_hz: 4.0,
             })
         },
     },
