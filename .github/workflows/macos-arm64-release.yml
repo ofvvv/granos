@@ -17,6 +17,8 @@ permissions:
 jobs:
   build-macos-arm64:
     runs-on: macos-15
+    env:
+      RUSTUP_TOOLCHAIN: stable
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4

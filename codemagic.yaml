@@ -1,0 +1,35 @@
+workflows:
+  macos-arm64-installer:
+    name: granos macOS ARM64 Installer
+    max_build_duration: 30
+    instance_type: mac_mini_m2
+    environment:
+      vars:
+        RUSTUP_TOOLCHAIN: stable
+        MACOSX_DEPLOYMENT_TARGET: "11.0"
+    cache:
+      cache_paths:
+        - $HOME/.cargo/registry
+        - $HOME/.cargo/git
+    scripts:
+      - name: Ensure Rust stable toolchain (Apple Silicon)
+        script: |
+          export PATH="$HOME/.cargo/bin:$PATH"
+          if ! command -v rustup >/dev/null 2>&1; then
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain stable
+          fi
+          rustup toolchain install stable
+          rustc --version
+          cargo --version
+          uname -m
+      - name: Run unit tests on Apple Silicon
+        script: |
+          export PATH="$HOME/.cargo/bin:$PATH"
+          cargo test --lib
+      - name: Build, verify, and package macOS ARM64 .pkg installer
+        script: |
+          export PATH="$HOME/.cargo/bin:$PATH"
+          bash packaging/macos/build_installer.sh
+    artifacts:
+      - dist/*.pkg
+      - dist/*.sha256

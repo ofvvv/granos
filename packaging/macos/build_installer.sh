@@ -11,6 +11,9 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
 cd "$REPO_ROOT"
 
+export PATH="$HOME/.cargo/bin:$PATH"
+export RUSTUP_TOOLCHAIN="stable"
+
 VERSION="$(grep -E '^version = "' Cargo.toml | head -n 1 | sed -E 's/version = "([^"]+)"/\1/')"
 if [[ -z "$VERSION" ]]; then
   echo "ERROR: Could not extract version from Cargo.toml" >&2
