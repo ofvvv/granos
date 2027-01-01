@@ -214,7 +214,7 @@ fn dynamic_rack_supports_unlimited_cards_reorder_and_json_roundtrip() {
     let midi = crate::dsp::midi::MidiState::default();
     for i in 0..8192 {
         let s = (TAU * 220.0 * i as f32 / sr).sin() * 0.4;
-        let (l, r) = engine.process_sample(s, s, 128.0, Some(i as i64), &midi, &tel);
+        let (l, r) = engine.process_sample(s, s, 0.0, 0.0, 128.0, Some(i as i64), &midi, &tel);
         assert!(l.is_finite() && r.is_finite());
         assert!(l.abs() < 12.0 && r.abs() < 12.0);
     }
@@ -554,6 +554,8 @@ fn ableton_and_daw_variable_buffers_and_sample_rates() {
                 let (fl, fr) = rack.process_sample(
                     0.33 * (cl + ql + sl),
                     0.33 * (cr + qr + sr_out),
+                    0.0,
+                    0.0,
                     128.0,
                     Some(sample_idx as i64),
                     &crate::dsp::midi::MidiState::default(),
@@ -883,41 +885,95 @@ fn all_5_new_fx_dsp_and_polyphonic_midi_vocoder_are_stable() {
         assert!(energy > 10.0, "MorphFilter {mode:?} silent");
     }
 
-    // 3. Two stacked Vocoders: standalone chord (no MIDI) + polyphonic 3-note MIDI chord
+    // 3. Vocoder: Spectral default (no MIDI/SC) + band_gains sculpting + 2 stacked Ext SC + MIDI + Whisper + Self-Robot
     let mut v1 = VocoderFx::new(sr);
     let mut v2 = VocoderFx::new(sr);
-    let vp1 = VocoderParams {
-        carrier: VocoderCarrier::AutoMidiSaw,
-        bands: 24.0,
-        unvoiced: 0.45,
-        ..Default::default()
-    };
-    let vp2 = VocoderParams {
-        carrier: VocoderCarrier::AutoMidiSuper,
-        bands: 16.0,
-        formant: 4.0,
-        ..Default::default()
-    };
-    let mut e_auto = 0.0_f32;
-    let mut e_midi = 0.0_f32;
-    for i in 0..8000 {
+    let vp_spec = VocoderParams::default();
+    assert_eq!(vp_spec.carrier, VocoderCarrier::Spectral);
+    let mut vp_spec_cut = vp_spec.clone();
+    vp_spec_cut.band_gains = [0.0; 16];
+    let mut e_spec = 0.0_f32;
+    let mut e_spec_cut = 0.0_f32;
+    for i in 0..6000 {
         let s = (TAU * 220.0 * i as f32 / sr).sin() * 0.45
-            + (TAU * 880.0 * i as f32 / sr).sin() * 0.25;
-        let (a1l, a1r) = v1.process_sample(s, -s, &vp1, &empty_midi, &tel);
-        let (a2l, a2r) = v2.process_sample(a1l, a1r, &vp2, &empty_midi, &tel);
-        assert!(a2l.is_finite() && a2r.is_finite());
-        e_auto += a2l.abs() + a2r.abs();
+            + (TAU * 1320.0 * i as f32 / sr).sin() * 0.25;
+        let (l, r) = v1.process_sample(s, s * 0.9, 0.0, 0.0, &vp_spec, &empty_midi, &tel);
+        assert!(l.is_finite() && r.is_finite());
+        e_spec += l.abs() + r.abs();
     }
-    for i in 0..8000 {
+    v1.reset();
+    for i in 0..6000 {
         let s = (TAU * 220.0 * i as f32 / sr).sin() * 0.45
-            + (TAU * 5200.0 * i as f32 / sr).sin() * 0.25;
-        let (m1l, m1r) = v1.process_sample(s, -s, &vp1, &chord_midi, &tel);
-        let (m2l, m2r) = v2.process_sample(m1l, m1r, &vp2, &chord_midi, &tel);
+            + (TAU * 1320.0 * i as f32 / sr).sin() * 0.25;
+        let (l, r) = v1.process_sample(s, s * 0.9, 0.0, 0.0, &vp_spec_cut, &empty_midi, &tel);
+        e_spec_cut += l.abs() + r.abs();
+    }
+    assert!(e_spec > 20.0, "Vocoder Spectral default should be strongly audible with no MIDI/SC, got {e_spec}");
+    assert!(e_spec_cut < e_spec * 0.5, "Band gain curve must visibly attenuate output: {e_spec_cut} vs {e_spec}");
+
+    // Ext / MIDI mode with 2 stacked Vocoders fed external stereo sidechain carrier
+    v1.reset();
+    v2.reset();
+    let vp_ext = VocoderParams {
+        carrier: VocoderCarrier::ExtSidechainMidi,
+        bands: 24.0,
+        unvoiced: 0.35,
+        ..Default::default()
+    };
+    let mut e_ext = 0.0_f32;
+    let mut e_midi = 0.0_f32;
+    let mut e_wait = 0.0_f32;
+    for i in 0..6000 {
+        let m = (TAU * 220.0 * i as f32 / sr).sin() * 0.45
+            + (TAU * 880.0 * i as f32 / sr).sin() * 0.25;
+        let sc = (TAU * 261.6 * i as f32 / sr).sin() * 0.40
+            + (TAU * 523.2 * i as f32 / sr).sin() * 0.30
+            + (TAU * 784.0 * i as f32 / sr).sin() * 0.20;
+        let (a1l, a1r) = v1.process_sample(m, m, sc, -sc * 0.8, &vp_ext, &empty_midi, &tel);
+        let (a2l, a2r) = v2.process_sample(a1l, a1r, sc, sc, &vp_ext, &empty_midi, &tel);
+        assert!(a2l.is_finite() && a2r.is_finite());
+        e_ext += a2l.abs() + a2r.abs();
+    }
+    v1.reset();
+    v2.reset();
+    for i in 0..6000 {
+        let m = (TAU * 220.0 * i as f32 / sr).sin() * 0.45
+            + (TAU * 1100.0 * i as f32 / sr).sin() * 0.25;
+        let (m1l, m1r) = v1.process_sample(m, m, 0.0, 0.0, &vp_ext, &chord_midi, &tel);
+        let (m2l, m2r) = v2.process_sample(m1l, m1r, 0.0, 0.0, &vp_ext, &chord_midi, &tel);
         assert!(m2l.is_finite() && m2r.is_finite());
         e_midi += m2l.abs() + m2r.abs();
     }
-    assert!(e_auto > 5.0, "Vocoder standalone chord mode should be audible");
-    assert!(e_midi > 5.0, "Vocoder polyphonic MIDI mode should be audible");
+    v1.reset();
+    let vp_wait = VocoderParams {
+        unvoiced: 0.0,
+        ..vp_ext.clone()
+    };
+    for i in 0..2000 {
+        let m = (TAU * 220.0 * i as f32 / sr).sin() * 0.45;
+        let (wl, wr) = v1.process_sample(m, m, 0.0, 0.0, &vp_wait, &empty_midi, &tel);
+        e_wait += wl.abs() + wr.abs();
+    }
+    assert!(e_ext > 10.0, "Vocoder Ext sidechain mode should be audible, got {e_ext}");
+    assert!(e_midi > 10.0, "Vocoder MIDI fallback mode should be audible, got {e_midi}");
+    assert!(e_wait < 1e-3, "Vocoder Ext/MIDI mode with no SC & no MIDI must stay silent, got {e_wait}");
+
+    // Whisper & Self-Robot modes
+    for mode in [VocoderCarrier::Whisper, VocoderCarrier::SelfRobot] {
+        v1.reset();
+        let vp = VocoderParams {
+            carrier: mode,
+            ..Default::default()
+        };
+        let mut e = 0.0_f32;
+        for i in 0..4000 {
+            let m = (TAU * 330.0 * i as f32 / sr).sin() * 0.45;
+            let (l, r) = v1.process_sample(m, -m, 0.0, 0.0, &vp, &empty_midi, &tel);
+            assert!(l.is_finite() && r.is_finite(), "Vocoder {mode:?} non-finite");
+            e += l.abs() + r.abs();
+        }
+        assert!(e > 10.0, "Vocoder {mode:?} should be audible, got {e}");
+    }
 
     // 4. Dynamics (Over-Top boosts quiet -35 dB, tames loud 0.9, keeps silence clean)
     let mut dyn_fx = DynamicsFx::new(sr);

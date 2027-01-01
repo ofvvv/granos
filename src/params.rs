@@ -309,46 +309,44 @@ pub enum MorphFilterType {
 
 #[derive(Enum, PartialEq, Eq, Clone, Copy, Debug, Serialize, Deserialize)]
 pub enum VocoderCarrier {
-    #[id = "auto_midi_saw"]
-    #[name = "Saw / MIDI"]
-    AutoMidiSaw,
-    #[id = "auto_midi_pulse"]
-    #[name = "Pulse / MIDI"]
-    AutoMidiPulse,
-    #[id = "auto_midi_choir"]
-    #[name = "Choir / MIDI"]
-    AutoMidiChoir,
-    #[id = "auto_midi_super"]
-    #[name = "Super / MIDI"]
-    AutoMidiSuper,
-    #[id = "noise_whisper"]
+    #[id = "spectral"]
+    #[name = "Spectral"]
+    Spectral,
+    #[id = "ext_midi"]
+    #[name = "Ext / MIDI"]
+    ExtSidechainMidi,
+    #[id = "whisper"]
     #[name = "Whisper"]
-    NoiseWhisper,
-    #[id = "self_mod"]
+    Whisper,
+    #[id = "self_robot"]
     #[name = "Self-Robot"]
-    SelfMod,
+    SelfRobot,
 }
 
 #[derive(Enum, PartialEq, Eq, Clone, Copy, Debug, Serialize, Deserialize)]
-pub enum VocoderChord {
-    #[id = "root"]
-    #[name = "Unison"]
-    Root,
-    #[id = "fifth"]
-    #[name = "5th"]
-    Fifth,
-    #[id = "minor"]
-    #[name = "Minor"]
-    Minor,
-    #[id = "major"]
-    #[name = "Major"]
-    Major,
-    #[id = "min7"]
-    #[name = "Min7"]
-    Min7,
-    #[id = "maj9"]
-    #[name = "Maj9"]
-    Maj9,
+pub enum VocoderOrder {
+    #[id = "soft_1x"]
+    #[name = "1x Soft"]
+    Soft1x,
+    #[id = "crisp_2x"]
+    #[name = "2x Crisp"]
+    Crisp2x,
+    #[id = "sharp_3x"]
+    #[name = "3x Sharp"]
+    Sharp3x,
+}
+
+#[derive(Enum, PartialEq, Eq, Clone, Copy, Debug, Serialize, Deserialize)]
+pub enum VocoderDist {
+    #[id = "log"]
+    #[name = "Log"]
+    Log,
+    #[id = "vocal"]
+    #[name = "Vocal"]
+    Vocal,
+    #[id = "linear"]
+    #[name = "Linear"]
+    Linear,
 }
 
 #[derive(Enum, PartialEq, Eq, Clone, Copy, Debug, Serialize, Deserialize)]

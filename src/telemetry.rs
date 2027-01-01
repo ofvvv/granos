@@ -61,8 +61,9 @@ pub struct UiTelemetry {
     pub slot_delay_sec: [AtomicF32; MAX_VIS_FX_SLOTS],
     pub slot_mod_phase: [AtomicF32; MAX_VIS_FX_SLOTS],
 
-    /// Polyphonic MIDI and live FX visualizer telemetry.
+    /// Polyphonic MIDI, external sidechain, and live FX visualizer telemetry.
     pub midi_active_voices: AtomicU32,
+    pub sidechain_active: AtomicBool,
     pub vocoder_bands: [AtomicF32; 16],
     pub dyn_band_gr: [AtomicF32; 3],
 
@@ -126,6 +127,7 @@ impl UiTelemetry {
             slot_mod_phase: std::array::from_fn(|_| AtomicF32::new(0.0)),
 
             midi_active_voices: AtomicU32::new(0),
+            sidechain_active: AtomicBool::new(false),
             vocoder_bands: std::array::from_fn(|_| AtomicF32::new(0.0)),
             dyn_band_gr: std::array::from_fn(|_| AtomicF32::new(0.0)),
 

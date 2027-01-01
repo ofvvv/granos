@@ -98,11 +98,26 @@ impl Plugin for OfvGrain {
     const EMAIL: &'static str = "dev@ofvaudio.local";
     const VERSION: &'static str = env!("CARGO_PKG_VERSION");
 
-    const AUDIO_IO_LAYOUTS: &'static [AudioIOLayout] = &[AudioIOLayout {
-        main_input_channels: NonZeroU32::new(2),
-        main_output_channels: NonZeroU32::new(2),
-        ..AudioIOLayout::const_default()
-    }];
+    const AUDIO_IO_LAYOUTS: &'static [AudioIOLayout] = &[
+        AudioIOLayout {
+            main_input_channels: NonZeroU32::new(2),
+            main_output_channels: NonZeroU32::new(2),
+            aux_input_ports: &[new_nonzero_u32(2)],
+            aux_output_ports: &[],
+            names: PortNames {
+                layout: Some("Stereo + Sidechain Carrier"),
+                main_input: Some("Main In"),
+                main_output: Some("Main Out"),
+                aux_inputs: &["Carrier Sidechain"],
+                aux_outputs: &[],
+            },
+        },
+        AudioIOLayout {
+            main_input_channels: NonZeroU32::new(2),
+            main_output_channels: NonZeroU32::new(2),
+            ..AudioIOLayout::const_default()
+        },
+    ];
 
     const MIDI_INPUT: MidiConfig = MidiConfig::Basic;
     const MIDI_OUTPUT: MidiConfig = MidiConfig::None;
@@ -207,7 +222,7 @@ impl Plugin for OfvGrain {
     fn process(
         &mut self,
         buffer: &mut Buffer,
-        _aux: &mut AuxiliaryBuffers,
+        aux: &mut AuxiliaryBuffers,
         context: &mut impl ProcessContext<Self>,
     ) -> ProcessStatus {
         let num_samples = buffer.samples();
@@ -284,6 +299,8 @@ impl Plugin for OfvGrain {
 
         let mut sample_pos_cur = pos_samples;
         let frame_count = num_samples.min(left.len()).min(right.len());
+        let sc_slices = aux.inputs.first_mut().map(|b| b.as_slice());
+        let mut sc_peak = 0.0_f32;
         let mut next_event = context.next_event();
 
         for i in 0..frame_count {
@@ -308,6 +325,22 @@ impl Plugin for OfvGrain {
 
             let dry_l = if left[i].is_finite() { left[i] } else { 0.0 };
             let dry_r = if right[i].is_finite() { right[i] } else { 0.0 };
+            let (sc_l, sc_r) = if let Some(ref sc) = sc_slices {
+                let raw_l = sc.first().and_then(|c| c.get(i)).copied().unwrap_or(0.0);
+                let raw_r = sc
+                    .get(1)
+                    .or_else(|| sc.first())
+                    .and_then(|c| c.get(i))
+                    .copied()
+                    .unwrap_or(0.0);
+                (
+                    if raw_l.is_finite() { raw_l } else { 0.0 },
+                    if raw_r.is_finite() { raw_r } else { 0.0 },
+                )
+            } else {
+                (0.0, 0.0)
+            };
+            sc_peak = sc_peak.max(sc_l.abs().max(sc_r.abs()));
             in_peak = in_peak.max(dry_l.abs().max(dry_r.abs()));
 
             if let Some(ref mut p) = sample_pos_cur {
@@ -409,6 +442,8 @@ impl Plugin for OfvGrain {
             let (post_l, post_r) = self.rack.process_sample(
                 stage1_l,
                 stage1_r,
+                sc_l,
+                sc_r,
                 bpm,
                 sample_pos_cur,
                 &self.midi_state,
@@ -477,6 +512,9 @@ impl Plugin for OfvGrain {
         self.telemetry
             .midi_active_voices
             .store(self.midi_state.active_count() as u32, Ordering::Relaxed);
+        self.telemetry
+            .sidechain_active
+            .store(sc_peak > 1e-4, Ordering::Relaxed);
 
         ProcessStatus::Normal
     }

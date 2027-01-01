@@ -492,10 +492,13 @@ impl RackEngine {
     }
 
     #[inline]
+    #[allow(clippy::too_many_arguments)]
     pub fn process_sample(
         &mut self,
         mut l: f32,
         mut r: f32,
+        sc_l: f32,
+        sc_r: f32,
         bpm: f64,
         pos_samples: Option<i64>,
         midi: &MidiState,
@@ -533,7 +536,7 @@ impl RackEngine {
                     fx.process_sample(l, r, p, bpm, idx, telemetry)
                 }
                 (FxInstance::Vocoder(fx), FxSlotParams::Vocoder(p)) => {
-                    fx.process_sample(l, r, p, midi, telemetry)
+                    fx.process_sample(l, r, sc_l, sc_r, p, midi, telemetry)
                 }
                 (FxInstance::Dynamics(fx), FxSlotParams::Dynamics(p)) => {
                     fx.process_sample(l, r, p, telemetry)

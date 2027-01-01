@@ -12,7 +12,7 @@ use crate::dsp::{
 };
 use crate::params::{
     DynamicsMode, MorphFilterType, PitchFreqMode, ResonatorChord, ResonatorMode, SyncDiv,
-    VocoderCarrier, VocoderChord,
+    VocoderCarrier, VocoderDist, VocoderOrder,
 };
 use crate::telemetry::UiTelemetry;
 use serde::{Deserialize, Serialize};
@@ -617,68 +617,77 @@ impl MorphFilterFx {
 }
 
 // =========================================================================
-// 3. 32-BAND POLYPHONIC MIDI + STANDALONE VOCODER
+// 3. 40-BAND SPECTRAL COLORIZER + EXTERNAL SIDECHAIN / MIDI VOCODER
 // =========================================================================
 
-pub const VOC_BANDS: usize = 32;
+pub const VOC_BANDS: usize = 40;
+pub const VOC_GAIN_BARS: usize = 16;
+const VOC_UNI_BUF_LEN: usize = 2048;
+
+pub fn default_voc_band_gains() -> [f32; VOC_GAIN_BARS] {
+    [1.0; VOC_GAIN_BARS]
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
 pub struct VocoderParams {
     pub carrier: VocoderCarrier,
-    pub chord: VocoderChord,
+    pub order: VocoderOrder,
+    pub dist: VocoderDist,
     pub bands: f32,
-    pub formant: f32,
     pub bandwidth: f32,
+    pub formant: f32,
+    pub hold: f32,
     pub release: f32,
     pub unvoiced: f32,
-    pub pitch_root: f32,
+    pub unison: f32,
     pub stereo_width: f32,
-    pub detune: f32,
     pub freeze: bool,
+    pub band_gains: [f32; VOC_GAIN_BARS],
 }
 
 impl Default for VocoderParams {
     fn default() -> Self {
         Self {
-            carrier: VocoderCarrier::AutoMidiSaw,
-            chord: VocoderChord::Min7,
-            bands: 24.0,
+            carrier: VocoderCarrier::Spectral,
+            order: VocoderOrder::Crisp2x,
+            dist: VocoderDist::Log,
+            bands: 32.0,
+            bandwidth: 0.50,
             formant: 0.0,
-            bandwidth: 0.55,
-            release: 0.28,
+            hold: 0.15,
+            release: 0.26,
             unvoiced: 0.38,
-            pitch_root: 48.0,
+            unison: 0.35,
             stereo_width: 0.72,
-            detune: 0.35,
             freeze: false,
+            band_gains: default_voc_band_gains(),
         }
-    }
-}
-
-fn vocoder_chord_offsets(chord: VocoderChord) -> [f32; 4] {
-    match chord {
-        VocoderChord::Root => [0.0, 12.0, 0.0, -12.0],
-        VocoderChord::Fifth => [0.0, 7.0, 12.0, 19.0],
-        VocoderChord::Minor => [0.0, 3.0, 7.0, 12.0],
-        VocoderChord::Major => [0.0, 4.0, 7.0, 12.0],
-        VocoderChord::Min7 => [0.0, 3.0, 7.0, 10.0],
-        VocoderChord::Maj9 => [0.0, 4.0, 7.0, 14.0],
     }
 }
 
 pub struct VocoderFx {
     sample_rate: f32,
     ana_svf: [SvfStereo; VOC_BANDS],
-    syn_svf: [SvfStereo; VOC_BANDS],
+    syn_svf_a: [SvfStereo; VOC_BANDS],
+    syn_svf_b: [SvfStereo; VOC_BANDS],
+    syn_svf_c: [SvfStereo; VOC_BANDS],
     env: [f32; VOC_BANDS],
+    hold_ctr: [f32; VOC_BANDS],
     osc_phase: [f32; MAX_MIDI_VOICES],
     osc_phase_b: [f32; MAX_MIDI_VOICES],
     osc_phase_c: [f32; MAX_MIDI_VOICES],
+    uni_buf_l: Vec<f32>,
+    uni_buf_r: Vec<f32>,
+    uni_write: usize,
+    uni_phase: f32,
+    sc_env: f32,
     unv_hp: SvfStereo,
     unv_env: f32,
     low_env: f32,
+    inv_q_norm: f32,
     rng: FastRng,
-    last_cfg: (usize, i32, i32),
+    last_cfg: (usize, i32, i32, u8, u8),
     tel_ctr: u32,
 }
 
@@ -690,35 +699,52 @@ impl VocoderFx {
         let mut fx = Self {
             sample_rate: sr,
             ana_svf: [SvfStereo::default(); VOC_BANDS],
-            syn_svf: [SvfStereo::default(); VOC_BANDS],
+            syn_svf_a: [SvfStereo::default(); VOC_BANDS],
+            syn_svf_b: [SvfStereo::default(); VOC_BANDS],
+            syn_svf_c: [SvfStereo::default(); VOC_BANDS],
             env: [0.0; VOC_BANDS],
+            hold_ctr: [0.0; VOC_BANDS],
             osc_phase: [0.0; MAX_MIDI_VOICES],
             osc_phase_b: [0.25; MAX_MIDI_VOICES],
             osc_phase_c: [0.5; MAX_MIDI_VOICES],
+            uni_buf_l: vec![0.0; VOC_UNI_BUF_LEN],
+            uni_buf_r: vec![0.0; VOC_UNI_BUF_LEN],
+            uni_write: 0,
+            uni_phase: 0.0,
+            sc_env: 0.0,
             unv_hp,
             unv_env: 0.0,
             low_env: 0.0,
+            inv_q_norm: 0.2,
             rng: FastRng::new(0x70C0_DE12_3456_789A),
-            last_cfg: (0, -999, -999),
+            last_cfg: (0, -999, -999, 255, 255),
             tel_ctr: 0,
         };
-        fx.update_filterbank(24, 0.0, 0.55);
+        fx.update_filterbank(32, 0.0, 0.50, VocoderOrder::Crisp2x, VocoderDist::Log);
         fx
     }
 
     pub fn set_sample_rate(&mut self, sr: f32) {
         self.sample_rate = sr.max(8000.0);
         self.unv_hp.set_params(self.sample_rate, 4800.0, 0.15);
-        self.last_cfg = (0, -999, -999);
+        self.last_cfg = (0, -999, -999, 255, 255);
         self.reset();
     }
 
     pub fn reset(&mut self) {
         for i in 0..VOC_BANDS {
             self.ana_svf[i].reset();
-            self.syn_svf[i].reset();
+            self.syn_svf_a[i].reset();
+            self.syn_svf_b[i].reset();
+            self.syn_svf_c[i].reset();
             self.env[i] = 0.0;
+            self.hold_ctr[i] = 0.0;
         }
+        self.uni_buf_l.fill(0.0);
+        self.uni_buf_r.fill(0.0);
+        self.uni_write = 0;
+        self.uni_phase = 0.0;
+        self.sc_env = 0.0;
         self.unv_hp.reset();
         self.unv_env = 0.0;
         self.low_env = 0.0;
@@ -728,21 +754,43 @@ impl VocoderFx {
         self.tel_ctr = 0;
     }
 
-    fn update_filterbank(&mut self, n_bands: usize, formant_st: f32, bandwidth: f32) {
+    fn update_filterbank(
+        &mut self,
+        n_bands: usize,
+        formant_st: f32,
+        bandwidth: f32,
+        order: VocoderOrder,
+        dist: VocoderDist,
+    ) {
         let key = (
             n_bands,
             (formant_st * 20.0).round() as i32,
             (bandwidth * 100.0).round() as i32,
+            order as u8,
+            dist as u8,
         );
         if key == self.last_cfg {
             return;
         }
         self.last_cfg = key;
-        let lo = 90.0_f32.ln();
-        let hi = (11500.0_f32.min(self.sample_rate * 0.41)).ln();
+        let bw = bandwidth.clamp(0.15, 1.0);
+        let res = match order {
+            VocoderOrder::Soft1x => 0.72 - bw * 0.44,
+            VocoderOrder::Crisp2x => 0.80 - bw * 0.44,
+            VocoderOrder::Sharp3x => 0.87 - bw * 0.40,
+        }
+        .clamp(0.28, 0.88);
+        // Exact unity-peak bandpass calibration per SVF stage (`BP(wc) = Q * IN`)
+        self.inv_q_norm = 1.0 / (0.55 + res * 7.5);
+
         let shift = semitones_to_ratio(formant_st);
-        let q = (0.86 - bandwidth.clamp(0.15, 1.0) * 0.48).clamp(0.32, 0.84);
         let max_fc = (self.sample_rate * 0.43).max(400.0);
+        let log_lo = 85.0_f32.ln();
+        let log_hi = (13500.0_f32.min(max_fc)).ln();
+        let mel_lo = 2595.0 * (1.0 + 100.0_f32 / 700.0).log10();
+        let mel_hi = 2595.0 * (1.0 + (11500.0_f32.min(max_fc)) / 700.0).log10();
+        let lin_lo = 160.0_f32;
+        let lin_hi = 12000.0_f32.min(max_fc);
 
         for i in 0..n_bands {
             let u = if n_bands > 1 {
@@ -750,50 +798,66 @@ impl VocoderFx {
             } else {
                 0.5
             };
-            let ana_fc = (lo + u * (hi - lo)).exp().clamp(60.0, max_fc);
+            let ana_fc = match dist {
+                VocoderDist::Log => (log_lo + u * (log_hi - log_lo)).exp(),
+                VocoderDist::Vocal => {
+                    let m = mel_lo + u * (mel_hi - mel_lo);
+                    700.0 * (10.0_f32.powf(m / 2595.0) - 1.0)
+                }
+                VocoderDist::Linear => lin_lo + u * (lin_hi - lin_lo),
+            }
+            .clamp(60.0, max_fc);
             let syn_fc = (ana_fc * shift).clamp(60.0, max_fc);
-            self.ana_svf[i].set_params(self.sample_rate, ana_fc, q);
-            self.syn_svf[i].set_params(self.sample_rate, syn_fc, q);
+            self.ana_svf[i].set_params(self.sample_rate, ana_fc, res);
+            self.syn_svf_a[i].set_params(self.sample_rate, syn_fc, res);
+            self.syn_svf_b[i].set_params(self.sample_rate, syn_fc, res);
+            self.syn_svf_c[i].set_params(self.sample_rate, syn_fc, res);
         }
     }
 
     #[inline]
-    fn synth_carrier(&mut self, mod_l: f32, mod_r: f32, p: &VocoderParams, midi: &MidiState) -> (f32, f32) {
-        match p.carrier {
-            VocoderCarrier::NoiseWhisper => {
-                let nl = self.rng.next_bipolar() * 0.55;
-                let nr = self.rng.next_bipolar() * 0.55;
-                return (nl, nr);
-            }
-            VocoderCarrier::SelfMod => {
-                let drive = 2.8 + p.detune * 4.0;
-                return ((mod_l * drive).tanh() * 0.65, (mod_r * drive).tanh() * 0.65);
-            }
-            _ => {}
+    fn apply_unison_shimmer(&mut self, xl: f32, xr: f32, amount: f32) -> (f32, f32) {
+        let mask = VOC_UNI_BUF_LEN - 1;
+        self.uni_buf_l[self.uni_write] = xl;
+        self.uni_buf_r[self.uni_write] = xr;
+        self.uni_write = (self.uni_write + 1) & mask;
+        if amount <= 0.01 {
+            return (xl, xr);
         }
+        self.uni_phase = (self.uni_phase + (0.65 + amount * 1.4) / self.sample_rate) % 1.0;
+        let ms = self.sample_rate * 0.001;
+        let dl = (7.0 + (self.uni_phase * TAU).sin() * 4.5 * amount) * ms;
+        let dr = (7.0 + (self.uni_phase * TAU).cos() * 4.5 * amount) * ms;
+        let il = (self.uni_write as f32 - dl.clamp(1.0, (VOC_UNI_BUF_LEN - 4) as f32))
+            .rem_euclid(VOC_UNI_BUF_LEN as f32) as usize;
+        let ir = (self.uni_write as f32 - dr.clamp(1.0, (VOC_UNI_BUF_LEN - 4) as f32))
+            .rem_euclid(VOC_UNI_BUF_LEN as f32) as usize;
+        let mix = (amount * 0.52).clamp(0.0, 0.55);
+        (
+            xl * (1.0 - mix) + self.uni_buf_r[il] * mix,
+            xr * (1.0 - mix) + self.uni_buf_l[ir] * mix,
+        )
+    }
 
+    #[inline]
+    fn synth_midi_carrier(&mut self, unison: f32, midi: &MidiState) -> (f32, f32) {
+        if !midi.any_active {
+            return (0.0, 0.0);
+        }
         let bend = midi.bend_ratio();
-        let det = p.detune.clamp(0.0, 1.0) * 0.018;
+        let det = unison.clamp(0.0, 1.0) * 0.018;
         let inv_sr = 1.0 / self.sample_rate;
         let mut car_l = 0.0_f32;
         let mut car_r = 0.0_f32;
         let mut active_cnt = 0.0_f32;
 
-        let offsets = vocoder_chord_offsets(p.chord);
-        let root_hz = midi_note_to_hz(p.pitch_root.clamp(24.0, 72.0));
-        let max_voices = if midi.any_active { MAX_MIDI_VOICES } else { 4 };
-
-        for v in 0..max_voices {
-            let (freq, vel) = if midi.any_active {
-                let mv = midi.voices[v];
-                if !mv.active {
-                    continue;
-                }
-                (mv.freq_hz * bend, (0.35 + mv.velocity * 0.65))
-            } else {
-                (root_hz * semitones_to_ratio(offsets[v]), 0.72)
-            };
-
+        for v in 0..MAX_MIDI_VOICES {
+            let mv = midi.voices[v];
+            if !mv.active {
+                continue;
+            }
+            let freq = mv.freq_hz * bend;
+            let vel = 0.35 + mv.velocity * 0.65;
             let dt = (freq * inv_sr).clamp(0.0001, 0.45);
             let dt_b = (freq * (1.0 + det) * inv_sr).clamp(0.0001, 0.45);
             let dt_c = (freq * (1.0 - det) * inv_sr).clamp(0.0001, 0.45);
@@ -802,44 +866,20 @@ impl VocoderFx {
             let pb = self.osc_phase_b[v];
             let pc = self.osc_phase_c[v];
 
-            let (vl, vr) = match p.carrier {
-                VocoderCarrier::AutoMidiSaw => {
-                    let s = 2.0 * pa - 1.0 - poly_blep(pa, dt);
-                    (s, s)
-                }
-                VocoderCarrier::AutoMidiPulse => {
-                    let pw = 0.34 + 0.14 * (pb * TAU).sin();
-                    let p0 = if pa < pw { 1.0 } else { -1.0 }
-                        + poly_blep(pa, dt)
-                        - poly_blep((pa + 1.0 - pw) % 1.0, dt);
-                    (p0 * 0.8, p0 * 0.8)
-                }
-                VocoderCarrier::AutoMidiChoir => {
-                    let s1 = 2.0 * pa - 1.0 - poly_blep(pa, dt);
-                    let s2 = (pa * TAU * 2.0).sin() * 0.35;
-                    let s3 = 2.0 * pb - 1.0 - poly_blep(pb, dt_b);
-                    ((s1 * 0.5 + s2 + s3 * 0.35), (s1 * 0.5 - s2 * 0.6 + s3 * 0.4))
-                }
-                VocoderCarrier::AutoMidiSuper => {
-                    let sa = 2.0 * pa - 1.0 - poly_blep(pa, dt);
-                    let sb = 2.0 * pb - 1.0 - poly_blep(pb, dt_b);
-                    let sc = 2.0 * pc - 1.0 - poly_blep(pc, dt_c);
-                    ((sa * 0.5 + sb * 0.45 + sc * 0.25), (sa * 0.5 + sb * 0.25 + sc * 0.45))
-                }
-                _ => (0.0, 0.0),
-            };
+            let sa = 2.0 * pa - 1.0 - poly_blep(pa, dt);
+            let sb = 2.0 * pb - 1.0 - poly_blep(pb, dt_b);
+            let sc = 2.0 * pc - 1.0 - poly_blep(pc, dt_c);
 
             self.osc_phase[v] = (pa + dt) % 1.0;
             self.osc_phase_b[v] = (pb + dt_b) % 1.0;
             self.osc_phase_c[v] = (pc + dt_c) % 1.0;
 
-            car_l += vl * vel;
-            car_r += vr * vel;
+            car_l += (sa * 0.50 + sb * 0.38 + sc * 0.18) * vel;
+            car_r += (sa * 0.50 + sb * 0.18 + sc * 0.38) * vel;
             active_cnt += 1.0;
         }
-
         if active_cnt > 0.0 {
-            let norm = 0.55 / active_cnt.sqrt();
+            let norm = 0.72 / active_cnt.sqrt();
             (car_l * norm, car_r * norm)
         } else {
             (0.0, 0.0)
@@ -847,49 +887,126 @@ impl VocoderFx {
     }
 
     #[inline]
+    #[allow(clippy::too_many_arguments)]
     pub fn process_sample(
         &mut self,
         l: f32,
         r: f32,
+        sc_l: f32,
+        sc_r: f32,
         p: &VocoderParams,
         midi: &MidiState,
         telemetry: &UiTelemetry,
     ) -> (f32, f32) {
         let mod_l = flush_denorm(l);
         let mod_r = flush_denorm(r);
+        let clean_scl = flush_denorm(sc_l);
+        let clean_scr = flush_denorm(sc_r);
         let n_bands = (p.bands.round() as usize).clamp(8, VOC_BANDS);
-        self.update_filterbank(n_bands, p.formant, p.bandwidth);
+        self.update_filterbank(n_bands, p.formant, p.bandwidth, p.order, p.dist);
 
-        let (car_l, car_r) = self.synth_carrier(mod_l, mod_r, p, midi);
+        // Track external sidechain audio activity
+        let sc_mag = clean_scl.abs().max(clean_scr.abs());
+        if sc_mag > self.sc_env {
+            self.sc_env = sc_mag;
+        } else {
+            self.sc_env = flush_denorm(self.sc_env * 0.9990);
+        }
+
+        let (car_l, car_r) = match p.carrier {
+            VocoderCarrier::Spectral => {
+                // Self-colorizing spectral bank: internally shimmered & subtly enriched
+                // copy of the input feeds the formant-shifted, gain-colored filterbank.
+                let (ul, ur) = self.apply_unison_shimmer(mod_l, mod_r, p.unison);
+                let sheen = p.unison.clamp(0.0, 1.0) * 0.25;
+                (
+                    ul * (1.0 - sheen) + (ul * 2.2).tanh() * sheen,
+                    ur * (1.0 - sheen) + (ur * 2.2).tanh() * sheen,
+                )
+            }
+            VocoderCarrier::ExtSidechainMidi => {
+                if self.sc_env > 1e-4 {
+                    self.apply_unison_shimmer(clean_scl, clean_scr, p.unison)
+                } else {
+                    self.synth_midi_carrier(p.unison, midi)
+                }
+            }
+            VocoderCarrier::Whisper => (
+                self.rng.next_bipolar() * 0.65,
+                self.rng.next_bipolar() * 0.65,
+            ),
+            VocoderCarrier::SelfRobot => {
+                let drv = 3.0 + p.unison.clamp(0.0, 1.0) * 5.0;
+                let rect_l = mod_l.abs() * 2.0 - mod_l.abs().min(0.35);
+                let rect_r = mod_r.abs() * 2.0 - mod_r.abs().min(0.35);
+                (
+                    (mod_l * drv).tanh() * 0.68 + rect_l * 0.22,
+                    (mod_r * drv).tanh() * 0.68 + rect_r * 0.22,
+                )
+            }
+        };
         let car_mono = 0.5 * (car_l + car_r);
 
-        let att_c = 1.0 - (-1.0 / (0.003 * self.sample_rate)).exp();
-        let rel_s = 0.010 + p.release.clamp(0.0, 1.0).powf(1.6) * 0.410;
+        let att_c = 1.0 - (-1.0 / (0.0025 * self.sample_rate)).exp();
+        let hold_samps = p.hold.clamp(0.0, 1.0) * 0.18 * self.sample_rate;
+        let rel_s = 0.008 + p.release.clamp(0.0, 1.0).powf(1.6) * 0.450;
         let rel_c = 1.0 - (-1.0 / (rel_s * self.sample_rate)).exp();
         let width = p.stereo_width.clamp(0.0, 1.0);
+        let inv_q = self.inv_q_norm;
+        let stages = match p.order {
+            VocoderOrder::Soft1x => 1u8,
+            VocoderOrder::Crisp2x => 2u8,
+            VocoderOrder::Sharp3x => 3u8,
+        };
+        let is_spectral = p.carrier == VocoderCarrier::Spectral;
 
         let mut out_l = 0.0_f32;
         let mut out_r = 0.0_f32;
 
         for i in 0..n_bands {
             if !p.freeze {
-                // Analyze stereo L/R independently (peak-linked) so wide/anti-phase
-                // stereo signals never cancel out the modulator envelope!
+                // Stereo-linked peak analysis so wide signals never cancel out
                 let (al, ar) = self.ana_svf[i].process_bp(mod_l, mod_r);
-                let lvl = al.abs().max(ar.abs());
-                let c = if lvl > self.env[i] { att_c } else { rel_c };
-                self.env[i] = flush_denorm(self.env[i] + c * (lvl - self.env[i]));
+                let lvl = al.abs().max(ar.abs()) * inv_q;
+                if lvl > self.env[i] {
+                    self.env[i] = flush_denorm(self.env[i] + att_c * (lvl - self.env[i]));
+                    self.hold_ctr[i] = hold_samps;
+                } else if self.hold_ctr[i] > 0.0 {
+                    self.hold_ctr[i] -= 1.0;
+                } else {
+                    self.env[i] = flush_denorm(self.env[i] + rel_c * (lvl - self.env[i]));
+                }
             }
-            let (sl, sr) = self.syn_svf[i].process_bp(
-                if width > 0.01 { car_l } else { car_mono },
-                if width > 0.01 { car_r } else { car_mono },
-            );
+
+            let in_cl = if width > 0.01 { car_l } else { car_mono };
+            let in_cr = if width > 0.01 { car_r } else { car_mono };
+            let (mut sl, mut sr) = self.syn_svf_a[i].process_bp(in_cl, in_cr);
+            sl *= inv_q;
+            sr *= inv_q;
+            if stages >= 2 {
+                let (bl, br) = self.syn_svf_b[i].process_bp(sl, sr);
+                sl = bl * inv_q;
+                sr = br * inv_q;
+            }
+            if stages >= 3 {
+                let (cl, cr) = self.syn_svf_c[i].process_bp(sl, sr);
+                sl = cl * inv_q;
+                sr = cr * inv_q;
+            }
+
+            let g_idx = ((i * VOC_GAIN_BARS) / n_bands).min(VOC_GAIN_BARS - 1);
+            let band_gain = p.band_gains[g_idx].clamp(0.0, 2.0);
+            let mod_env = if is_spectral {
+                (0.45 + self.env[i] * 3.8).min(2.4)
+            } else {
+                (self.env[i] * 4.8).min(2.8)
+            };
+
             let pan_sign = if i & 1 == 0 { -1.0 } else { 1.0 };
             let gl = (0.5 + pan_sign * width * 0.44).clamp(0.05, 0.95);
             let gr = 1.0 - gl;
-            let gain = (self.env[i] * 3.8).min(2.2);
-            out_l += sl * gain * (gl * 1.45);
-            out_r += sr * gain * (gr * 1.45);
+            out_l += sl * mod_env * band_gain * (gl * 1.65);
+            out_r += sr * mod_env * band_gain * (gr * 1.65);
         }
 
         // Unvoiced sibilance detector (4.8 kHz HP vs modulator body)
@@ -907,15 +1024,15 @@ impl VocoderFx {
             out_r += uh_r * blend;
         }
 
-        let norm = (1.6 / (n_bands as f32).sqrt()).clamp(0.25, 0.75);
-        out_l = flush_denorm(out_l * norm).clamp(-2.5, 2.5);
-        out_r = flush_denorm(out_r * norm).clamp(-2.5, 2.5);
+        let norm = (3.4 / (n_bands as f32).sqrt()).clamp(0.45, 1.35);
+        out_l = flush_denorm(out_l * norm).clamp(-3.0, 3.0);
+        out_r = flush_denorm(out_r * norm).clamp(-3.0, 3.0);
 
         self.tel_ctr = self.tel_ctr.wrapping_add(1);
         if (self.tel_ctr & 31) == 0 {
-            for b in 0..16 {
-                let src = ((b * n_bands) / 16).min(n_bands - 1);
-                telemetry.store_vocoder_band(b, (self.env[src] * 4.2).clamp(0.0, 1.0));
+            for b in 0..VOC_GAIN_BARS {
+                let src = ((b * n_bands) / VOC_GAIN_BARS).min(n_bands - 1);
+                telemetry.store_vocoder_band(b, (self.env[src] * 4.5).clamp(0.0, 1.0));
             }
         }
 

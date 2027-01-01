@@ -1439,7 +1439,7 @@ mod tests {
                 s.params = (fp.build)();
                 bridge.update_slot(&s);
                 engine.sync_commands(&bridge);
-                let (l, r) = engine.process_sample(0.25, -0.25, 120.0, Some(0), &midi, &tel);
+                let (l, r) = engine.process_sample(0.25, -0.25, 0.0, 0.0, 120.0, Some(0), &midi, &tel);
                 assert!(l.is_finite() && r.is_finite());
             }
         }

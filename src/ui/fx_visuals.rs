@@ -12,6 +12,7 @@ use crate::dsp::post::{
 };
 use crate::params::{
     FurnaceMode, ModMode, MorphFilterType, PitchFreqMode, ResonatorChord, ResonatorMode, SyncDiv,
+    VocoderCarrier,
 };
 use crate::telemetry::UiTelemetry;
 use crate::ui::i18n::{anim_time, is_reduce_motion, tr_ctx};
@@ -1653,8 +1654,9 @@ pub fn draw_morph_filter_visual(
     );
 }
 
-/// 8. Vocoder live 16-band Bayer-dithered spectrum + MIDI/AUTO badge + clickable FRZ pill.
-/// Returns `true` when the user toggles the Freeze pill.
+/// 8. Interactive Vocoder 16-band spectrum + paintable band-gain color curve
+///    + live carrier badge (`SPEC` / `EXT SC` / `MIDI N` / `WAIT` / `WHSP` / `ROBO`) + `FRZ` + `RST`.
+/// Returns `true` when `band_gains`, `freeze`, or `RST` changes.
 #[allow(clippy::too_many_arguments)]
 pub fn draw_vocoder_visual(
     ui: &mut egui::Ui,
@@ -1668,43 +1670,72 @@ pub fn draw_vocoder_visual(
     scale: f32,
 ) -> bool {
     let mut changed = false;
-    let (rect, resp) = ui.allocate_exact_size(size, Sense::hover());
-    if resp.hovered() {
-        set_hover_hint(
-            ui.ctx(),
-            "VOCODER SPECTRUM",
-            tr_ctx(
-                ui.ctx(),
-                "16-band live modulator spectrum. Send MIDI notes to play chords, or use standalone chord.",
-                "Espectro en vivo de 16 bandas. Envía MIDI para acordes o usa el acorde interno.",
-            ),
-        );
-    }
+    let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
     let painter = ui.painter_at(rect);
     painter.rect_filled(rect, 3.0 * scale, palette.well_fill);
     let inner = rect.shrink2(egui::vec2(6.0 * scale, 5.0 * scale));
     let m = mix.clamp(0.0, 1.0);
     let midi_voices = telemetry.midi_active_voices.load(Ordering::Relaxed);
+    let sc_active = telemetry.sidechain_active.load(Ordering::Relaxed);
+
+    let right_col_w = 46.0 * scale;
+    let plot_rect = Rect::from_min_max(
+        inner.min,
+        egui::pos2((inner.max.x - right_col_w - 4.0 * scale).max(inner.min.x + 60.0 * scale), inner.max.y),
+    );
+    let plot_resp = ui.interact(plot_rect, id.with("voc_plot"), Sense::click_and_drag());
+    if plot_resp.hovered() || plot_resp.dragged() {
+        ui.ctx().set_cursor_icon(CursorIcon::Crosshair);
+        set_hover_hint(
+            ui.ctx(),
+            "SPECTRAL BANDS",
+            tr_ctx(
+                ui.ctx(),
+                "Drag across 16 bars to sculpt each frequency band's gain & color (0%–200%)",
+                "Arrastra sobre las 16 barras para moldear ganancia y color por frecuencia (0%–200%)",
+            ),
+        );
+    }
+    if plot_resp.clicked() || plot_resp.dragged() {
+        if let Some(pos) = plot_resp.interact_pointer_pos() {
+            let ux = ((pos.x - plot_rect.min.x) / plot_rect.width().max(1.0)).clamp(0.0, 0.9999);
+            let uy = (1.0 - (pos.y - plot_rect.min.y) / plot_rect.height().max(1.0)).clamp(0.0, 1.0);
+            let bi = ((ux * 16.0) as usize).min(15);
+            let new_g = (uy * 2.0).clamp(0.0, 2.0);
+            if (p.band_gains[bi] - new_g).abs() > 0.005 {
+                p.band_gains[bi] = new_g;
+                changed = true;
+            }
+        }
+    }
+
+    // Unity 1.0 gain reference line
+    let mid_y = plot_rect.center().y;
+    painter.line_segment(
+        [egui::pos2(plot_rect.min.x, mid_y), egui::pos2(plot_rect.max.x, mid_y)],
+        Stroke::new(scale.max(0.7), palette.border),
+    );
+
     let bars = 16usize;
-    let bw = (inner.width() - 48.0 * scale) / bars as f32;
+    let bw = plot_rect.width() / bars as f32;
     let cell = (2.0 * scale).round().max(2.0);
     let mut mesh = Mesh::default();
 
     for i in 0..bars {
         let lvl = telemetry.load_vocoder_band(i);
-        let h = ((0.08 + lvl * 0.90) * inner.height() * (0.35 + m * 0.65)).max(cell);
-        let bx = inner.min.x + i as f32 * bw;
-        let by = inner.max.y - h;
+        let h = ((0.06 + lvl * 0.90) * plot_rect.height() * (0.35 + m * 0.65)).max(cell);
+        let bx = plot_rect.min.x + i as f32 * bw;
+        let by = plot_rect.max.y - h;
         let rows = (h / cell).floor() as usize;
         let cols_b = ((bw - 2.0 * scale).max(cell) / cell).floor() as usize;
         let col = if p.freeze {
-            lerp_color(accent_color(accent, 210), Color32::WHITE, 0.35)
+            lerp_color(accent_color(accent, 195), Color32::WHITE, 0.35)
         } else {
-            accent_color(accent, (105.0 + lvl * 150.0 * (0.3 + m * 0.7)).min(255.0) as u8)
+            accent_color(accent, (85.0 + lvl * 135.0 * (0.3 + m * 0.7)).min(255.0) as u8)
         };
         for r in 0..rows {
             for c in 0..cols_b {
-                if (0.55 + lvl * 0.45) > BAYER_4X4[((r & 3) << 2) + (c & 3)] {
+                if (0.50 + lvl * 0.45) > BAYER_4X4[((r & 3) << 2) + (c & 3)] {
                     push_solid_quad(
                         &mut mesh,
                         Rect::from_min_size(
@@ -1721,67 +1752,111 @@ pub fn draw_vocoder_visual(
         painter.add(egui::Shape::mesh(mesh));
     }
 
-    // Right-side status badge (`MIDI N` / `AUTO`) + clickable `FRZ` button
-    let badge_x = inner.max.x - 42.0 * scale;
-    let midi_rect = Rect::from_min_size(
-        egui::pos2(badge_x, inner.min.y + 1.0 * scale),
-        egui::vec2(40.0 * scale, 16.0 * scale),
-    );
+    // Foreground band-gain multiplier curve caps
+    for i in 0..bars {
+        let g = p.band_gains[i].clamp(0.0, 2.0) * 0.5;
+        let bx = plot_rect.min.x + i as f32 * bw + 1.0 * scale;
+        let cap_w = (bw - 2.5 * scale).max(2.0);
+        let gy = plot_rect.max.y - g * (plot_rect.height() - 3.0 * scale) - 1.5 * scale;
+        painter.rect_filled(
+            Rect::from_min_size(egui::pos2(bx, gy - 1.2 * scale), egui::vec2(cap_w, 2.4 * scale)),
+            0.5 * scale,
+            if (p.band_gains[i] - 1.0).abs() > 0.04 {
+                accent_color(accent, 255)
+            } else {
+                palette.text_primary
+            },
+        );
+    }
+
+    // Right-side status column: carrier pill, FRZ toggle, RST gain curve button
+    let badge_x = inner.max.x - right_col_w;
+    let bh = 16.0 * scale;
+    let gap = ((inner.height() - bh * 3.0) * 0.5).max(1.0 * scale);
+
+    let (status_txt, status_lit) = match p.carrier {
+        VocoderCarrier::Spectral => ("SPEC", true),
+        VocoderCarrier::ExtSidechainMidi => {
+            if sc_active {
+                ("EXT SC", true)
+            } else if midi_voices > 0 {
+                ("MIDI", true)
+            } else {
+                ("WAIT", false)
+            }
+        }
+        VocoderCarrier::Whisper => ("WHSP", true),
+        VocoderCarrier::SelfRobot => ("ROBO", true),
+    };
+    let status_lbl = if p.carrier == VocoderCarrier::ExtSidechainMidi && !sc_active && midi_voices > 0 {
+        format!("MIDI {midi_voices}")
+    } else {
+        status_txt.to_string()
+    };
+
+    let status_rect = Rect::from_min_size(egui::pos2(badge_x, inner.min.y), egui::vec2(right_col_w, bh));
     painter.rect_filled(
-        midi_rect,
+        status_rect,
         2.0 * scale,
-        if midi_voices > 0 {
-            accent_color(accent, 220)
-        } else {
-            palette.card_bg
-        },
+        if status_lit { accent_color(accent, 210) } else { palette.card_bg },
     );
     painter.text(
-        midi_rect.center(),
+        status_rect.center(),
         egui::Align2::CENTER_CENTER,
-        if midi_voices > 0 {
-            format!("MIDI {midi_voices}")
-        } else {
-            "AUTO".to_string()
-        },
-        font_micro(scale * 0.80),
-        if midi_voices > 0 {
-            Color32::WHITE
-        } else {
-            palette.text_muted
-        },
+        status_lbl,
+        font_micro(scale * 0.78),
+        if status_lit { Color32::WHITE } else { palette.text_muted },
     );
 
     let frz_rect = Rect::from_min_size(
-        egui::pos2(badge_x, inner.max.y - 18.0 * scale),
-        egui::vec2(40.0 * scale, 16.0 * scale),
+        egui::pos2(badge_x, inner.min.y + bh + gap),
+        egui::vec2(right_col_w, bh),
     );
     let frz_resp = ui.interact(frz_rect, id.with("voc_frz"), Sense::click());
     if frz_resp.hovered() {
         ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+        set_hover_hint(ui.ctx(), "FREEZE", "Freeze current spectral band envelopes indefinitely");
     }
     painter.rect_filled(
         frz_rect,
         2.0 * scale,
-        if p.freeze {
-            accent_color(accent, 235)
-        } else {
-            palette.card_bg
-        },
+        if p.freeze { accent_color(accent, 235) } else { palette.card_bg },
     );
     painter.text(
         frz_rect.center(),
         egui::Align2::CENTER_CENTER,
         "FRZ",
-        font_micro(scale * 0.82),
-        if p.freeze {
-            Color32::WHITE
-        } else {
-            palette.text_secondary
-        },
+        font_micro(scale * 0.80),
+        if p.freeze { Color32::WHITE } else { palette.text_secondary },
     );
     if frz_resp.clicked() {
         p.freeze = !p.freeze;
+        changed = true;
+    }
+
+    let rst_rect = Rect::from_min_size(
+        egui::pos2(badge_x, inner.min.y + (bh + gap) * 2.0),
+        egui::vec2(right_col_w, bh),
+    );
+    let rst_resp = ui.interact(rst_rect, id.with("voc_rst"), Sense::click());
+    if rst_resp.hovered() {
+        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+        set_hover_hint(ui.ctx(), "RESET BANDS", "Reset all 16 band gain multipliers back to unity (100%)");
+    }
+    painter.rect_filled(
+        rst_rect,
+        2.0 * scale,
+        if rst_resp.hovered() { palette.bg_elevated } else { palette.card_bg },
+    );
+    painter.text(
+        rst_rect.center(),
+        egui::Align2::CENTER_CENTER,
+        "RST",
+        font_micro(scale * 0.80),
+        palette.text_secondary,
+    );
+    if rst_resp.clicked() {
+        p.band_gains = [1.0; 16];
         changed = true;
     }
 

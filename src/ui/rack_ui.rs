@@ -3,7 +3,7 @@ use crate::fx_presets::fx_factory_presets;
 use crate::params::{
     DynamicsMode, FurnaceBand, FurnaceMode, ModMode, MorphFilterType, PitchFreqMode,
     ResonatorChord, ResonatorMode, ShaperRate, ShaperTarget, SyncDiv, VocoderCarrier,
-    VocoderChord,
+    VocoderDist, VocoderOrder,
 };
 use crate::telemetry::UiTelemetry;
 use crate::ui::dither_bg::{CardRippleSpawn, FxHaloSpec};
@@ -156,7 +156,7 @@ fn card_width(kind: FxKind, scale: f32) -> f32 {
         FxKind::ModSpace => 248.0,
         FxKind::Resonator => 276.0,
         FxKind::MorphFilter => 264.0,
-        FxKind::Vocoder => 296.0,
+        FxKind::Vocoder => 312.0,
         FxKind::Dynamics => 296.0,
         FxKind::PitchFreq => 296.0,
     };
@@ -574,7 +574,7 @@ fn build_halo_spec(
             (p.morph, p.resonance, p.drive, p.lfo_depth, 0.0, 0.0, 0.0, fc_u)
         }
         FxSlotParams::Vocoder(p) => (
-            (p.bands / 32.0).clamp(0.0, 1.0),
+            (p.bands / 40.0).clamp(0.0, 1.0),
             p.unvoiced,
             p.stereo_width,
             p.bandwidth,
@@ -1396,33 +1396,34 @@ pub fn draw_fx_card_rack(
                             card_ui.add_space(10.0 * scale);
                         }
                         FxSlotParams::Vocoder(p) => {
-                            if draw_vocoder_visual(&mut card_ui, id_base.with("voc_vis"), p, telemetry, vis_mix, live_accent, palette, egui::vec2(inner_w, 54.0 * scale), scale) {
+                            if draw_vocoder_visual(&mut card_ui, id_base.with("voc_vis"), p, telemetry, vis_mix, live_accent, palette, egui::vec2(inner_w, 64.0 * scale), scale) {
                                 slot_changed = true;
                             }
                             card_ui.add_space(6.0 * scale);
                             card_ui.horizontal(|ui| {
                                 ui.spacing_mut().item_spacing.x = 6.0 * scale;
-                                slot_changed |= ofv_raw_enum_combo::<VocoderCarrier>(ui, id_base.with("vc"), &mut p.carrier, 152.0, "CARRIER", "Internal polyphonic synth carrier (live MIDI or standalone chord)", live_accent, palette, scale);
-                                slot_changed |= ofv_raw_enum_combo::<VocoderChord>(ui, id_base.with("vch"), &mut p.chord, 108.0, "CHORD", "Standalone chord voicing used when no MIDI notes are held", live_accent, palette, scale);
+                                slot_changed |= ofv_raw_enum_combo::<VocoderCarrier>(ui, id_base.with("vc"), &mut p.carrier, 124.0, "MODE", "Spectral (self-colorizer), Ext / MIDI (sidechain synth or MIDI), Whisper, or Self-Robot", live_accent, palette, scale);
+                                slot_changed |= ofv_raw_enum_combo::<VocoderOrder>(ui, id_base.with("vo"), &mut p.order, 82.0, "ORDER", "Filterbank slope steepness (1x Soft, 2x Crisp, 3x Sharp)", live_accent, palette, scale);
+                                slot_changed |= ofv_raw_enum_combo::<VocoderDist>(ui, id_base.with("vd"), &mut p.dist, 64.0, "DIST", "Frequency band distribution (Log, Vocal/Mel, or Linear metallic)", live_accent, palette, scale);
                             });
-                            card_ui.add_space(8.0 * scale);
+                            card_ui.add_space(6.0 * scale);
                             let kgap = ((inner_w - 4.0 * KNOB_SLOT_W * scale) / 3.0).max(2.0 * scale);
                             card_ui.horizontal(|ui| {
                                 ui.spacing_mut().item_spacing.x = kgap;
-                                slot_changed |= ofv_float_knob(ui, dither_surface, id_base.with("vb"), &mut p.bands, 8.0, 32.0, 24.0, "Bands", "Active parallel analysis/synthesis bandpass count (8–32)", fmt_int, live_accent, palette, scale);
-                                slot_changed |= ofv_float_knob(ui, dither_surface, id_base.with("vf"), &mut p.formant, -12.0, 12.0, 0.0, "Formant", "Shift synthesis band frequencies for vocal character", fmt_st, live_accent, palette, scale);
-                                slot_changed |= ofv_float_knob(ui, dither_surface, id_base.with("vbw"), &mut p.bandwidth, 0.15, 1.0, 0.55, "Width", "Filterbank band width / articulation sharpness", fmt_pct, live_accent, palette, scale);
-                                slot_changed |= ofv_float_knob(ui, dither_surface, id_base.with("vrl"), &mut p.release, 0.0, 1.0, 0.28, "Rel", "Envelope follower release time per band", fmt_pct, live_accent, palette, scale);
+                                slot_changed |= ofv_float_knob(ui, dither_surface, id_base.with("vb"), &mut p.bands, 8.0, 40.0, 32.0, "Bands", "Active parallel analysis/synthesis bands (8–40)", fmt_int, live_accent, palette, scale);
+                                slot_changed |= ofv_float_knob(ui, dither_surface, id_base.with("vbw"), &mut p.bandwidth, 0.15, 1.0, 0.50, "Width", "Band filter width / resonance sharpness", fmt_pct, live_accent, palette, scale);
+                                slot_changed |= ofv_float_knob(ui, dither_surface, id_base.with("vf"), &mut p.formant, -12.0, 12.0, 0.0, "Formant", "Shift synthesis band frequencies up/down in semitones", fmt_st, live_accent, palette, scale);
+                                slot_changed |= ofv_float_knob(ui, dither_surface, id_base.with("vh"), &mut p.hold, 0.0, 1.0, 0.15, "Hold", "Keep each frequency band open after peaks before releasing", fmt_pct, live_accent, palette, scale);
                             });
-                            card_ui.add_space(6.0 * scale);
+                            card_ui.add_space(4.0 * scale);
                             card_ui.horizontal(|ui| {
                                 ui.spacing_mut().item_spacing.x = kgap;
-                                slot_changed |= ofv_float_knob(ui, dither_surface, id_base.with("vuv"), &mut p.unvoiced, 0.0, 1.0, 0.38, "Unv", "High-frequency unvoiced consonant sibilance pass-through", fmt_pct, live_accent, palette, scale);
-                                slot_changed |= ofv_float_knob(ui, dither_surface, id_base.with("vrp"), &mut p.pitch_root, 24.0, 72.0, 48.0, "Root", "Root note for standalone chord when no MIDI input is active", fmt_note, live_accent, palette, scale);
-                                slot_changed |= ofv_float_knob(ui, dither_surface, id_base.with("vst"), &mut p.stereo_width, 0.0, 1.0, 0.72, "Stereo", "Alternating L/R panning spread across filter bands", fmt_pct, live_accent, palette, scale);
-                                slot_changed |= ofv_float_knob(ui, dither_surface, id_base.with("vdt"), &mut p.detune, 0.0, 1.0, 0.35, "Detune", "Chorus detune amount for multi-oscillator carriers", fmt_pct, live_accent, palette, scale);
+                                slot_changed |= ofv_float_knob(ui, dither_surface, id_base.with("vrl"), &mut p.release, 0.0, 1.0, 0.26, "Rel", "Envelope follower release time per band", fmt_pct, live_accent, palette, scale);
+                                slot_changed |= ofv_float_knob(ui, dither_surface, id_base.with("vuv"), &mut p.unvoiced, 0.0, 1.0, 0.38, "Unv", "High-frequency unvoiced sibilance pass-through", fmt_pct, live_accent, palette, scale);
+                                slot_changed |= ofv_float_knob(ui, dither_surface, id_base.with("vun"), &mut p.unison, 0.0, 1.0, 0.35, "Unison", "Stereo carrier unison shimmer & harmonic sheen", fmt_pct, live_accent, palette, scale);
+                                slot_changed |= ofv_float_knob(ui, dither_surface, id_base.with("vst"), &mut p.stereo_width, 0.0, 1.0, 0.72, "Stereo", "Alternating L/R panning spread across frequency bands", fmt_pct, live_accent, palette, scale);
                             });
-                            card_ui.add_space(10.0 * scale);
+                            card_ui.add_space(4.0 * scale);
                         }
                         FxSlotParams::Dynamics(p) => {
                             draw_dynamics_visual(&mut card_ui, telemetry, vis_mix, live_accent, palette, egui::vec2(inner_w, 54.0 * scale), scale);
