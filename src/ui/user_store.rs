@@ -63,6 +63,11 @@ fn fx_kind_key(kind: FxKind) -> &'static str {
         FxKind::Delay => "delay",
         FxKind::GrainDelay => "grain_delay",
         FxKind::ModSpace => "mod_space",
+        FxKind::Resonator => "resonator",
+        FxKind::MorphFilter => "morph_filter",
+        FxKind::Vocoder => "vocoder",
+        FxKind::Dynamics => "dynamics",
+        FxKind::PitchFreq => "pitch_freq",
     }
 }
 

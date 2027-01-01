@@ -2,6 +2,8 @@ pub mod buffer;
 pub mod cloud;
 pub mod databend;
 pub mod eq5;
+pub mod fx_extra;
+pub mod midi;
 pub mod post;
 pub mod quantic;
 pub mod rack;

@@ -7,6 +7,7 @@ pub mod ui;
 
 use crate::dsp::buffer::{BufferMode, StereoRingBuffer};
 use crate::dsp::cloud::{CloudEngine, CloudParamsSnapshot};
+use crate::dsp::midi::MidiState;
 use crate::dsp::quantic::{QuanticEngine, QuanticParamsSnapshot};
 use crate::dsp::rack::{RackBridge, RackEngine};
 use crate::dsp::recorder::CaptureRecorder;
@@ -34,6 +35,7 @@ pub struct OfvGrain {
     quantic: QuanticEngine,
     stretch: StretchEngine,
     rack: RackEngine,
+    midi_state: MidiState,
     dc_blocker: DcBlocker,
 
     sample_rate: f32,
@@ -72,6 +74,7 @@ impl Default for OfvGrain {
             quantic: QuanticEngine::new(sr),
             stretch: StretchEngine::new(),
             rack: RackEngine::new(sr),
+            midi_state: MidiState::default(),
             dc_blocker,
             sample_rate: sr,
             active_engine: EngineMode::Cloud,
@@ -101,7 +104,7 @@ impl Plugin for OfvGrain {
         ..AudioIOLayout::const_default()
     }];
 
-    const MIDI_INPUT: MidiConfig = MidiConfig::None;
+    const MIDI_INPUT: MidiConfig = MidiConfig::Basic;
     const MIDI_OUTPUT: MidiConfig = MidiConfig::None;
     const SAMPLE_ACCURATE_AUTOMATION: bool = false;
 
@@ -195,6 +198,7 @@ impl Plugin for OfvGrain {
         self.quantic.reset();
         self.stretch.reset();
         self.rack.reset();
+        self.midi_state.reset();
         self.dc_blocker.reset();
         self.telemetry.clear_vis_grains();
         self.xfade_pos = 1.0;
@@ -280,8 +284,28 @@ impl Plugin for OfvGrain {
 
         let mut sample_pos_cur = pos_samples;
         let frame_count = num_samples.min(left.len()).min(right.len());
+        let mut next_event = context.next_event();
 
         for i in 0..frame_count {
+            while let Some(ev) = next_event {
+                if ev.timing() > i as u32 {
+                    break;
+                }
+                match ev {
+                    NoteEvent::NoteOn { note, velocity, .. } => {
+                        self.midi_state.note_on(note, velocity);
+                    }
+                    NoteEvent::NoteOff { note, .. } | NoteEvent::Choke { note, .. } => {
+                        self.midi_state.note_off(note);
+                    }
+                    NoteEvent::MidiPitchBend { value, .. } => {
+                        self.midi_state.set_pitch_bend(value);
+                    }
+                    _ => {}
+                }
+                next_event = context.next_event();
+            }
+
             let dry_l = if left[i].is_finite() { left[i] } else { 0.0 };
             let dry_r = if right[i].is_finite() { right[i] } else { 0.0 };
             in_peak = in_peak.max(dry_l.abs().max(dry_r.abs()));
@@ -382,9 +406,14 @@ impl Plugin for OfvGrain {
             let stage1_r = dry_r * dry_g + eng_r * wet_g;
 
             // Stage 2: Independent unlimited dynamic FX card rack
-            let (post_l, post_r) =
-                self.rack
-                    .process_sample(stage1_l, stage1_r, bpm, sample_pos_cur, &self.telemetry);
+            let (post_l, post_r) = self.rack.process_sample(
+                stage1_l,
+                stage1_r,
+                bpm,
+                sample_pos_cur,
+                &self.midi_state,
+                &self.telemetry,
+            );
             let out_gain = util::db_to_gain_fast(self.params.output_db.smoothed.next());
             let mixed_l = (stage1_l * (1.0 - post_mix) + post_l * post_mix) * out_gain;
             let mixed_r = (stage1_r * (1.0 - post_mix) + post_r * post_mix) * out_gain;
@@ -445,6 +474,9 @@ impl Plugin for OfvGrain {
         self.telemetry
             .energy_treble
             .store((self.env_treble * 5.8).clamp(0.0, 1.0), Ordering::Relaxed);
+        self.telemetry
+            .midi_active_voices
+            .store(self.midi_state.active_count() as u32, Ordering::Relaxed);
 
         ProcessStatus::Normal
     }

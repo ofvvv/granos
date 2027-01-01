@@ -738,6 +738,11 @@ impl DitherBackground {
                                 FxKind::ModSpace => 0.10 + h.p2 * 0.08 * mix,
                                 FxKind::Delay | FxKind::GrainDelay => 0.065 + h.p2 * 0.06 * mix,
                                 FxKind::Shaper => 0.075 + (h.p1.max(h.p2)) * 0.07 * mix,
+                                FxKind::Resonator => 0.09 + (h.p1.max(h.p2)) * 0.08 * mix,
+                                FxKind::MorphFilter => 0.085 + h.p2 * 0.075 * mix,
+                                FxKind::Vocoder => 0.095 + h.p1 * 0.075 * mix,
+                                FxKind::Dynamics => 0.085 + h.p1 * 0.065 * mix,
+                                FxKind::PitchFreq => 0.09 + (h.p1.max(h.p2)) * 0.075 * mix,
                             };
                             let (sd, dx, dy) = box_sd_outside(nx, ny, h.rect_norm, aspect);
                             if sd <= 0.0 || sd > reach {
@@ -919,6 +924,50 @@ impl DitherBackground {
                                         h.accent_rgb,
                                         ((scan * 0.62 + slice * 0.72 + fall2 * 0.18) * mix).min(0.75),
                                     ));
+                                }
+                                FxKind::Resonator => {
+                                    // Standing-wave harmonic fringes + dispersion chirp sweep
+                                    let disp = h.p2.clamp(0.0, 1.0);
+                                    let decay = h.p1.clamp(0.0, 1.0);
+                                    let waves = self.fast_sin(sd * (42.0 + disp * 46.0) - t_now * 4.5);
+                                    let ring = (waves * 0.5 + 0.5) * fall * (0.35 + decay * 0.65);
+                                    field += ring * 0.42 * mix;
+                                    halo_tint = Some((h.accent_rgb, (ring * 0.68 * mix).min(0.72)));
+                                }
+                                FxKind::MorphFilter => {
+                                    // Breathing cutoff aura pulsing outward with live modulated cutoff
+                                    let fc_u = h.phase.clamp(0.0, 1.0);
+                                    let res = h.p2.clamp(0.0, 1.0);
+                                    let band = self.fast_sin(sd * (26.0 + fc_u * 40.0) - fc_u * TAU);
+                                    let glow = (band * 0.5 + 0.5) * fall2 * (0.4 + res * 0.6);
+                                    field += glow * 0.45 * mix;
+                                    halo_tint = Some((h.accent_rgb, (glow * 0.72 * mix).min(0.75)));
+                                }
+                                FxKind::Vocoder => {
+                                    // Formant-band shimmering bars radiating along the card perimeter
+                                    let bands = h.p1.clamp(0.2, 1.0);
+                                    let ang = dy.atan2(dx);
+                                    let bars = self.fast_sin(ang * (8.0 + bands * 14.0) + t_now * 3.0).abs();
+                                    let shimmer = bars * fall * (0.3 + h.p2 * 0.6);
+                                    field += shimmer * 0.40 * mix;
+                                    halo_tint = Some((h.accent_rgb, (shimmer * 0.66 * mix).min(0.70)));
+                                }
+                                FxKind::Dynamics => {
+                                    // 3-zone Low/Mid/High rhythmic compression pulses on left/center/right
+                                    let u = ((nx - h.rect_norm[0]) / (h.rect_norm[2] - h.rect_norm[0]).max(0.01)).clamp(0.0, 1.0);
+                                    let pulse = if u < 0.33 { h.p2 } else if u < 0.66 { h.p3 } else { h.p4 };
+                                    let energy = (pulse.abs() * 0.85 + 0.15) * fall2 * mix;
+                                    field += energy * 0.42;
+                                    halo_tint = Some((h.accent_rgb, (energy * 0.75).min(0.78)));
+                                }
+                                FxKind::PitchFreq => {
+                                    // Rotating Hilbert barberpole phase-interference swirl
+                                    let speed = h.p2.clamp(-1.0, 1.0);
+                                    let ang = dy.atan2(dx);
+                                    let swirl = self.fast_sin(ang * 3.0 + sd * 38.0 - t_now * (2.5 + speed * 7.0));
+                                    let amt = (swirl * 0.5 + 0.5) * fall * (0.35 + h.p1 * 0.65);
+                                    field += amt * 0.40 * mix;
+                                    halo_tint = Some((h.accent_rgb, (amt * 0.68 * mix).min(0.72)));
                                 }
                             }
                         }

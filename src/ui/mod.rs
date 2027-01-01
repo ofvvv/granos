@@ -1414,7 +1414,7 @@ mod tests {
     }
 
     #[test]
-    fn preset_library_has_100_full_presets_and_180_fx_presets() {
+    fn preset_library_has_100_full_presets_and_305_fx_presets() {
         assert_eq!(ALL_PRESETS.len(), 100, "Expected 100 full presets, got {}", ALL_PRESETS.len());
         for inst in PresetInstrument::ALL {
             assert!(ALL_PRESETS.iter().any(|p| p.instrument == inst));
@@ -1425,6 +1425,7 @@ mod tests {
 
         let sr = 44100.0;
         let tel = UiTelemetry::new();
+        let midi = crate::dsp::midi::MidiState::default();
         let mut total_fx = 0usize;
         for kind in FxKind::ALL {
             let list = fx_factory_presets(kind);
@@ -1438,11 +1439,11 @@ mod tests {
                 s.params = (fp.build)();
                 bridge.update_slot(&s);
                 engine.sync_commands(&bridge);
-                let (l, r) = engine.process_sample(0.25, -0.25, 120.0, Some(0), &tel);
+                let (l, r) = engine.process_sample(0.25, -0.25, 120.0, Some(0), &midi, &tel);
                 assert!(l.is_finite() && r.is_finite());
             }
         }
-        assert_eq!(total_fx, 180, "Expected 180 per-FX presets total, got {total_fx}");
+        assert_eq!(total_fx, 305, "Expected 305 per-FX presets total, got {total_fx}");
     }
 
     #[test]
@@ -1577,7 +1578,7 @@ mod tests {
                 }
             }
         }
-        assert_eq!(state.fx_halos.len(), 7);
+        assert_eq!(state.fx_halos.len(), FxKind::ALL.len());
 
         state.preset_browser.open = true;
         let out_pb = render_size(

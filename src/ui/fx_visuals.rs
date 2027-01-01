@@ -2,17 +2,24 @@
 //! 5-band parametric EQ editor shared across every modular FX card.
 
 use crate::dsp::eq5::{eval_eq5_response_db, Eq5Params, EQ5_BAND_COUNT};
+use crate::dsp::fx_extra::{
+    MorphFilterParams, PitchFreqParams, ResonatorParams, VocoderParams,
+};
 use crate::dsp::post::{
     eval_furnace_curve, shaper_slot_preset, DelayParams, GrainDelayParams, ModSpaceParams,
     ReverbParams, ShaperParams, STEP_CRUSH, STEP_HALF, STEP_MUTE, STEP_PASS, STEP_RETRIG,
     STEP_REV, STEP_SCRATCH, STEP_TAPE,
 };
-use crate::params::{FurnaceMode, ModMode, SyncDiv};
+use crate::params::{
+    FurnaceMode, ModMode, MorphFilterType, PitchFreqMode, ResonatorChord, ResonatorMode, SyncDiv,
+};
+use crate::telemetry::UiTelemetry;
 use crate::ui::i18n::{anim_time, is_reduce_motion, tr_ctx};
 use crate::ui::surface::{paint_square_radial_dither, push_solid_quad};
 use crate::ui::theme::{accent_color, font_micro, lerp_color, set_hover_hint, ThemePalette};
 use nih_plug_egui::egui::{self, Color32, CursorIcon, Mesh, Rect, Sense, Stroke};
 use std::f32::consts::TAU;
+use std::sync::atomic::Ordering;
 
 const BAYER_4X4: [f32; 16] = [
     0.5 / 16.0, 8.5 / 16.0, 2.5 / 16.0, 10.5 / 16.0,
@@ -1421,4 +1428,593 @@ pub fn ofv_fx_eq5_editor(
     });
 
     (changed, wheel_consumed)
+}
+
+/// 6. Resonator & Cascaded All-Pass Phase Disperser visual window.
+#[allow(clippy::too_many_arguments)]
+pub fn draw_resonator_visual(
+    ui: &mut egui::Ui,
+    p: &ResonatorParams,
+    mix: f32,
+    midi_active: bool,
+    accent: [f32; 3],
+    palette: &ThemePalette,
+    size: egui::Vec2,
+    scale: f32,
+) {
+    let (rect, resp) = ui.allocate_exact_size(size, Sense::hover());
+    if resp.hovered() {
+        set_hover_hint(
+            ui.ctx(),
+            "RESONATOR / DISPERSER",
+            tr_ctx(
+                ui.ctx(),
+                "Harmonic chord peaks + cascaded all-pass group-delay curve",
+                "Picos armónicos del acorde + curva de dispersión de fase",
+            ),
+        );
+    }
+    let painter = ui.painter_at(rect);
+    painter.rect_filled(rect, 3.0 * scale, palette.well_fill);
+    let inner = rect.shrink2(egui::vec2(6.0 * scale, 5.0 * scale));
+    let m = mix.clamp(0.0, 1.0);
+    let cell = (2.0 * scale).round().max(2.0);
+    let base_y = inner.max.y - 2.0 * scale;
+
+    painter.line_segment(
+        [egui::pos2(inner.min.x, base_y), egui::pos2(inner.max.x, base_y)],
+        Stroke::new(scale.max(0.8), palette.border),
+    );
+
+    // Draw harmonic comb/modal resonance peaks
+    if p.mode != ResonatorMode::DisperseOnly {
+        let base_hz = 440.0 * 2.0_f32.powf((p.note - 69.0) / 12.0);
+        let ratios: [f32; 4] = match p.chord {
+            ResonatorChord::Unison => [1.0, 2.0, 0.5, 4.0],
+            ResonatorChord::Fifth => [1.0, 1.498, 2.0, 2.997],
+            ResonatorChord::Minor => [1.0, 1.189, 1.498, 2.0],
+            ResonatorChord::Major => [1.0, 1.26, 1.498, 2.0],
+            ResonatorChord::Sus4 => [1.0, 1.335, 1.498, 2.0],
+            ResonatorChord::Min9 => [1.0, 1.189, 1.782, 2.245],
+            ResonatorChord::Inharm => [1.0, 1.414, 2.275, 3.631],
+        };
+        let mut mesh = Mesh::default();
+        for (i, ratio) in ratios.iter().enumerate() {
+            let f = (base_hz * ratio).clamp(30.0, 16000.0);
+            let u = freq_to_norm(f);
+            let px = inner.min.x + u * inner.width();
+            let h = (inner.height() * (0.28 + p.decay * 0.62) * (0.3 + m * 0.7)
+                * (1.0 - i as f32 * 0.12))
+                .max(4.0 * scale);
+            let rows = (h / cell).floor() as usize;
+            let col = accent_color(accent, (95.0 + m * 155.0) as u8);
+            for r in 0..rows {
+                let fy = r as f32 / rows.max(1) as f32;
+                if fy * 0.85 + 0.18 > BAYER_4X4[((r & 3) << 2) + (i & 3)] {
+                    push_solid_quad(
+                        &mut mesh,
+                        Rect::from_min_size(
+                            egui::pos2(px - cell * 1.5, base_y - (r + 1) as f32 * cell),
+                            egui::vec2(cell * 3.0, cell),
+                        ),
+                        col,
+                    );
+                }
+            }
+        }
+        if !mesh.indices.is_empty() {
+            painter.add(egui::Shape::mesh(mesh));
+        }
+    }
+
+    // Draw cascaded all-pass group-delay chirp curve
+    if p.mode != ResonatorMode::CombChord {
+        let df_u = freq_to_norm(p.disp_freq);
+        let sigma = (0.24 - p.disp_pinch * 0.18).max(0.035);
+        let segs = 40usize;
+        let mut pts = Vec::with_capacity(segs + 1);
+        for i in 0..=segs {
+            let u = i as f32 / segs as f32;
+            let d = (u - df_u) / sigma;
+            let gd = (-d * d).exp() * p.disp_amt * (0.25 + m * 0.75);
+            pts.push(egui::pos2(
+                inner.min.x + u * inner.width(),
+                base_y - gd * inner.height() * 0.86,
+            ));
+        }
+        painter.add(egui::Shape::line(
+            pts,
+            Stroke::new(1.8 * scale, palette.text_primary),
+        ));
+    }
+
+    if midi_active {
+        painter.text(
+            egui::pos2(inner.max.x - 2.0 * scale, inner.min.y + 1.0 * scale),
+            egui::Align2::RIGHT_TOP,
+            "MIDI",
+            font_micro(scale * 0.82),
+            accent_color(accent, 255),
+        );
+    }
+}
+
+/// 7. Morph Filter live response curve & modulated cutoff crosshair.
+#[allow(clippy::too_many_arguments)]
+pub fn draw_morph_filter_visual(
+    ui: &mut egui::Ui,
+    p: &MorphFilterParams,
+    mod_fc_norm: f32,
+    mix: f32,
+    accent: [f32; 3],
+    palette: &ThemePalette,
+    size: egui::Vec2,
+    scale: f32,
+) {
+    let (rect, resp) = ui.allocate_exact_size(size, Sense::hover());
+    if resp.hovered() {
+        set_hover_hint(
+            ui.ctx(),
+            "MORPH FILTER",
+            tr_ctx(
+                ui.ctx(),
+                "Live filter curve with envelope & LFO modulated cutoff tracker",
+                "Curva de filtro en vivo con seguimiento de envolvente y LFO",
+            ),
+        );
+    }
+    let painter = ui.painter_at(rect);
+    painter.rect_filled(rect, 3.0 * scale, palette.well_fill);
+    let inner = rect.shrink2(egui::vec2(6.0 * scale, 5.0 * scale));
+    let m = mix.clamp(0.0, 1.0);
+    let cu = mod_fc_norm.clamp(0.0, 1.0);
+    let morph = p.morph.clamp(0.0, 1.0);
+    let res = p.resonance.clamp(0.0, 0.95);
+    let cell = (2.0 * scale).round().max(2.0);
+    let cols = ((inner.width() / cell).floor() as usize).max(4);
+    let mut mesh = Mesh::default();
+    let mut pts = Vec::with_capacity(cols);
+    let fill_col = accent_color(accent, (32.0 + m * 105.0) as u8);
+
+    for i in 0..cols {
+        let u = i as f32 / (cols - 1).max(1) as f32;
+        let d = u - cu;
+        let resp_v = match p.mode {
+            MorphFilterType::LpBpHp => {
+                let lp = 1.0 / (1.0 + (d * 10.0).max(0.0).powi(2));
+                let bp = (-d * d * 42.0).exp();
+                let hp = 1.0 / (1.0 + ((-d) * 10.0).max(0.0).powi(2));
+                let base = if morph < 0.5 {
+                    lp * (1.0 - morph * 2.0) + bp * (morph * 2.0)
+                } else {
+                    bp * (1.0 - (morph - 0.5) * 2.0) + hp * ((morph - 0.5) * 2.0)
+                };
+                (base + res * 0.48 * (-d * d * 120.0).exp()).clamp(0.0, 1.0)
+            }
+            MorphFilterType::LpNotchHp => {
+                let notch = 1.0 - 0.78 * (-d * d * 60.0).exp();
+                let lp = 1.0 / (1.0 + (d * 9.0).max(0.0).powi(2));
+                let hp = 1.0 / (1.0 + ((-d) * 9.0).max(0.0).powi(2));
+                (lp * (1.0 - morph) + hp * morph) * notch
+            }
+            MorphFilterType::VocalFormant => {
+                let f1 = (0.34 + 0.14 * (morph * TAU).sin() - (0.5 - cu) * 0.25).clamp(0.1, 0.9);
+                let f2 = (0.56 + 0.16 * (morph * 4.5).cos() - (0.5 - cu) * 0.25).clamp(0.1, 0.9);
+                let f3 = (0.76 - 0.08 * morph).clamp(0.1, 0.9);
+                let p1 = (-(u - f1) * (u - f1) * 90.0).exp();
+                let p2 = (-(u - f2) * (u - f2) * 110.0).exp() * 0.85;
+                let p3 = (-(u - f3) * (u - f3) * 130.0).exp() * 0.6;
+                (0.12 + (p1 + p2 + p3) * (0.45 + res * 0.55)).clamp(0.0, 1.0)
+            }
+            MorphFilterType::CombNotch => {
+                let n = 4.0 + cu * 12.0;
+                (0.5 + 0.45 * ((u - cu) * n * TAU).cos() * (0.35 + res * 0.65)).clamp(0.0, 1.0)
+            }
+            MorphFilterType::DualPeak => {
+                let sep = 0.08 + morph * 0.28;
+                let p1 = (-(u - (cu - sep * 0.5)).powi(2) * (55.0 + res * 70.0)).exp();
+                let p2 = (-(u - (cu + sep * 0.5)).powi(2) * (55.0 + res * 70.0)).exp();
+                (0.10 + (p1 + p2) * 0.88).clamp(0.0, 1.0)
+            }
+        };
+        let px = inner.min.x + i as f32 * cell;
+        let py = inner.max.y - resp_v * inner.height() * 0.88 - 2.0 * scale;
+        pts.push(egui::pos2(px, py));
+        let rows = ((inner.max.y - py) / cell).floor() as usize;
+        for rr in 0..rows {
+            if 0.62 > BAYER_4X4[((rr & 3) << 2) + (i & 3)] {
+                push_solid_quad(
+                    &mut mesh,
+                    Rect::from_min_size(egui::pos2(px, py + rr as f32 * cell), egui::vec2(cell, cell)),
+                    fill_col,
+                );
+            }
+        }
+    }
+    if !mesh.indices.is_empty() {
+        painter.add(egui::Shape::mesh(mesh));
+    }
+    painter.add(egui::Shape::line(
+        pts,
+        Stroke::new(1.8 * scale, accent_color(accent, (120.0 + m * 135.0) as u8)),
+    ));
+
+    let cx = inner.min.x + cu * inner.width();
+    painter.line_segment(
+        [egui::pos2(cx, inner.min.y), egui::pos2(cx, inner.max.y)],
+        Stroke::new(scale.max(0.9), palette.text_muted),
+    );
+    paint_square_radial_dither(
+        &painter,
+        egui::pos2(cx, inner.center().y),
+        7.0 * scale,
+        accent_color(accent, (m * 140.0) as u8),
+        scale,
+    );
+}
+
+/// 8. Vocoder live 16-band Bayer-dithered spectrum + MIDI/AUTO badge + clickable FRZ pill.
+/// Returns `true` when the user toggles the Freeze pill.
+#[allow(clippy::too_many_arguments)]
+pub fn draw_vocoder_visual(
+    ui: &mut egui::Ui,
+    id: egui::Id,
+    p: &mut VocoderParams,
+    telemetry: &UiTelemetry,
+    mix: f32,
+    accent: [f32; 3],
+    palette: &ThemePalette,
+    size: egui::Vec2,
+    scale: f32,
+) -> bool {
+    let mut changed = false;
+    let (rect, resp) = ui.allocate_exact_size(size, Sense::hover());
+    if resp.hovered() {
+        set_hover_hint(
+            ui.ctx(),
+            "VOCODER SPECTRUM",
+            tr_ctx(
+                ui.ctx(),
+                "16-band live modulator spectrum. Send MIDI notes to play chords, or use standalone chord.",
+                "Espectro en vivo de 16 bandas. Envía MIDI para acordes o usa el acorde interno.",
+            ),
+        );
+    }
+    let painter = ui.painter_at(rect);
+    painter.rect_filled(rect, 3.0 * scale, palette.well_fill);
+    let inner = rect.shrink2(egui::vec2(6.0 * scale, 5.0 * scale));
+    let m = mix.clamp(0.0, 1.0);
+    let midi_voices = telemetry.midi_active_voices.load(Ordering::Relaxed);
+    let bars = 16usize;
+    let bw = (inner.width() - 48.0 * scale) / bars as f32;
+    let cell = (2.0 * scale).round().max(2.0);
+    let mut mesh = Mesh::default();
+
+    for i in 0..bars {
+        let lvl = telemetry.load_vocoder_band(i);
+        let h = ((0.08 + lvl * 0.90) * inner.height() * (0.35 + m * 0.65)).max(cell);
+        let bx = inner.min.x + i as f32 * bw;
+        let by = inner.max.y - h;
+        let rows = (h / cell).floor() as usize;
+        let cols_b = ((bw - 2.0 * scale).max(cell) / cell).floor() as usize;
+        let col = if p.freeze {
+            lerp_color(accent_color(accent, 210), Color32::WHITE, 0.35)
+        } else {
+            accent_color(accent, (105.0 + lvl * 150.0 * (0.3 + m * 0.7)).min(255.0) as u8)
+        };
+        for r in 0..rows {
+            for c in 0..cols_b {
+                if (0.55 + lvl * 0.45) > BAYER_4X4[((r & 3) << 2) + (c & 3)] {
+                    push_solid_quad(
+                        &mut mesh,
+                        Rect::from_min_size(
+                            egui::pos2(bx + c as f32 * cell, by + r as f32 * cell),
+                            egui::vec2(cell, cell),
+                        ),
+                        col,
+                    );
+                }
+            }
+        }
+    }
+    if !mesh.indices.is_empty() {
+        painter.add(egui::Shape::mesh(mesh));
+    }
+
+    // Right-side status badge (`MIDI N` / `AUTO`) + clickable `FRZ` button
+    let badge_x = inner.max.x - 42.0 * scale;
+    let midi_rect = Rect::from_min_size(
+        egui::pos2(badge_x, inner.min.y + 1.0 * scale),
+        egui::vec2(40.0 * scale, 16.0 * scale),
+    );
+    painter.rect_filled(
+        midi_rect,
+        2.0 * scale,
+        if midi_voices > 0 {
+            accent_color(accent, 220)
+        } else {
+            palette.card_bg
+        },
+    );
+    painter.text(
+        midi_rect.center(),
+        egui::Align2::CENTER_CENTER,
+        if midi_voices > 0 {
+            format!("MIDI {midi_voices}")
+        } else {
+            "AUTO".to_string()
+        },
+        font_micro(scale * 0.80),
+        if midi_voices > 0 {
+            Color32::WHITE
+        } else {
+            palette.text_muted
+        },
+    );
+
+    let frz_rect = Rect::from_min_size(
+        egui::pos2(badge_x, inner.max.y - 18.0 * scale),
+        egui::vec2(40.0 * scale, 16.0 * scale),
+    );
+    let frz_resp = ui.interact(frz_rect, id.with("voc_frz"), Sense::click());
+    if frz_resp.hovered() {
+        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+    }
+    painter.rect_filled(
+        frz_rect,
+        2.0 * scale,
+        if p.freeze {
+            accent_color(accent, 235)
+        } else {
+            palette.card_bg
+        },
+    );
+    painter.text(
+        frz_rect.center(),
+        egui::Align2::CENTER_CENTER,
+        "FRZ",
+        font_micro(scale * 0.82),
+        if p.freeze {
+            Color32::WHITE
+        } else {
+            palette.text_secondary
+        },
+    );
+    if frz_resp.clicked() {
+        p.freeze = !p.freeze;
+        changed = true;
+    }
+
+    changed
+}
+
+/// 9. 3-Band LR4 Dynamics bidirectional upward-lift / downward-squash Bayer meters.
+#[allow(clippy::too_many_arguments)]
+pub fn draw_dynamics_visual(
+    ui: &mut egui::Ui,
+    telemetry: &UiTelemetry,
+    mix: f32,
+    accent: [f32; 3],
+    palette: &ThemePalette,
+    size: egui::Vec2,
+    scale: f32,
+) {
+    let (rect, resp) = ui.allocate_exact_size(size, Sense::hover());
+    if resp.hovered() {
+        set_hover_hint(
+            ui.ctx(),
+            "3-BAND DYNAMICS",
+            tr_ctx(
+                ui.ctx(),
+                "LR4 88.3 Hz / 2.5 kHz bidirectional upward lift (+) and downward reduction (-)",
+                "LR4 88.3 Hz / 2.5 kHz expansión ascendente (+) y compresión descendente (-)",
+            ),
+        );
+    }
+    let painter = ui.painter_at(rect);
+    painter.rect_filled(rect, 3.0 * scale, palette.well_fill);
+    let inner = rect.shrink2(egui::vec2(8.0 * scale, 5.0 * scale));
+    let m = mix.clamp(0.0, 1.0);
+    let labels = ["LOW  88Hz", "MID", "HIGH  2.5k"];
+    let row_h = (inner.height() - 4.0 * scale) / 3.0;
+    let cell = (2.0 * scale).round().max(2.0);
+    let mut mesh = Mesh::default();
+
+    for b in 0..3 {
+        let ry = inner.min.y + b as f32 * (row_h + 2.0 * scale);
+        let meter_x0 = inner.min.x + 56.0 * scale;
+        let meter_w = (inner.max.x - meter_x0).max(40.0 * scale);
+        let mid_x = meter_x0 + meter_w * 0.5;
+        let gr = telemetry.load_dyn_band_gr(b);
+
+        painter.text(
+            egui::pos2(inner.min.x, ry + row_h * 0.5),
+            egui::Align2::LEFT_CENTER,
+            labels[b],
+            font_micro(scale * 0.80),
+            palette.text_secondary,
+        );
+        painter.rect_filled(
+            Rect::from_min_size(
+                egui::pos2(meter_x0, ry + 2.0 * scale),
+                egui::vec2(meter_w, (row_h - 4.0 * scale).max(6.0 * scale)),
+            ),
+            1.5 * scale,
+            palette.card_bg,
+        );
+        painter.line_segment(
+            [egui::pos2(mid_x, ry + 1.0 * scale), egui::pos2(mid_x, ry + row_h - 1.0 * scale)],
+            Stroke::new(scale.max(0.8), palette.border_strong),
+        );
+
+        let bar_w = (gr.abs() * meter_w * 0.48 * (0.35 + m * 0.65)).max(0.0);
+        if bar_w > 1.0 {
+            let x0 = if gr >= 0.0 { mid_x } else { mid_x - bar_w };
+            let col = if gr >= 0.0 {
+                Color32::from_rgba_unmultiplied(108, 224, 168, (150.0 + m * 105.0) as u8)
+            } else {
+                accent_color(accent, (150.0 + m * 105.0) as u8)
+            };
+            let cols_b = (bar_w / cell).floor() as usize;
+            let rows_b = (((row_h - 6.0 * scale).max(4.0)) / cell).floor() as usize;
+            for rr in 0..rows_b {
+                for cc in 0..cols_b {
+                    if 0.78 > BAYER_4X4[((rr & 3) << 2) + (cc & 3)] {
+                        push_solid_quad(
+                            &mut mesh,
+                            Rect::from_min_size(
+                                egui::pos2(x0 + cc as f32 * cell, ry + 3.0 * scale + rr as f32 * cell),
+                                egui::vec2(cell, cell),
+                            ),
+                            col,
+                        );
+                    }
+                }
+            }
+        }
+    }
+    if !mesh.indices.is_empty() {
+        painter.add(egui::Shape::mesh(mesh));
+    }
+}
+
+/// 10. Unified Voice / Freq visual: formant curve + Hilbert ring + clickable LINK pill + MIDI badge.
+/// Returns `true` when the user toggles the LINK pill.
+#[allow(clippy::too_many_arguments)]
+pub fn draw_pitch_freq_visual(
+    ui: &mut egui::Ui,
+    id: egui::Id,
+    p: &mut PitchFreqParams,
+    midi_active: bool,
+    mix: f32,
+    accent: [f32; 3],
+    palette: &ThemePalette,
+    size: egui::Vec2,
+    scale: f32,
+) -> bool {
+    let mut changed = false;
+    let (rect, resp) = ui.allocate_exact_size(size, Sense::hover());
+    if resp.hovered() {
+        set_hover_hint(
+            ui.ctx(),
+            "VOICE / FREQ",
+            tr_ctx(
+                ui.ctx(),
+                "Formant shift curve & Hilbert SSB / Ring Mod phase orbit",
+                "Curva de formantes y órbita de fase Hilbert SSB / Ring Mod",
+            ),
+        );
+    }
+    let painter = ui.painter_at(rect);
+    painter.rect_filled(rect, 3.0 * scale, palette.well_fill);
+    let inner = rect.shrink2(egui::vec2(6.0 * scale, 5.0 * scale));
+    let m = mix.clamp(0.0, 1.0);
+    let time = if is_reduce_motion(ui.ctx()) {
+        0.0
+    } else {
+        ui.input(|i| i.time as f32)
+    };
+
+    // Left: vocal formant response curve shifted by formant_st (or pitch_st when linked)
+    let fmt_val = if p.link { p.pitch_st } else { p.formant_st };
+    let shift_u = (fmt_val / 24.0).clamp(-0.4, 0.4);
+    let plot_w = inner.width() - 56.0 * scale;
+    let segs = 32usize;
+    let mut pts = Vec::with_capacity(segs + 1);
+    for i in 0..=segs {
+        let u = i as f32 / segs as f32;
+        let su = (u - shift_u * 0.5).clamp(0.0, 1.0);
+        let hump = (-(su - 0.30).powi(2) * 32.0).exp() * 0.85
+            + (-(su - 0.62).powi(2) * 44.0).exp() * 0.65;
+        let px = inner.min.x + u * plot_w;
+        let py = inner.max.y - (0.14 + hump * 0.72) * inner.height();
+        pts.push(egui::pos2(px, py));
+    }
+    painter.add(egui::Shape::line(
+        pts,
+        Stroke::new(1.8 * scale, accent_color(accent, (120.0 + m * 135.0) as u8)),
+    ));
+
+    // Rotating Hilbert/Ring phase dot
+    let orbit_c = egui::pos2(inner.min.x + plot_w * 0.5, inner.center().y);
+    let speed = if matches!(p.mode, PitchFreqMode::FreqShift | PitchFreqMode::RingMod | PitchFreqMode::Hybrid) {
+        (p.freq_hz / 60.0).clamp(-6.0, 6.0)
+    } else {
+        p.pitch_st * 0.12
+    };
+    let ang = time * speed * 2.0;
+    let dot = egui::pos2(
+        orbit_c.x + ang.cos() * 14.0 * scale,
+        orbit_c.y + ang.sin() * 11.0 * scale,
+    );
+    paint_square_radial_dither(
+        &painter,
+        dot,
+        (6.0 + p.ring_amt * 6.0 + p.drive * 4.0) * scale,
+        accent_color(accent, (65.0 + m * 135.0) as u8),
+        scale,
+    );
+    painter.circle_filled(dot, 2.5 * scale, palette.text_primary);
+
+    // Right: clickable LINK button + MIDI indicator
+    let bx = inner.max.x - 46.0 * scale;
+    let link_rect = Rect::from_min_size(
+        egui::pos2(bx, inner.min.y + 2.0 * scale),
+        egui::vec2(44.0 * scale, 16.0 * scale),
+    );
+    let link_resp = ui.interact(link_rect, id.with("pf_link"), Sense::click());
+    if link_resp.hovered() {
+        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+    }
+    painter.rect_filled(
+        link_rect,
+        2.0 * scale,
+        if p.link {
+            accent_color(accent, 235)
+        } else {
+            palette.card_bg
+        },
+    );
+    painter.text(
+        link_rect.center(),
+        egui::Align2::CENTER_CENTER,
+        "LINK",
+        font_micro(scale * 0.82),
+        if p.link {
+            Color32::WHITE
+        } else {
+            palette.text_secondary
+        },
+    );
+    if link_resp.clicked() {
+        p.link = !p.link;
+        changed = true;
+    }
+
+    let midi_rect = Rect::from_min_size(
+        egui::pos2(bx, inner.max.y - 18.0 * scale),
+        egui::vec2(44.0 * scale, 16.0 * scale),
+    );
+    painter.rect_filled(
+        midi_rect,
+        2.0 * scale,
+        if midi_active {
+            accent_color(accent, 220)
+        } else {
+            palette.card_bg
+        },
+    );
+    painter.text(
+        midi_rect.center(),
+        egui::Align2::CENTER_CENTER,
+        if midi_active { "MIDI" } else { "INT" },
+        font_micro(scale * 0.80),
+        if midi_active {
+            Color32::WHITE
+        } else {
+            palette.text_muted
+        },
+    );
+
+    changed
 }

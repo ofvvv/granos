@@ -247,6 +247,148 @@ pub enum ModMode {
     HaasWide,
 }
 
+#[derive(Enum, PartialEq, Eq, Clone, Copy, Debug, Serialize, Deserialize)]
+pub enum ResonatorMode {
+    #[id = "comb_chord"]
+    #[name = "Comb Chord"]
+    CombChord,
+    #[id = "modal_bank"]
+    #[name = "Modal Bank"]
+    ModalBank,
+    #[id = "disperse_only"]
+    #[name = "Disperser"]
+    DisperseOnly,
+    #[id = "hybrid"]
+    #[name = "Comb+Disp"]
+    Hybrid,
+}
+
+#[derive(Enum, PartialEq, Eq, Clone, Copy, Debug, Serialize, Deserialize)]
+pub enum ResonatorChord {
+    #[id = "unison"]
+    #[name = "Octave"]
+    Unison,
+    #[id = "fifth"]
+    #[name = "5th"]
+    Fifth,
+    #[id = "minor"]
+    #[name = "Minor"]
+    Minor,
+    #[id = "major"]
+    #[name = "Major"]
+    Major,
+    #[id = "sus4"]
+    #[name = "Sus4"]
+    Sus4,
+    #[id = "min9"]
+    #[name = "Min9"]
+    Min9,
+    #[id = "inharm"]
+    #[name = "Metal"]
+    Inharm,
+}
+
+#[derive(Enum, PartialEq, Eq, Clone, Copy, Debug, Serialize, Deserialize)]
+pub enum MorphFilterType {
+    #[id = "lp_bp_hp"]
+    #[name = "LP→BP→HP"]
+    LpBpHp,
+    #[id = "lp_notch_hp"]
+    #[name = "LP→N→HP"]
+    LpNotchHp,
+    #[id = "vocal_formant"]
+    #[name = "Formant"]
+    VocalFormant,
+    #[id = "comb_notch"]
+    #[name = "Comb"]
+    CombNotch,
+    #[id = "dual_peak"]
+    #[name = "Dual Peak"]
+    DualPeak,
+}
+
+#[derive(Enum, PartialEq, Eq, Clone, Copy, Debug, Serialize, Deserialize)]
+pub enum VocoderCarrier {
+    #[id = "auto_midi_saw"]
+    #[name = "Saw / MIDI"]
+    AutoMidiSaw,
+    #[id = "auto_midi_pulse"]
+    #[name = "Pulse / MIDI"]
+    AutoMidiPulse,
+    #[id = "auto_midi_choir"]
+    #[name = "Choir / MIDI"]
+    AutoMidiChoir,
+    #[id = "auto_midi_super"]
+    #[name = "Super / MIDI"]
+    AutoMidiSuper,
+    #[id = "noise_whisper"]
+    #[name = "Whisper"]
+    NoiseWhisper,
+    #[id = "self_mod"]
+    #[name = "Self-Robot"]
+    SelfMod,
+}
+
+#[derive(Enum, PartialEq, Eq, Clone, Copy, Debug, Serialize, Deserialize)]
+pub enum VocoderChord {
+    #[id = "root"]
+    #[name = "Unison"]
+    Root,
+    #[id = "fifth"]
+    #[name = "5th"]
+    Fifth,
+    #[id = "minor"]
+    #[name = "Minor"]
+    Minor,
+    #[id = "major"]
+    #[name = "Major"]
+    Major,
+    #[id = "min7"]
+    #[name = "Min7"]
+    Min7,
+    #[id = "maj9"]
+    #[name = "Maj9"]
+    Maj9,
+}
+
+#[derive(Enum, PartialEq, Eq, Clone, Copy, Debug, Serialize, Deserialize)]
+pub enum DynamicsMode {
+    #[id = "over_top"]
+    #[name = "Over-Top"]
+    OverTop,
+    #[id = "clean_3b"]
+    #[name = "Clean 3B"]
+    Clean3B,
+    #[id = "transient"]
+    #[name = "Transient"]
+    Transient,
+    #[id = "glue"]
+    #[name = "Glue"]
+    Glue,
+}
+
+#[derive(Enum, PartialEq, Eq, Clone, Copy, Debug, Serialize, Deserialize)]
+pub enum PitchFreqMode {
+    #[id = "transpose"]
+    #[name = "Transpose"]
+    Transpose,
+    #[id = "quantize"]
+    #[name = "Hard Tune"]
+    Quantize,
+    #[id = "robot"]
+    #[name = "Robot"]
+    Robot,
+    #[id = "freq_shift"]
+    #[name = "Freq Shift"]
+    FreqShift,
+    #[id = "ring_mod"]
+    #[name = "Ring Mod"]
+    RingMod,
+    #[id = "hybrid"]
+    #[name = "Voice+Freq"]
+    Hybrid,
+}
+
 fn pct_formatter() -> Arc<dyn Fn(f32) -> String + Send + Sync> {
     Arc::new(|v| format!("{:.0}%", v * 100.0))
 }

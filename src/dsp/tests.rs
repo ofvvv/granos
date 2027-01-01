@@ -200,20 +200,21 @@ fn dynamic_rack_supports_unlimited_cards_reorder_and_json_roundtrip() {
     assert_eq!(engine.slot_count(), 0);
     assert!(bridge.snapshot_ui_slots().is_empty());
 
-    // Add all 7 FX kinds + duplicate Reverb
+    // Add all FX kinds + duplicate Reverb
     for kind in FxKind::ALL {
         bridge.add_slot(kind, true);
     }
     bridge.add_slot(FxKind::Reverb, true);
     engine.sync_commands(&bridge);
-    assert_eq!(engine.slot_count(), 8);
+    assert_eq!(engine.slot_count(), FxKind::ALL.len() + 1);
 
     // Reorder mid-stream
     bridge.move_slot(1, 5);
     engine.sync_commands(&bridge);
+    let midi = crate::dsp::midi::MidiState::default();
     for i in 0..8192 {
         let s = (TAU * 220.0 * i as f32 / sr).sin() * 0.4;
-        let (l, r) = engine.process_sample(s, s, 128.0, Some(i as i64), &tel);
+        let (l, r) = engine.process_sample(s, s, 128.0, Some(i as i64), &midi, &tel);
         assert!(l.is_finite() && r.is_finite());
         assert!(l.abs() < 12.0 && r.abs() < 12.0);
     }
@@ -222,14 +223,14 @@ fn dynamic_rack_supports_unlimited_cards_reorder_and_json_roundtrip() {
     let first_id = bridge.snapshot_ui_slots()[0].id;
     bridge.remove_slot(first_id);
     engine.sync_commands(&bridge);
-    assert_eq!(engine.slot_count(), 7);
+    assert_eq!(engine.slot_count(), FxKind::ALL.len());
     bridge.drain_garbage();
 
     // Verify JSON round-trip persistence
     let json = bridge.serialize_json();
     let bridge2 = RackBridge::new(sr);
     assert!(bridge2.load_from_json(&json));
-    assert_eq!(bridge2.snapshot_ui_slots().len(), 7);
+    assert_eq!(bridge2.snapshot_ui_slots().len(), FxKind::ALL.len());
 }
 
 #[test]
@@ -555,6 +556,7 @@ fn ableton_and_daw_variable_buffers_and_sample_rates() {
                     0.33 * (cr + qr + sr_out),
                     128.0,
                     Some(sample_idx as i64),
+                    &crate::dsp::midi::MidiState::default(),
                     &tel,
                 );
                 assert!(
@@ -799,5 +801,199 @@ fn grain_delay_stacked_silence_has_zero_static_and_preserves_highs() {
         let (ol, or) = extreme.process_sample(s, -s, &ep, 120.0, 0, &tel);
         assert!(ol.is_finite() && or.is_finite());
         assert!(ol.abs() < 6.0 && or.abs() < 6.0, "Extreme GrainDelay blew up at {i}: ({ol}, {or})");
+    }
+}
+
+#[test]
+fn all_5_new_fx_dsp_and_polyphonic_midi_vocoder_are_stable() {
+    use crate::dsp::fx_extra::{
+        DynamicsFx, DynamicsParams, MorphFilterFx, MorphFilterParams, PitchFreqFx, PitchFreqParams,
+        ResonatorFx, ResonatorParams, VocoderFx, VocoderParams,
+    };
+    use crate::dsp::midi::MidiState;
+    use crate::params::{
+        DynamicsMode, MorphFilterType, PitchFreqMode, ResonatorMode, VocoderCarrier,
+    };
+
+    let sr = 48000.0;
+    let tel = UiTelemetry::new();
+    let empty_midi = MidiState::default();
+    let mut chord_midi = MidiState::default();
+    chord_midi.note_on(60, 0.9); // C4
+    chord_midi.note_on(64, 0.85); // E4
+    chord_midi.note_on(67, 0.8); // G4
+    assert_eq!(chord_midi.active_count(), 3);
+
+    // 1. Resonator + 32-stage all-pass phase disperser
+    for mode in [
+        ResonatorMode::CombChord,
+        ResonatorMode::ModalBank,
+        ResonatorMode::DisperseOnly,
+        ResonatorMode::Hybrid,
+    ] {
+        let mut fx = ResonatorFx::new(sr);
+        let p = ResonatorParams {
+            mode,
+            disp_amt: 1.0,
+            disp_pinch: 0.7,
+            decay: 0.82,
+            ..Default::default()
+        };
+        let mut energy = 0.0_f32;
+        let mut diff = 0.0_f32;
+        for i in 0..8000 {
+            let s = (TAU * 330.0 * i as f32 / sr).sin() * 0.4;
+            let (l, r) = fx.process_sample(s, s, &p, &chord_midi);
+            assert!(l.is_finite() && r.is_finite(), "Resonator {mode:?} non-finite");
+            energy += l.abs() + r.abs();
+            diff += (l - s).abs();
+        }
+        assert!(energy > 20.0, "Resonator {mode:?} silent");
+        if mode == ResonatorMode::DisperseOnly {
+            assert!(diff > 20.0, "Disperser must shift phase vs dry");
+        }
+    }
+
+    // 2. Morph Filter across all 5 topologies
+    for mode in [
+        MorphFilterType::LpBpHp,
+        MorphFilterType::LpNotchHp,
+        MorphFilterType::VocalFormant,
+        MorphFilterType::CombNotch,
+        MorphFilterType::DualPeak,
+    ] {
+        let mut fx = MorphFilterFx::new(sr);
+        let p = MorphFilterParams {
+            mode,
+            morph: 0.45,
+            resonance: 0.65,
+            env_amt: 0.5,
+            lfo_depth: 0.4,
+            drive: 0.35,
+            ..Default::default()
+        };
+        let mut energy = 0.0_f32;
+        for i in 0..8000 {
+            let s = (TAU * 220.0 * i as f32 / sr).sin() * 0.35
+                + (TAU * 1320.0 * i as f32 / sr).sin() * 0.2;
+            let (l, r) = fx.process_sample(s, -s, &p, 120.0, 0, &tel);
+            assert!(l.is_finite() && r.is_finite(), "MorphFilter {mode:?} non-finite");
+            energy += l.abs() + r.abs();
+        }
+        assert!(energy > 10.0, "MorphFilter {mode:?} silent");
+    }
+
+    // 3. Two stacked Vocoders: standalone chord (no MIDI) + polyphonic 3-note MIDI chord
+    let mut v1 = VocoderFx::new(sr);
+    let mut v2 = VocoderFx::new(sr);
+    let vp1 = VocoderParams {
+        carrier: VocoderCarrier::AutoMidiSaw,
+        bands: 24.0,
+        unvoiced: 0.45,
+        ..Default::default()
+    };
+    let vp2 = VocoderParams {
+        carrier: VocoderCarrier::AutoMidiSuper,
+        bands: 16.0,
+        formant: 4.0,
+        ..Default::default()
+    };
+    let mut e_auto = 0.0_f32;
+    let mut e_midi = 0.0_f32;
+    for i in 0..8000 {
+        let s = (TAU * 220.0 * i as f32 / sr).sin() * 0.45
+            + (TAU * 880.0 * i as f32 / sr).sin() * 0.25;
+        let (a1l, a1r) = v1.process_sample(s, -s, &vp1, &empty_midi, &tel);
+        let (a2l, a2r) = v2.process_sample(a1l, a1r, &vp2, &empty_midi, &tel);
+        assert!(a2l.is_finite() && a2r.is_finite());
+        e_auto += a2l.abs() + a2r.abs();
+    }
+    for i in 0..8000 {
+        let s = (TAU * 220.0 * i as f32 / sr).sin() * 0.45
+            + (TAU * 5200.0 * i as f32 / sr).sin() * 0.25;
+        let (m1l, m1r) = v1.process_sample(s, -s, &vp1, &chord_midi, &tel);
+        let (m2l, m2r) = v2.process_sample(m1l, m1r, &vp2, &chord_midi, &tel);
+        assert!(m2l.is_finite() && m2r.is_finite());
+        e_midi += m2l.abs() + m2r.abs();
+    }
+    assert!(e_auto > 5.0, "Vocoder standalone chord mode should be audible");
+    assert!(e_midi > 5.0, "Vocoder polyphonic MIDI mode should be audible");
+
+    // 4. Dynamics (Over-Top boosts quiet -35 dB, tames loud 0.9, keeps silence clean)
+    let mut dyn_fx = DynamicsFx::new(sr);
+    let op = DynamicsParams {
+        mode: DynamicsMode::OverTop,
+        depth: 1.0,
+        time: 0.25,
+        upward: 1.0,
+        downward: 1.0,
+        low_gain: 0.0,
+        mid_gain: 0.0,
+        high_gain: 0.0,
+        punch: 0.0,
+    };
+    let mut max_sil = 0.0_f32;
+    for _ in 0..2000 {
+        let (l, r) = dyn_fx.process_sample(0.0, 0.0, &op, &tel);
+        max_sil = max_sil.max(l.abs().max(r.abs()));
+    }
+    assert!(max_sil < 1e-5, "Dynamics OverTop must not boost silence");
+
+    let quiet_amp = 0.0178_f32; // ~-35 dB
+    let mut quiet_out_peak = 0.0_f32;
+    for i in 0..12000 {
+        let s = (TAU * 600.0 * i as f32 / sr).sin() * quiet_amp;
+        let (l, _) = dyn_fx.process_sample(s, s, &op, &tel);
+        if i > 6000 {
+            quiet_out_peak = quiet_out_peak.max(l.abs());
+        }
+    }
+    assert!(
+        quiet_out_peak > quiet_amp * 1.35,
+        "OverTop upward comp should boost quiet signal: {quiet_out_peak} vs {quiet_amp}"
+    );
+
+    dyn_fx.reset();
+    let mut loud_out_peak = 0.0_f32;
+    for i in 0..12000 {
+        let s = (TAU * 600.0 * i as f32 / sr).sin() * 0.90;
+        let (l, _) = dyn_fx.process_sample(s, s, &op, &tel);
+        if i > 6000 {
+            loud_out_peak = loud_out_peak.max(l.abs());
+        }
+    }
+    assert!(
+        loud_out_peak < 0.72,
+        "OverTop downward comp should tame loud peak: {loud_out_peak}"
+    );
+
+    // 5. Pitch / Formant / Hard Tune / Robot (MIDI) / Hilbert SSB / Ring Mod
+    for mode in [
+        PitchFreqMode::Transpose,
+        PitchFreqMode::Quantize,
+        PitchFreqMode::Robot,
+        PitchFreqMode::FreqShift,
+        PitchFreqMode::RingMod,
+        PitchFreqMode::Hybrid,
+    ] {
+        let mut pf = PitchFreqFx::new(sr);
+        let p = PitchFreqParams {
+            mode,
+            pitch_st: 5.0,
+            formant_st: -4.0,
+            freq_hz: 65.0,
+            ring_amt: 0.4,
+            drive: 0.35,
+            stereo_shift: 0.5,
+            ..Default::default()
+        };
+        let mut energy = 0.0_f32;
+        for i in 0..8000 {
+            let s = (TAU * 220.0 * i as f32 / sr).sin() * 0.45;
+            let (l, r) = pf.process_sample(s, -s, &p, &chord_midi);
+            assert!(l.is_finite() && r.is_finite(), "PitchFreq {mode:?} non-finite");
+            energy += l.abs() + r.abs();
+        }
+        assert!(energy > 10.0, "PitchFreq {mode:?} silent");
     }
 }

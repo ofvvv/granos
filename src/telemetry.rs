@@ -61,6 +61,11 @@ pub struct UiTelemetry {
     pub slot_delay_sec: [AtomicF32; MAX_VIS_FX_SLOTS],
     pub slot_mod_phase: [AtomicF32; MAX_VIS_FX_SLOTS],
 
+    /// Polyphonic MIDI and live FX visualizer telemetry.
+    pub midi_active_voices: AtomicU32,
+    pub vocoder_bands: [AtomicF32; 16],
+    pub dyn_band_gr: [AtomicF32; 3],
+
     pub latency_samples: AtomicU32,
     pub sample_rate: AtomicF32,
     pub is_frozen: AtomicBool,
@@ -119,6 +124,10 @@ impl UiTelemetry {
             slot_pulse_amp: std::array::from_fn(|_| AtomicF32::new(0.0)),
             slot_delay_sec: std::array::from_fn(|_| AtomicF32::new(0.25)),
             slot_mod_phase: std::array::from_fn(|_| AtomicF32::new(0.0)),
+
+            midi_active_voices: AtomicU32::new(0),
+            vocoder_bands: std::array::from_fn(|_| AtomicF32::new(0.0)),
+            dyn_band_gr: std::array::from_fn(|_| AtomicF32::new(0.0)),
 
             latency_samples: AtomicU32::new(0),
             sample_rate: AtomicF32::new(44100.0),
@@ -197,6 +206,38 @@ impl UiTelemetry {
     pub fn load_slot_mod_phase(&self, idx: usize) -> f32 {
         if idx < MAX_VIS_FX_SLOTS {
             self.slot_mod_phase[idx].load(Ordering::Relaxed).rem_euclid(1.0)
+        } else {
+            0.0
+        }
+    }
+
+    #[inline]
+    pub fn store_vocoder_band(&self, idx: usize, v: f32) {
+        if idx < 16 {
+            self.vocoder_bands[idx].store(v.clamp(0.0, 1.0), Ordering::Relaxed);
+        }
+    }
+
+    #[inline]
+    pub fn load_vocoder_band(&self, idx: usize) -> f32 {
+        if idx < 16 {
+            self.vocoder_bands[idx].load(Ordering::Relaxed).clamp(0.0, 1.0)
+        } else {
+            0.0
+        }
+    }
+
+    #[inline]
+    pub fn store_dyn_band_gr(&self, band: usize, v: f32) {
+        if band < 3 {
+            self.dyn_band_gr[band].store(v.clamp(-1.0, 1.0), Ordering::Relaxed);
+        }
+    }
+
+    #[inline]
+    pub fn load_dyn_band_gr(&self, band: usize) -> f32 {
+        if band < 3 {
+            self.dyn_band_gr[band].load(Ordering::Relaxed).clamp(-1.0, 1.0)
         } else {
             0.0
         }

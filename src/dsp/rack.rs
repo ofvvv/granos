@@ -1,5 +1,10 @@
 use crate::dsp::databend::{DatabendFx, DatabendParams};
 use crate::dsp::eq5::{Eq5Fx, Eq5Params};
+use crate::dsp::fx_extra::{
+    DynamicsFx, DynamicsParams, MorphFilterFx, MorphFilterParams, PitchFreqFx, PitchFreqParams,
+    ResonatorFx, ResonatorParams, VocoderFx, VocoderParams,
+};
+use crate::dsp::midi::MidiState;
 use crate::dsp::post::{
     DelayFx, DelayParams, FurnaceFx, FurnaceParams, GrainDelayFx, GrainDelayParams, ModSpaceFx,
     ModSpaceParams, ReverbFx, ReverbParams, ShaperFx, ShaperParams,
@@ -20,10 +25,15 @@ pub enum FxKind {
     Delay,
     GrainDelay,
     ModSpace,
+    Resonator,
+    MorphFilter,
+    Vocoder,
+    Dynamics,
+    PitchFreq,
 }
 
 impl FxKind {
-    pub const ALL: [FxKind; 7] = [
+    pub const ALL: [FxKind; 12] = [
         FxKind::Databend,
         FxKind::Furnace,
         FxKind::Shaper,
@@ -31,6 +41,11 @@ impl FxKind {
         FxKind::Delay,
         FxKind::GrainDelay,
         FxKind::ModSpace,
+        FxKind::Resonator,
+        FxKind::MorphFilter,
+        FxKind::Vocoder,
+        FxKind::Dynamics,
+        FxKind::PitchFreq,
     ];
 
     pub fn display_name(self) -> &'static str {
@@ -42,6 +57,11 @@ impl FxKind {
             FxKind::Delay => "DELAY",
             FxKind::GrainDelay => "GRAIN DLY",
             FxKind::ModSpace => "MOD / SPACE",
+            FxKind::Resonator => "RESONATOR",
+            FxKind::MorphFilter => "MORPH FILT",
+            FxKind::Vocoder => "VOCODER",
+            FxKind::Dynamics => "DYNAMICS",
+            FxKind::PitchFreq => "VOICE / FREQ",
         }
     }
 
@@ -59,6 +79,11 @@ impl FxKind {
             FxKind::Delay => [86.0, 196.0, 232.0],
             FxKind::GrainDelay => [226.0, 118.0, 196.0],
             FxKind::ModSpace => [156.0, 212.0, 108.0],
+            FxKind::Resonator => [238.0, 184.0, 78.0],
+            FxKind::MorphFilter => [102.0, 224.0, 152.0],
+            FxKind::Vocoder => [198.0, 122.0, 248.0],
+            FxKind::Dynamics => [246.0, 104.0, 124.0],
+            FxKind::PitchFreq => [78.0, 218.0, 214.0],
         }
     }
 }
@@ -72,6 +97,11 @@ pub enum FxSlotParams {
     Delay(DelayParams),
     GrainDelay(GrainDelayParams),
     ModSpace(ModSpaceParams),
+    Resonator(ResonatorParams),
+    MorphFilter(MorphFilterParams),
+    Vocoder(VocoderParams),
+    Dynamics(DynamicsParams),
+    PitchFreq(PitchFreqParams),
 }
 
 impl FxSlotParams {
@@ -84,6 +114,11 @@ impl FxSlotParams {
             FxKind::Delay => Self::Delay(DelayParams::default()),
             FxKind::GrainDelay => Self::GrainDelay(GrainDelayParams::default()),
             FxKind::ModSpace => Self::ModSpace(ModSpaceParams::default()),
+            FxKind::Resonator => Self::Resonator(ResonatorParams::default()),
+            FxKind::MorphFilter => Self::MorphFilter(MorphFilterParams::default()),
+            FxKind::Vocoder => Self::Vocoder(VocoderParams::default()),
+            FxKind::Dynamics => Self::Dynamics(DynamicsParams::default()),
+            FxKind::PitchFreq => Self::PitchFreq(PitchFreqParams::default()),
         }
     }
 }
@@ -107,6 +142,11 @@ pub enum FxInstance {
     Delay(Box<DelayFx>),
     GrainDelay(Box<GrainDelayFx>),
     ModSpace(Box<ModSpaceFx>),
+    Resonator(Box<ResonatorFx>),
+    MorphFilter(Box<MorphFilterFx>),
+    Vocoder(Box<VocoderFx>),
+    Dynamics(Box<DynamicsFx>),
+    PitchFreq(Box<PitchFreqFx>),
 }
 
 impl FxInstance {
@@ -120,6 +160,11 @@ impl FxInstance {
             FxKind::Delay => Self::Delay(Box::new(DelayFx::new(sr))),
             FxKind::GrainDelay => Self::GrainDelay(Box::new(GrainDelayFx::new(sr))),
             FxKind::ModSpace => Self::ModSpace(Box::new(ModSpaceFx::new(sr))),
+            FxKind::Resonator => Self::Resonator(Box::new(ResonatorFx::new(sr))),
+            FxKind::MorphFilter => Self::MorphFilter(Box::new(MorphFilterFx::new(sr))),
+            FxKind::Vocoder => Self::Vocoder(Box::new(VocoderFx::new(sr))),
+            FxKind::Dynamics => Self::Dynamics(Box::new(DynamicsFx::new(sr))),
+            FxKind::PitchFreq => Self::PitchFreq(Box::new(PitchFreqFx::new(sr))),
         }
     }
 
@@ -132,6 +177,11 @@ impl FxInstance {
             FxInstance::Delay(fx) => fx.set_sample_rate(sr),
             FxInstance::GrainDelay(fx) => fx.set_sample_rate(sr),
             FxInstance::ModSpace(fx) => fx.set_sample_rate(sr),
+            FxInstance::Resonator(fx) => fx.set_sample_rate(sr),
+            FxInstance::MorphFilter(fx) => fx.set_sample_rate(sr),
+            FxInstance::Vocoder(fx) => fx.set_sample_rate(sr),
+            FxInstance::Dynamics(fx) => fx.set_sample_rate(sr),
+            FxInstance::PitchFreq(fx) => fx.set_sample_rate(sr),
         }
     }
 
@@ -144,6 +194,11 @@ impl FxInstance {
             FxInstance::Delay(fx) => fx.reset(),
             FxInstance::GrainDelay(fx) => fx.reset(),
             FxInstance::ModSpace(fx) => fx.reset(),
+            FxInstance::Resonator(fx) => fx.reset(),
+            FxInstance::MorphFilter(fx) => fx.reset(),
+            FxInstance::Vocoder(fx) => fx.reset(),
+            FxInstance::Dynamics(fx) => fx.reset(),
+            FxInstance::PitchFreq(fx) => fx.reset(),
         }
     }
 }
@@ -443,6 +498,7 @@ impl RackEngine {
         mut r: f32,
         bpm: f64,
         pos_samples: Option<i64>,
+        midi: &MidiState,
         telemetry: &UiTelemetry,
     ) -> (f32, f32) {
         for (idx, slot) in self.slots.iter_mut().enumerate() {
@@ -469,6 +525,21 @@ impl RackEngine {
                 }
                 (FxInstance::ModSpace(fx), FxSlotParams::ModSpace(p)) => {
                     fx.process_sample(l, r, p, idx, telemetry)
+                }
+                (FxInstance::Resonator(fx), FxSlotParams::Resonator(p)) => {
+                    fx.process_sample(l, r, p, midi)
+                }
+                (FxInstance::MorphFilter(fx), FxSlotParams::MorphFilter(p)) => {
+                    fx.process_sample(l, r, p, bpm, idx, telemetry)
+                }
+                (FxInstance::Vocoder(fx), FxSlotParams::Vocoder(p)) => {
+                    fx.process_sample(l, r, p, midi, telemetry)
+                }
+                (FxInstance::Dynamics(fx), FxSlotParams::Dynamics(p)) => {
+                    fx.process_sample(l, r, p, telemetry)
+                }
+                (FxInstance::PitchFreq(fx), FxSlotParams::PitchFreq(p)) => {
+                    fx.process_sample(l, r, p, midi)
                 }
                 _ => (l, r),
             };

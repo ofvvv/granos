@@ -4,12 +4,19 @@ use crate::dsp::databend::{
     paint_grid_bands, paint_grid_checker, paint_grid_diag, paint_grid_full, paint_grid_wave,
     DatabendParams,
 };
+use crate::dsp::fx_extra::{
+    DynamicsParams, MorphFilterParams, PitchFreqParams, ResonatorParams, VocoderParams,
+};
 use crate::dsp::post::{
     shaper_slot_preset, DelayParams, FurnaceParams, GrainDelayParams, ModSpaceParams, ReverbParams,
     ShaperParams,
 };
 use crate::dsp::rack::{FxKind, FxSlotParams};
-use crate::params::{FurnaceBand, FurnaceMode, ModMode, ShaperRate, ShaperTarget, SyncDiv};
+use crate::params::{
+    DynamicsMode, FurnaceBand, FurnaceMode, ModMode, MorphFilterType, PitchFreqMode,
+    ResonatorChord, ResonatorMode, ShaperRate, ShaperTarget, SyncDiv, VocoderCarrier,
+    VocoderChord,
+};
 use crate::presets::{SHAPER_CHOP, SHAPER_DUCK, SHAPER_GATE, SHAPER_HALF, SHAPER_SAW, SHAPER_SWELL};
 
 pub struct FxFactoryPreset {
@@ -810,6 +817,146 @@ const MOD_SPACE_PRESETS: &[FxFactoryPreset] = &[
     FxFactoryPreset { name: "Air Ensemble", mix: 0.48, build: || FxSlotParams::ModSpace(ModSpaceParams { mode: ModMode::Ensemble, rate: 1.05, depth: 0.48, feedback: 0.14, tone: 0.48, width: 1.96 }) },
 ];
 
+const RESONATOR_PRESETS: &[FxFactoryPreset] = &[
+    FxFactoryPreset { name: "Phase Laser 250Hz", mix: 0.50, build: || FxSlotParams::Resonator(ResonatorParams { mode: ResonatorMode::DisperseOnly, disp_freq: 250.0, disp_amt: 0.85, disp_pinch: 0.72, ..Default::default() }) },
+    FxFactoryPreset { name: "Sub Chirp Smear", mix: 0.50, build: || FxSlotParams::Resonator(ResonatorParams { mode: ResonatorMode::DisperseOnly, disp_freq: 95.0, disp_amt: 1.0, disp_pinch: 0.60, ..Default::default() }) },
+    FxFactoryPreset { name: "Crest Headroom", mix: 0.45, build: || FxSlotParams::Resonator(ResonatorParams { mode: ResonatorMode::DisperseOnly, disp_freq: 420.0, disp_amt: 0.28, disp_pinch: 0.18, ..Default::default() }) },
+    FxFactoryPreset { name: "Liquid Mid Sweep", mix: 0.52, build: || FxSlotParams::Resonator(ResonatorParams { mode: ResonatorMode::DisperseOnly, disp_freq: 980.0, disp_amt: 0.90, disp_pinch: 0.82, ..Default::default() }) },
+    FxFactoryPreset { name: "Fifth Comb Wash", mix: 0.50, build: || FxSlotParams::Resonator(ResonatorParams { mode: ResonatorMode::CombChord, chord: ResonatorChord::Fifth, note: 48.0, decay: 0.82, damp: 0.30, ..Default::default() }) },
+    FxFactoryPreset { name: "Minor Pad Ring", mix: 0.55, build: || FxSlotParams::Resonator(ResonatorParams { mode: ResonatorMode::CombChord, chord: ResonatorChord::Minor, note: 50.0, decay: 0.88, damp: 0.42, spread: 0.85, ..Default::default() }) },
+    FxFactoryPreset { name: "Major Harp Body", mix: 0.48, build: || FxSlotParams::Resonator(ResonatorParams { mode: ResonatorMode::CombChord, chord: ResonatorChord::Major, note: 55.0, decay: 0.78, damp: 0.25, spread: 0.72, ..Default::default() }) },
+    FxFactoryPreset { name: "Sus4 Shimmer", mix: 0.52, build: || FxSlotParams::Resonator(ResonatorParams { mode: ResonatorMode::CombChord, chord: ResonatorChord::Sus4, note: 52.0, decay: 0.84, damp: 0.18, spread: 0.90, ..Default::default() }) },
+    FxFactoryPreset { name: "Dark Min9 Drone", mix: 0.60, build: || FxSlotParams::Resonator(ResonatorParams { mode: ResonatorMode::CombChord, chord: ResonatorChord::Min9, note: 41.0, decay: 0.92, damp: 0.55, spread: 0.88, ..Default::default() }) },
+    FxFactoryPreset { name: "Octave Bass Pipe", mix: 0.50, build: || FxSlotParams::Resonator(ResonatorParams { mode: ResonatorMode::CombChord, chord: ResonatorChord::Unison, note: 36.0, decay: 0.68, damp: 0.48, spread: 0.35, ..Default::default() }) },
+    FxFactoryPreset { name: "Metallic Clang", mix: 0.50, build: || FxSlotParams::Resonator(ResonatorParams { mode: ResonatorMode::CombChord, chord: ResonatorChord::Inharm, note: 57.0, decay: 0.74, damp: 0.12, spread: 0.78, ..Default::default() }) },
+    FxFactoryPreset { name: "Crystal Bell", mix: 0.55, build: || FxSlotParams::Resonator(ResonatorParams { mode: ResonatorMode::ModalBank, chord: ResonatorChord::Fifth, note: 64.0, decay: 0.88, spread: 0.82, ..Default::default() }) },
+    FxFactoryPreset { name: "Glass Marimba", mix: 0.50, build: || FxSlotParams::Resonator(ResonatorParams { mode: ResonatorMode::ModalBank, chord: ResonatorChord::Major, note: 60.0, decay: 0.66, spread: 0.65, ..Default::default() }) },
+    FxFactoryPreset { name: "Iron Plate", mix: 0.54, build: || FxSlotParams::Resonator(ResonatorParams { mode: ResonatorMode::ModalBank, chord: ResonatorChord::Inharm, note: 45.0, decay: 0.82, spread: 0.74, ..Default::default() }) },
+    FxFactoryPreset { name: "Hollow Tube", mix: 0.50, build: || FxSlotParams::Resonator(ResonatorParams { mode: ResonatorMode::ModalBank, chord: ResonatorChord::Unison, note: 52.0, decay: 0.76, spread: 0.45, ..Default::default() }) },
+    FxFactoryPreset { name: "Velvet Min9 Bell", mix: 0.56, build: || FxSlotParams::Resonator(ResonatorParams { mode: ResonatorMode::ModalBank, chord: ResonatorChord::Min9, note: 58.0, decay: 0.90, spread: 0.92, ..Default::default() }) },
+    FxFactoryPreset { name: "Hybrid Zap Fifth", mix: 0.50, build: || FxSlotParams::Resonator(ResonatorParams { mode: ResonatorMode::Hybrid, chord: ResonatorChord::Fifth, note: 48.0, decay: 0.72, disp_freq: 380.0, disp_amt: 0.70, disp_pinch: 0.58, ..Default::default() }) },
+    FxFactoryPreset { name: "Acid Spring", mix: 0.52, build: || FxSlotParams::Resonator(ResonatorParams { mode: ResonatorMode::Hybrid, chord: ResonatorChord::Minor, note: 43.0, decay: 0.64, disp_freq: 1400.0, disp_amt: 0.92, disp_pinch: 0.85, ..Default::default() }) },
+    FxFactoryPreset { name: "Snare Ring Tight", mix: 0.44, build: || FxSlotParams::Resonator(ResonatorParams { mode: ResonatorMode::Hybrid, chord: ResonatorChord::Unison, note: 55.0, decay: 0.42, disp_freq: 640.0, disp_amt: 0.60, disp_pinch: 0.45, ..Default::default() }) },
+    FxFactoryPreset { name: "Cyber Wire", mix: 0.58, build: || FxSlotParams::Resonator(ResonatorParams { mode: ResonatorMode::Hybrid, chord: ResonatorChord::Inharm, note: 62.0, decay: 0.80, disp_freq: 2200.0, disp_amt: 0.88, disp_pinch: 0.78, ..Default::default() }) },
+    FxFactoryPreset { name: "Air Disperser", mix: 0.48, build: || FxSlotParams::Resonator(ResonatorParams { mode: ResonatorMode::DisperseOnly, disp_freq: 4200.0, disp_amt: 0.76, disp_pinch: 0.66, ..Default::default() }) },
+    FxFactoryPreset { name: "Kick Punch Phase", mix: 0.50, build: || FxSlotParams::Resonator(ResonatorParams { mode: ResonatorMode::DisperseOnly, disp_freq: 130.0, disp_amt: 0.68, disp_pinch: 0.52, ..Default::default() }) },
+    FxFactoryPreset { name: "MIDI Chord Comb", mix: 0.56, build: || FxSlotParams::Resonator(ResonatorParams { mode: ResonatorMode::CombChord, chord: ResonatorChord::Sus4, note: 48.0, decay: 0.86, damp: 0.24, spread: 0.80, ..Default::default() }) },
+    FxFactoryPreset { name: "Deep Gong", mix: 0.62, build: || FxSlotParams::Resonator(ResonatorParams { mode: ResonatorMode::ModalBank, chord: ResonatorChord::Inharm, note: 33.0, decay: 0.94, spread: 0.95, ..Default::default() }) },
+    FxFactoryPreset { name: "Soft Room Harp", mix: 0.46, build: || FxSlotParams::Resonator(ResonatorParams { mode: ResonatorMode::Hybrid, chord: ResonatorChord::Major, note: 50.0, decay: 0.58, damp: 0.52, disp_freq: 520.0, disp_amt: 0.42, disp_pinch: 0.35, ..Default::default() }) },
+];
+
+const MORPH_FILTER_PRESETS: &[FxFactoryPreset] = &[
+    FxFactoryPreset { name: "Warm LP Sweep", mix: 0.55, build: || FxSlotParams::MorphFilter(MorphFilterParams { mode: MorphFilterType::LpBpHp, cutoff: 820.0, morph: 0.06, resonance: 0.44, env_amt: 0.55, lfo_depth: 0.18, drive: 0.28, ..Default::default() }) },
+    FxFactoryPreset { name: "Acid Bandpass", mix: 0.60, build: || FxSlotParams::MorphFilter(MorphFilterParams { mode: MorphFilterType::LpBpHp, cutoff: 1450.0, morph: 0.50, resonance: 0.82, env_amt: 0.68, lfo_rate: SyncDiv::D1_8, lfo_depth: 0.38, drive: 0.56 }) },
+    FxFactoryPreset { name: "Crisp HP Air", mix: 0.50, build: || FxSlotParams::MorphFilter(MorphFilterParams { mode: MorphFilterType::LpBpHp, cutoff: 1900.0, morph: 0.96, resonance: 0.34, env_amt: -0.35, lfo_depth: 0.15, drive: 0.10, ..Default::default() }) },
+    FxFactoryPreset { name: "Phaser Notch", mix: 0.54, build: || FxSlotParams::MorphFilter(MorphFilterParams { mode: MorphFilterType::LpNotchHp, cutoff: 1100.0, morph: 0.50, resonance: 0.65, env_amt: 0.22, lfo_rate: SyncDiv::D1_2, lfo_depth: 0.68, drive: 0.18 }) },
+    FxFactoryPreset { name: "Deep Notch Wob", mix: 0.58, build: || FxSlotParams::MorphFilter(MorphFilterParams { mode: MorphFilterType::LpNotchHp, cutoff: 640.0, morph: 0.42, resonance: 0.78, lfo_rate: SyncDiv::D1_4, lfo_depth: 0.82, env_amt: 0.15, drive: 0.32 }) },
+    FxFactoryPreset { name: "Vocal A-E-I", mix: 0.62, build: || FxSlotParams::MorphFilter(MorphFilterParams { mode: MorphFilterType::VocalFormant, cutoff: 1000.0, morph: 0.25, resonance: 0.72, lfo_rate: SyncDiv::D1_2, lfo_depth: 0.45, env_amt: 0.42, drive: 0.30 }) },
+    FxFactoryPreset { name: "Robot Vowel O-U", mix: 0.65, build: || FxSlotParams::MorphFilter(MorphFilterParams { mode: MorphFilterType::VocalFormant, cutoff: 880.0, morph: 0.85, resonance: 0.80, env_amt: 0.60, lfo_depth: 0.22, drive: 0.45, ..Default::default() }) },
+    FxFactoryPreset { name: "Bright Talker", mix: 0.58, build: || FxSlotParams::MorphFilter(MorphFilterParams { mode: MorphFilterType::VocalFormant, cutoff: 1480.0, morph: 0.48, resonance: 0.76, env_amt: 0.75, lfo_depth: 0.12, drive: 0.24, ..Default::default() }) },
+    FxFactoryPreset { name: "Auto-Wah Funk", mix: 0.64, build: || FxSlotParams::MorphFilter(MorphFilterParams { mode: MorphFilterType::LpBpHp, cutoff: 420.0, morph: 0.46, resonance: 0.70, env_amt: 0.92, lfo_depth: 0.0, drive: 0.38, ..Default::default() }) },
+    FxFactoryPreset { name: "Flange Comb +", mix: 0.52, build: || FxSlotParams::MorphFilter(MorphFilterParams { mode: MorphFilterType::CombNotch, cutoff: 520.0, morph: 0.80, resonance: 0.78, lfo_rate: SyncDiv::D1_1, lfo_depth: 0.55, env_amt: 0.18, drive: 0.15 }) },
+    FxFactoryPreset { name: "Hollow Comb -", mix: 0.52, build: || FxSlotParams::MorphFilter(MorphFilterParams { mode: MorphFilterType::CombNotch, cutoff: 760.0, morph: 0.20, resonance: 0.82, lfo_rate: SyncDiv::D1_2, lfo_depth: 0.48, env_amt: 0.24, drive: 0.20 }) },
+    FxFactoryPreset { name: "Laser Comb", mix: 0.56, build: || FxSlotParams::MorphFilter(MorphFilterParams { mode: MorphFilterType::CombNotch, cutoff: 1850.0, morph: 0.90, resonance: 0.88, lfo_rate: SyncDiv::D1_8, lfo_depth: 0.72, env_amt: 0.32, drive: 0.44 }) },
+    FxFactoryPreset { name: "Stereo Dual Peak", mix: 0.54, build: || FxSlotParams::MorphFilter(MorphFilterParams { mode: MorphFilterType::DualPeak, cutoff: 1200.0, morph: 0.65, resonance: 0.74, lfo_rate: SyncDiv::D1_4, lfo_depth: 0.42, env_amt: 0.30, drive: 0.22 }) },
+    FxFactoryPreset { name: "Wide Twin Formant", mix: 0.56, build: || FxSlotParams::MorphFilter(MorphFilterParams { mode: MorphFilterType::DualPeak, cutoff: 960.0, morph: 0.88, resonance: 0.80, env_amt: 0.50, lfo_rate: SyncDiv::D1_2, lfo_depth: 0.36, drive: 0.28 }) },
+    FxFactoryPreset { name: "Sub Duck LP", mix: 0.50, build: || FxSlotParams::MorphFilter(MorphFilterParams { mode: MorphFilterType::LpBpHp, cutoff: 4800.0, morph: 0.0, resonance: 0.22, env_amt: -0.78, lfo_depth: 0.0, drive: 0.16, ..Default::default() }) },
+    FxFactoryPreset { name: "Overdriven LP", mix: 0.58, build: || FxSlotParams::MorphFilter(MorphFilterParams { mode: MorphFilterType::LpBpHp, cutoff: 1650.0, morph: 0.12, resonance: 0.64, env_amt: 0.42, lfo_depth: 0.14, drive: 0.86, ..Default::default() }) },
+    FxFactoryPreset { name: "1/16 Filter Pulse", mix: 0.55, build: || FxSlotParams::MorphFilter(MorphFilterParams { mode: MorphFilterType::LpBpHp, cutoff: 950.0, morph: 0.25, resonance: 0.58, lfo_rate: SyncDiv::D1_16, lfo_depth: 0.78, env_amt: 0.20, drive: 0.34 }) },
+    FxFactoryPreset { name: "Lo-Fi Radio Band", mix: 0.62, build: || FxSlotParams::MorphFilter(MorphFilterParams { mode: MorphFilterType::LpBpHp, cutoff: 1600.0, morph: 0.52, resonance: 0.36, env_amt: 0.0, lfo_depth: 0.0, drive: 0.52, ..Default::default() }) },
+    FxFactoryPreset { name: "Shimmer Comb High", mix: 0.48, build: || FxSlotParams::MorphFilter(MorphFilterParams { mode: MorphFilterType::CombNotch, cutoff: 3400.0, morph: 0.78, resonance: 0.70, lfo_rate: SyncDiv::D1_1, lfo_depth: 0.32, env_amt: 0.15, drive: 0.12 }) },
+    FxFactoryPreset { name: "Slow Vowel Drift", mix: 0.52, build: || FxSlotParams::MorphFilter(MorphFilterParams { mode: MorphFilterType::VocalFormant, cutoff: 1120.0, morph: 0.55, resonance: 0.62, lfo_rate: SyncDiv::D1_1, lfo_depth: 0.58, env_amt: 0.22, drive: 0.18 }) },
+    FxFactoryPreset { name: "Inverted Env Sweep", mix: 0.54, build: || FxSlotParams::MorphFilter(MorphFilterParams { mode: MorphFilterType::LpNotchHp, cutoff: 2600.0, morph: 0.72, resonance: 0.54, env_amt: -0.75, lfo_depth: 0.20, drive: 0.22, ..Default::default() }) },
+    FxFactoryPreset { name: "Narrow Resonant", mix: 0.50, build: || FxSlotParams::MorphFilter(MorphFilterParams { mode: MorphFilterType::DualPeak, cutoff: 2400.0, morph: 0.22, resonance: 0.86, env_amt: 0.38, lfo_rate: SyncDiv::D1_8T, lfo_depth: 0.40, drive: 0.30 }) },
+    FxFactoryPreset { name: "Deep Throat", mix: 0.58, build: || FxSlotParams::MorphFilter(MorphFilterParams { mode: MorphFilterType::VocalFormant, cutoff: 580.0, morph: 0.15, resonance: 0.74, env_amt: 0.44, lfo_depth: 0.18, drive: 0.40, ..Default::default() }) },
+    FxFactoryPreset { name: "Crisp Notch Split", mix: 0.50, build: || FxSlotParams::MorphFilter(MorphFilterParams { mode: MorphFilterType::LpNotchHp, cutoff: 1950.0, morph: 0.52, resonance: 0.72, lfo_rate: SyncDiv::D1_4, lfo_depth: 0.46, env_amt: 0.10, drive: 0.12 }) },
+    FxFactoryPreset { name: "Warm Glue LP", mix: 0.44, build: || FxSlotParams::MorphFilter(MorphFilterParams { mode: MorphFilterType::LpBpHp, cutoff: 6800.0, morph: 0.0, resonance: 0.16, env_amt: 0.12, lfo_depth: 0.0, drive: 0.36, ..Default::default() }) },
+];
+
+const VOCODER_PRESETS: &[FxFactoryPreset] = &[
+    FxFactoryPreset { name: "Classic 16-Band", mix: 0.65, build: || FxSlotParams::Vocoder(VocoderParams { carrier: VocoderCarrier::AutoMidiSaw, chord: VocoderChord::Min7, bands: 16.0, bandwidth: 0.52, unvoiced: 0.35, ..Default::default() }) },
+    FxFactoryPreset { name: "HD 32-Band Choir", mix: 0.68, build: || FxSlotParams::Vocoder(VocoderParams { carrier: VocoderCarrier::AutoMidiChoir, chord: VocoderChord::Maj9, bands: 32.0, bandwidth: 0.48, release: 0.42, unvoiced: 0.45, stereo_width: 0.88, ..Default::default() }) },
+    FxFactoryPreset { name: "Retro 8-Band Bot", mix: 0.72, build: || FxSlotParams::Vocoder(VocoderParams { carrier: VocoderCarrier::AutoMidiPulse, chord: VocoderChord::Fifth, bands: 8.0, bandwidth: 0.68, unvoiced: 0.12, release: 0.18, ..Default::default() }) },
+    FxFactoryPreset { name: "Giant Monster", mix: 0.70, build: || FxSlotParams::Vocoder(VocoderParams { carrier: VocoderCarrier::AutoMidiSuper, chord: VocoderChord::Minor, bands: 24.0, formant: -8.0, pitch_root: 38.0, detune: 0.55, unvoiced: 0.28, ..Default::default() }) },
+    FxFactoryPreset { name: "Tiny Sprite", mix: 0.64, build: || FxSlotParams::Vocoder(VocoderParams { carrier: VocoderCarrier::AutoMidiSaw, chord: VocoderChord::Major, bands: 28.0, formant: 9.0, pitch_root: 60.0, unvoiced: 0.52, ..Default::default() }) },
+    FxFactoryPreset { name: "Ghost Whisper", mix: 0.62, build: || FxSlotParams::Vocoder(VocoderParams { carrier: VocoderCarrier::NoiseWhisper, bands: 28.0, bandwidth: 0.62, release: 0.55, unvoiced: 0.72, stereo_width: 0.90, ..Default::default() }) },
+    FxFactoryPreset { name: "Self Robot Grit", mix: 0.66, build: || FxSlotParams::Vocoder(VocoderParams { carrier: VocoderCarrier::SelfMod, bands: 20.0, bandwidth: 0.50, detune: 0.72, unvoiced: 0.40, ..Default::default() }) },
+    FxFactoryPreset { name: "Super Pad Voices", mix: 0.68, build: || FxSlotParams::Vocoder(VocoderParams { carrier: VocoderCarrier::AutoMidiSuper, chord: VocoderChord::Maj9, bands: 30.0, release: 0.68, detune: 0.62, stereo_width: 0.95, ..Default::default() }) },
+    FxFactoryPreset { name: "Pulse Stutter", mix: 0.64, build: || FxSlotParams::Vocoder(VocoderParams { carrier: VocoderCarrier::AutoMidiPulse, chord: VocoderChord::Root, bands: 22.0, release: 0.12, bandwidth: 0.40, unvoiced: 0.42, ..Default::default() }) },
+    FxFactoryPreset { name: "Deep Fifth Drone", mix: 0.70, build: || FxSlotParams::Vocoder(VocoderParams { carrier: VocoderCarrier::AutoMidiSaw, chord: VocoderChord::Fifth, bands: 26.0, pitch_root: 36.0, formant: -4.0, release: 0.62, ..Default::default() }) },
+    FxFactoryPreset { name: "Wide Glass Voc", mix: 0.60, build: || FxSlotParams::Vocoder(VocoderParams { carrier: VocoderCarrier::AutoMidiChoir, chord: VocoderChord::Min7, bands: 32.0, formant: 4.0, stereo_width: 1.0, unvoiced: 0.58, ..Default::default() }) },
+    FxFactoryPreset { name: "Drum Talker", mix: 0.58, build: || FxSlotParams::Vocoder(VocoderParams { carrier: VocoderCarrier::AutoMidiSaw, chord: VocoderChord::Minor, bands: 18.0, release: 0.10, unvoiced: 0.60, pitch_root: 45.0, ..Default::default() }) },
+    FxFactoryPreset { name: "Frozen Vowel", mix: 0.65, build: || FxSlotParams::Vocoder(VocoderParams { carrier: VocoderCarrier::AutoMidiSuper, chord: VocoderChord::Maj9, bands: 24.0, freeze: true, detune: 0.48, stereo_width: 0.85, ..Default::default() }) },
+    FxFactoryPreset { name: "Crisp Sibilant", mix: 0.62, build: || FxSlotParams::Vocoder(VocoderParams { carrier: VocoderCarrier::AutoMidiSaw, chord: VocoderChord::Major, bands: 32.0, bandwidth: 0.35, unvoiced: 0.85, ..Default::default() }) },
+    FxFactoryPreset { name: "Warm Analog 12B", mix: 0.66, build: || FxSlotParams::Vocoder(VocoderParams { carrier: VocoderCarrier::AutoMidiSaw, chord: VocoderChord::Min7, bands: 12.0, bandwidth: 0.72, formant: -2.0, unvoiced: 0.22, ..Default::default() }) },
+    FxFactoryPreset { name: "Cyber Whisper", mix: 0.60, build: || FxSlotParams::Vocoder(VocoderParams { carrier: VocoderCarrier::NoiseWhisper, bands: 14.0, formant: 5.0, bandwidth: 0.45, unvoiced: 0.88, ..Default::default() }) },
+    FxFactoryPreset { name: "Choir Unison", mix: 0.64, build: || FxSlotParams::Vocoder(VocoderParams { carrier: VocoderCarrier::AutoMidiChoir, chord: VocoderChord::Root, bands: 28.0, detune: 0.70, release: 0.50, ..Default::default() }) },
+    FxFactoryPreset { name: "Lead Harmonizer", mix: 0.62, build: || FxSlotParams::Vocoder(VocoderParams { carrier: VocoderCarrier::AutoMidiSuper, chord: VocoderChord::Fifth, bands: 30.0, pitch_root: 52.0, detune: 0.42, unvoiced: 0.48, ..Default::default() }) },
+    FxFactoryPreset { name: "Sub Robot Bass", mix: 0.72, build: || FxSlotParams::Vocoder(VocoderParams { carrier: VocoderCarrier::AutoMidiPulse, chord: VocoderChord::Root, bands: 16.0, pitch_root: 31.0, formant: -7.0, release: 0.20, ..Default::default() }) },
+    FxFactoryPreset { name: "Airy Angel Voc", mix: 0.58, build: || FxSlotParams::Vocoder(VocoderParams { carrier: VocoderCarrier::AutoMidiChoir, chord: VocoderChord::Maj9, bands: 32.0, formant: 6.0, pitch_root: 55.0, release: 0.74, stereo_width: 0.96, ..Default::default() }) },
+    FxFactoryPreset { name: "Industrial Grit", mix: 0.68, build: || FxSlotParams::Vocoder(VocoderParams { carrier: VocoderCarrier::SelfMod, bands: 12.0, formant: -5.0, detune: 0.95, bandwidth: 0.78, ..Default::default() }) },
+    FxFactoryPreset { name: "Sharp Articulation", mix: 0.66, build: || FxSlotParams::Vocoder(VocoderParams { carrier: VocoderCarrier::AutoMidiSaw, chord: VocoderChord::Minor, bands: 32.0, bandwidth: 0.26, release: 0.08, unvoiced: 0.68, ..Default::default() }) },
+    FxFactoryPreset { name: "Lush Cloud Talk", mix: 0.60, build: || FxSlotParams::Vocoder(VocoderParams { carrier: VocoderCarrier::AutoMidiSuper, chord: VocoderChord::Min7, bands: 26.0, release: 0.80, detune: 0.78, stereo_width: 1.0, ..Default::default() }) },
+    FxFactoryPreset { name: "Mono Vintage", mix: 0.65, build: || FxSlotParams::Vocoder(VocoderParams { carrier: VocoderCarrier::AutoMidiPulse, chord: VocoderChord::Major, bands: 16.0, stereo_width: 0.0, unvoiced: 0.25, ..Default::default() }) },
+    FxFactoryPreset { name: "MIDI Chord Keys", mix: 0.70, build: || FxSlotParams::Vocoder(VocoderParams { carrier: VocoderCarrier::AutoMidiSuper, chord: VocoderChord::Maj9, bands: 28.0, detune: 0.45, stereo_width: 0.82, unvoiced: 0.44, ..Default::default() }) },
+];
+
+const DYNAMICS_PRESETS: &[FxFactoryPreset] = &[
+    FxFactoryPreset { name: "Over-Top Classic", mix: 0.50, build: || FxSlotParams::Dynamics(DynamicsParams { mode: DynamicsMode::OverTop, depth: 0.80, time: 0.42, upward: 0.85, downward: 0.85, low_gain: 1.5, mid_gain: 0.0, high_gain: 2.5, punch: 0.0 }) },
+    FxFactoryPreset { name: "Light Air Lift", mix: 0.42, build: || FxSlotParams::Dynamics(DynamicsParams { mode: DynamicsMode::OverTop, depth: 0.35, time: 0.55, upward: 0.70, downward: 0.45, low_gain: 0.0, mid_gain: 0.0, high_gain: 3.0, punch: 0.0 }) },
+    FxFactoryPreset { name: "Hyper Smash", mix: 0.65, build: || FxSlotParams::Dynamics(DynamicsParams { mode: DynamicsMode::OverTop, depth: 1.0, time: 0.22, upward: 1.0, downward: 1.0, low_gain: 2.5, mid_gain: 1.0, high_gain: 3.5, punch: 0.15 }) },
+    FxFactoryPreset { name: "Sub & Sparkle", mix: 0.52, build: || FxSlotParams::Dynamics(DynamicsParams { mode: DynamicsMode::OverTop, depth: 0.78, time: 0.48, upward: 0.80, downward: 0.70, low_gain: 4.5, mid_gain: -2.0, high_gain: 4.5, punch: 0.0 }) },
+    FxFactoryPreset { name: "Gentle 3-Band", mix: 0.48, build: || FxSlotParams::Dynamics(DynamicsParams { mode: DynamicsMode::Clean3B, depth: 0.65, time: 0.62, upward: 0.45, downward: 0.55, low_gain: 0.5, mid_gain: 0.0, high_gain: 1.0, punch: 0.0 }) },
+    FxFactoryPreset { name: "Drum Snap", mix: 0.55, build: || FxSlotParams::Dynamics(DynamicsParams { mode: DynamicsMode::Transient, depth: 0.85, time: 0.30, upward: 0.0, downward: 0.35, low_gain: 1.0, mid_gain: 0.0, high_gain: 1.5, punch: 0.78 }) },
+    FxFactoryPreset { name: "Soften Attacks", mix: 0.50, build: || FxSlotParams::Dynamics(DynamicsParams { mode: DynamicsMode::Transient, depth: 0.80, time: 0.45, upward: 0.0, downward: 0.25, low_gain: 0.0, mid_gain: 0.0, high_gain: 0.0, punch: -0.75 }) },
+    FxFactoryPreset { name: "Warm Bus Glue", mix: 0.50, build: || FxSlotParams::Dynamics(DynamicsParams { mode: DynamicsMode::Glue, depth: 0.75, time: 0.68, upward: 0.0, downward: 0.72, low_gain: 0.8, mid_gain: 0.4, high_gain: 0.6, punch: 0.12 }) },
+    FxFactoryPreset { name: "Fast Pump Glue", mix: 0.56, build: || FxSlotParams::Dynamics(DynamicsParams { mode: DynamicsMode::Glue, depth: 0.90, time: 0.20, upward: 0.0, downward: 0.92, low_gain: 1.2, mid_gain: 0.0, high_gain: 1.8, punch: 0.25 }) },
+    FxFactoryPreset { name: "Grain Detail Lift", mix: 0.54, build: || FxSlotParams::Dynamics(DynamicsParams { mode: DynamicsMode::OverTop, depth: 0.72, time: 0.75, upward: 0.95, downward: 0.40, low_gain: 0.0, mid_gain: 1.5, high_gain: 2.8, punch: -0.10 }) },
+    FxFactoryPreset { name: "Tight Low End", mix: 0.50, build: || FxSlotParams::Dynamics(DynamicsParams { mode: DynamicsMode::Clean3B, depth: 0.80, time: 0.38, upward: 0.30, downward: 0.88, low_gain: 2.2, mid_gain: 0.0, high_gain: 0.0, punch: 0.20 }) },
+    FxFactoryPreset { name: "Presence Push", mix: 0.52, build: || FxSlotParams::Dynamics(DynamicsParams { mode: DynamicsMode::Clean3B, depth: 0.72, time: 0.52, upward: 0.60, downward: 0.52, low_gain: -1.0, mid_gain: 3.0, high_gain: 1.5, punch: 0.0 }) },
+    FxFactoryPreset { name: "Crisp Hi-Hats", mix: 0.48, build: || FxSlotParams::Dynamics(DynamicsParams { mode: DynamicsMode::Transient, depth: 0.78, time: 0.25, upward: 0.0, downward: 0.40, low_gain: -3.0, mid_gain: 0.0, high_gain: 3.2, punch: 0.88 }) },
+    FxFactoryPreset { name: "Smooth Pad Level", mix: 0.50, build: || FxSlotParams::Dynamics(DynamicsParams { mode: DynamicsMode::Clean3B, depth: 0.70, time: 0.90, upward: 0.72, downward: 0.60, low_gain: 0.5, mid_gain: 0.5, high_gain: 1.8, punch: -0.25 }) },
+    FxFactoryPreset { name: "Punchy Bass", mix: 0.55, build: || FxSlotParams::Dynamics(DynamicsParams { mode: DynamicsMode::OverTop, depth: 0.68, time: 0.36, upward: 0.60, downward: 0.84, low_gain: 3.8, mid_gain: 1.2, high_gain: 1.0, punch: 0.55 }) },
+    FxFactoryPreset { name: "Vocal Forward", mix: 0.52, build: || FxSlotParams::Dynamics(DynamicsParams { mode: DynamicsMode::Clean3B, depth: 0.74, time: 0.44, upward: 0.65, downward: 0.68, low_gain: -1.5, mid_gain: 2.2, high_gain: 2.6, punch: 0.18 }) },
+    FxFactoryPreset { name: "Zero Down Up Only", mix: 0.50, build: || FxSlotParams::Dynamics(DynamicsParams { mode: DynamicsMode::OverTop, depth: 0.82, time: 0.58, upward: 1.0, downward: 0.0, low_gain: 0.0, mid_gain: 0.0, high_gain: 1.5, punch: 0.0 }) },
+    FxFactoryPreset { name: "Hard Down Limit", mix: 0.54, build: || FxSlotParams::Dynamics(DynamicsParams { mode: DynamicsMode::OverTop, depth: 0.90, time: 0.24, upward: 0.0, downward: 1.0, low_gain: 1.0, mid_gain: 1.0, high_gain: 1.0, punch: 0.0 }) },
+    FxFactoryPreset { name: "Dark Glue", mix: 0.50, build: || FxSlotParams::Dynamics(DynamicsParams { mode: DynamicsMode::Glue, depth: 0.78, time: 0.76, upward: 0.0, downward: 0.75, low_gain: 2.4, mid_gain: 0.0, high_gain: -2.2, punch: -0.15 }) },
+    FxFactoryPreset { name: "Bright Air Lift", mix: 0.46, build: || FxSlotParams::Dynamics(DynamicsParams { mode: DynamicsMode::OverTop, depth: 0.64, time: 0.34, upward: 0.78, downward: 0.78, low_gain: -1.0, mid_gain: 0.5, high_gain: 5.0, punch: 0.22 }) },
+    FxFactoryPreset { name: "Snare Crack", mix: 0.58, build: || FxSlotParams::Dynamics(DynamicsParams { mode: DynamicsMode::Transient, depth: 0.92, time: 0.28, upward: 0.0, downward: 0.50, low_gain: 0.0, mid_gain: 2.0, high_gain: 2.5, punch: 0.95 }) },
+    FxFactoryPreset { name: "Ambient Wash Up", mix: 0.50, build: || FxSlotParams::Dynamics(DynamicsParams { mode: DynamicsMode::OverTop, depth: 0.68, time: 0.88, upward: 0.95, downward: 0.35, low_gain: 0.8, mid_gain: 1.2, high_gain: 2.4, punch: -0.45 }) },
+    FxFactoryPreset { name: "Sub Anchor", mix: 0.50, build: || FxSlotParams::Dynamics(DynamicsParams { mode: DynamicsMode::Glue, depth: 0.72, time: 0.55, upward: 0.0, downward: 0.82, low_gain: 3.5, mid_gain: -1.2, high_gain: 0.4, punch: 0.10 }) },
+    FxFactoryPreset { name: "Lo-Fi Squash", mix: 0.60, build: || FxSlotParams::Dynamics(DynamicsParams { mode: DynamicsMode::OverTop, depth: 0.95, time: 0.14, upward: 0.92, downward: 0.92, low_gain: 1.5, mid_gain: 2.5, high_gain: -1.5, punch: -0.35 }) },
+    FxFactoryPreset { name: "Balanced Master", mix: 0.40, build: || FxSlotParams::Dynamics(DynamicsParams { mode: DynamicsMode::Clean3B, depth: 0.50, time: 0.65, upward: 0.35, downward: 0.45, low_gain: 0.6, mid_gain: 0.0, high_gain: 0.8, punch: 0.08 }) },
+];
+
+const PITCH_FREQ_PRESETS: &[FxFactoryPreset] = &[
+    FxFactoryPreset { name: "Deep Voice -5", mix: 0.58, build: || FxSlotParams::PitchFreq(PitchFreqParams { mode: PitchFreqMode::Transpose, pitch_st: -5.0, formant_st: -4.5, link: false, drive: 0.25, ..Default::default() }) },
+    FxFactoryPreset { name: "Chipmunk +7", mix: 0.55, build: || FxSlotParams::PitchFreq(PitchFreqParams { mode: PitchFreqMode::Transpose, pitch_st: 7.0, formant_st: 6.0, link: false, drive: 0.18, ..Default::default() }) },
+    FxFactoryPreset { name: "Octave Down Warm", mix: 0.50, build: || FxSlotParams::PitchFreq(PitchFreqParams { mode: PitchFreqMode::Transpose, pitch_st: -12.0, formant_st: -6.0, link: false, drive: 0.38, ..Default::default() }) },
+    FxFactoryPreset { name: "Octave Up Air", mix: 0.46, build: || FxSlotParams::PitchFreq(PitchFreqParams { mode: PitchFreqMode::Transpose, pitch_st: 12.0, formant_st: 4.0, link: false, drive: 0.15, ..Default::default() }) },
+    FxFactoryPreset { name: "Formant Only Dark", mix: 0.62, build: || FxSlotParams::PitchFreq(PitchFreqParams { mode: PitchFreqMode::Transpose, pitch_st: 0.0, formant_st: -7.5, link: false, drive: 0.22, ..Default::default() }) },
+    FxFactoryPreset { name: "Formant Only Bright", mix: 0.62, build: || FxSlotParams::PitchFreq(PitchFreqParams { mode: PitchFreqMode::Transpose, pitch_st: 0.0, formant_st: 7.5, link: false, drive: 0.16, ..Default::default() }) },
+    FxFactoryPreset { name: "Tape Link -4", mix: 0.55, build: || FxSlotParams::PitchFreq(PitchFreqParams { mode: PitchFreqMode::Transpose, pitch_st: -4.0, link: true, drive: 0.34, ..Default::default() }) },
+    FxFactoryPreset { name: "Hard Tune Pop", mix: 0.65, build: || FxSlotParams::PitchFreq(PitchFreqParams { mode: PitchFreqMode::Quantize, pitch_st: 0.0, formant_st: 0.0, drive: 0.28, ..Default::default() }) },
+    FxFactoryPreset { name: "Hard Tune +5", mix: 0.62, build: || FxSlotParams::PitchFreq(PitchFreqParams { mode: PitchFreqMode::Quantize, pitch_st: 5.0, formant_st: 2.0, drive: 0.25, ..Default::default() }) },
+    FxFactoryPreset { name: "Robot Flat C4", mix: 0.70, build: || FxSlotParams::PitchFreq(PitchFreqParams { mode: PitchFreqMode::Robot, pitch_st: 0.0, formant_st: -2.0, drive: 0.42, ..Default::default() }) },
+    FxFactoryPreset { name: "Robot Bass C3", mix: 0.72, build: || FxSlotParams::PitchFreq(PitchFreqParams { mode: PitchFreqMode::Robot, pitch_st: -12.0, formant_st: -6.0, drive: 0.48, ..Default::default() }) },
+    FxFactoryPreset { name: "Barberpole +12Hz", mix: 0.50, build: || FxSlotParams::PitchFreq(PitchFreqParams { mode: PitchFreqMode::FreqShift, freq_hz: 12.0, stereo_shift: 1.0, drive: 0.15, ..Default::default() }) },
+    FxFactoryPreset { name: "Subtle Drift +3Hz", mix: 0.48, build: || FxSlotParams::PitchFreq(PitchFreqParams { mode: PitchFreqMode::FreqShift, freq_hz: 3.0, stereo_shift: 0.85, drive: 0.10, ..Default::default() }) },
+    FxFactoryPreset { name: "Metallic +85Hz", mix: 0.54, build: || FxSlotParams::PitchFreq(PitchFreqParams { mode: PitchFreqMode::FreqShift, freq_hz: 85.0, stereo_shift: 0.45, drive: 0.30, ..Default::default() }) },
+    FxFactoryPreset { name: "Alien -140Hz", mix: 0.56, build: || FxSlotParams::PitchFreq(PitchFreqParams { mode: PitchFreqMode::FreqShift, freq_hz: -140.0, stereo_shift: 0.60, drive: 0.28, ..Default::default() }) },
+    FxFactoryPreset { name: "Sci-Fi +320Hz", mix: 0.52, build: || FxSlotParams::PitchFreq(PitchFreqParams { mode: PitchFreqMode::FreqShift, freq_hz: 320.0, stereo_shift: 0.75, drive: 0.34, ..Default::default() }) },
+    FxFactoryPreset { name: "Bell Ring 180Hz", mix: 0.50, build: || FxSlotParams::PitchFreq(PitchFreqParams { mode: PitchFreqMode::RingMod, freq_hz: 180.0, ring_amt: 1.0, stereo_shift: 0.55, drive: 0.20, ..Default::default() }) },
+    FxFactoryPreset { name: "Tremolo Ring 8Hz", mix: 0.50, build: || FxSlotParams::PitchFreq(PitchFreqParams { mode: PitchFreqMode::RingMod, freq_hz: 20.0, ring_amt: 1.0, stereo_shift: 0.90, drive: 0.15, ..Default::default() }) },
+    FxFactoryPreset { name: "Robot Ring 65Hz", mix: 0.58, build: || FxSlotParams::PitchFreq(PitchFreqParams { mode: PitchFreqMode::RingMod, freq_hz: 65.0, ring_amt: 1.0, stereo_shift: 0.35, drive: 0.45, ..Default::default() }) },
+    FxFactoryPreset { name: "Fifth Harm +7", mix: 0.46, build: || FxSlotParams::PitchFreq(PitchFreqParams { mode: PitchFreqMode::Hybrid, pitch_st: 7.0, formant_st: 2.0, freq_hz: 2.5, ring_amt: 0.0, drive: 0.24, stereo_shift: 0.80, ..Default::default() }) },
+    FxFactoryPreset { name: "Monster Hybrid", mix: 0.62, build: || FxSlotParams::PitchFreq(PitchFreqParams { mode: PitchFreqMode::Hybrid, pitch_st: -8.0, formant_st: -9.0, freq_hz: -18.0, ring_amt: 0.24, drive: 0.58, stereo_shift: 0.65, ..Default::default() }) },
+    FxFactoryPreset { name: "Angel Shimmer", mix: 0.48, build: || FxSlotParams::PitchFreq(PitchFreqParams { mode: PitchFreqMode::Hybrid, pitch_st: 12.0, formant_st: 5.0, freq_hz: 6.0, ring_amt: 0.08, drive: 0.14, stereo_shift: 0.95, ..Default::default() }) },
+    FxFactoryPreset { name: "Analog Drive Only", mix: 0.55, build: || FxSlotParams::PitchFreq(PitchFreqParams { mode: PitchFreqMode::Transpose, pitch_st: 0.0, formant_st: 0.0, drive: 0.85, ..Default::default() }) },
+    FxFactoryPreset { name: "Detune Double", mix: 0.42, build: || FxSlotParams::PitchFreq(PitchFreqParams { mode: PitchFreqMode::FreqShift, freq_hz: 4.5, stereo_shift: 1.0, drive: 0.22, ..Default::default() }) },
+    FxFactoryPreset { name: "Radio Cyber", mix: 0.60, build: || FxSlotParams::PitchFreq(PitchFreqParams { mode: PitchFreqMode::Hybrid, pitch_st: 0.0, formant_st: 4.5, freq_hz: 48.0, ring_amt: 0.35, drive: 0.64, stereo_shift: 0.40, ..Default::default() }) },
+];
+
 pub fn fx_factory_presets(kind: FxKind) -> &'static [FxFactoryPreset] {
     match kind {
         FxKind::Databend => DATABEND_PRESETS,
@@ -819,5 +966,10 @@ pub fn fx_factory_presets(kind: FxKind) -> &'static [FxFactoryPreset] {
         FxKind::Delay => DELAY_PRESETS,
         FxKind::GrainDelay => GRAIN_DELAY_PRESETS,
         FxKind::ModSpace => MOD_SPACE_PRESETS,
+        FxKind::Resonator => RESONATOR_PRESETS,
+        FxKind::MorphFilter => MORPH_FILTER_PRESETS,
+        FxKind::Vocoder => VOCODER_PRESETS,
+        FxKind::Dynamics => DYNAMICS_PRESETS,
+        FxKind::PitchFreq => PITCH_FREQ_PRESETS,
     }
 }
