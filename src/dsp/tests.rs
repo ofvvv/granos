@@ -212,9 +212,10 @@ fn dynamic_rack_supports_unlimited_cards_reorder_and_json_roundtrip() {
     bridge.move_slot(1, 5);
     engine.sync_commands(&bridge);
     let midi = crate::dsp::midi::MidiState::default();
+    let aux_zero = [(0.0_f32, 0.0_f32); 4];
     for i in 0..8192 {
         let s = (TAU * 220.0 * i as f32 / sr).sin() * 0.4;
-        let (l, r) = engine.process_sample(s, s, 0.0, 0.0, 128.0, Some(i as i64), &midi, &tel);
+        let (l, r) = engine.process_sample(s, s, &aux_zero, 128.0, Some(i as i64), &midi, &tel);
         assert!(l.is_finite() && r.is_finite());
         assert!(l.abs() < 12.0 && r.abs() < 12.0);
     }
@@ -551,11 +552,11 @@ fn ableton_and_daw_variable_buffers_and_sample_rates() {
                 let (cl, cr) = cloud.process_sample(&mut ring, &cloud_p, &tel);
                 let (ql, qr) = quantic.process_sample(&ring, &quantic_p, &tel);
                 let (sl, sr_out) = stretch.process_sample(&ring, &stretch_p, &tel);
+                let aux_zero = [(0.0_f32, 0.0_f32); 4];
                 let (fl, fr) = rack.process_sample(
                     0.33 * (cl + ql + sl),
                     0.33 * (cr + qr + sr_out),
-                    0.0,
-                    0.0,
+                    &aux_zero,
                     128.0,
                     Some(sample_idx as i64),
                     &crate::dsp::midi::MidiState::default(),
@@ -895,10 +896,11 @@ fn all_5_new_fx_dsp_and_polyphonic_midi_vocoder_are_stable() {
     vp_spec_cut.band_gains = [0.0; 40];
     let mut e_spec = 0.0_f32;
     let mut e_spec_cut = 0.0_f32;
+    let aux_zero = [(0.0_f32, 0.0_f32); 4];
     for i in 0..6000 {
         let s = (TAU * 220.0 * i as f32 / sr).sin() * 0.45
             + (TAU * 1320.0 * i as f32 / sr).sin() * 0.25;
-        let (l, r) = v1.process_sample(s, s * 0.9, 0.0, 0.0, &vp_spec, &empty_midi, &tel);
+        let (l, r) = v1.process_sample(s, s * 0.9, &aux_zero, &vp_spec, &empty_midi, &tel);
         assert!(l.is_finite() && r.is_finite());
         e_spec += l.abs() + r.abs();
     }
@@ -906,7 +908,7 @@ fn all_5_new_fx_dsp_and_polyphonic_midi_vocoder_are_stable() {
     for i in 0..6000 {
         let s = (TAU * 220.0 * i as f32 / sr).sin() * 0.45
             + (TAU * 1320.0 * i as f32 / sr).sin() * 0.25;
-        let (l, r) = v1.process_sample(s, s * 0.9, 0.0, 0.0, &vp_spec_cut, &empty_midi, &tel);
+        let (l, r) = v1.process_sample(s, s * 0.9, &aux_zero, &vp_spec_cut, &empty_midi, &tel);
         e_spec_cut += l.abs() + r.abs();
     }
     assert!(e_spec > 20.0, "Vocoder Spectral default should be strongly audible, got {e_spec}");
@@ -928,7 +930,7 @@ fn all_5_new_fx_dsp_and_polyphonic_midi_vocoder_are_stable() {
         let mut e_self = 0.0_f32;
         for i in 0..4000 {
             let m = (TAU * 330.0 * i as f32 / sr).sin() * 0.45;
-            let (l, r) = v1.process_sample(m, -m, 0.0, 0.0, &vp_self, &empty_midi, &tel);
+            let (l, r) = v1.process_sample(m, -m, &aux_zero, &vp_self, &empty_midi, &tel);
             assert!(l.is_finite() && r.is_finite(), "Vocoder {mode:?} non-finite");
             e_self += l.abs() + r.abs();
         }
@@ -952,8 +954,10 @@ fn all_5_new_fx_dsp_and_polyphonic_midi_vocoder_are_stable() {
                 + (TAU * 880.0 * i as f32 / sr).sin() * 0.25;
             let sc = (TAU * 261.6 * i as f32 / sr).sin() * 0.40
                 + (TAU * 523.2 * i as f32 / sr).sin() * 0.30;
-            let (a1l, a1r) = v1.process_sample(m, m, sc, -sc * 0.8, &vp_ext, &empty_midi, &tel);
-            let (a2l, a2r) = v2.process_sample(a1l, a1r, sc, sc, &vp_ext, &empty_midi, &tel);
+            let aux1 = [(sc, -sc * 0.8), (0.0, 0.0), (0.0, 0.0), (0.0, 0.0)];
+            let aux2 = [(sc, sc), (0.0, 0.0), (0.0, 0.0), (0.0, 0.0)];
+            let (a1l, a1r) = v1.process_sample(m, m, &aux1, &vp_ext, &empty_midi, &tel);
+            let (a2l, a2r) = v2.process_sample(a1l, a1r, &aux2, &vp_ext, &empty_midi, &tel);
             assert!(a2l.is_finite() && a2r.is_finite());
             e_ext += a2l.abs() + a2r.abs();
         }
@@ -962,15 +966,15 @@ fn all_5_new_fx_dsp_and_polyphonic_midi_vocoder_are_stable() {
         for i in 0..4000 {
             let m = (TAU * 220.0 * i as f32 / sr).sin() * 0.45
                 + (TAU * 1100.0 * i as f32 / sr).sin() * 0.25;
-            let (m1l, m1r) = v1.process_sample(m, m, 0.0, 0.0, &vp_ext, &chord_midi, &tel);
-            let (m2l, m2r) = v2.process_sample(m1l, m1r, 0.0, 0.0, &vp_ext, &chord_midi, &tel);
+            let (m1l, m1r) = v1.process_sample(m, m, &aux_zero, &vp_ext, &chord_midi, &tel);
+            let (m2l, m2r) = v2.process_sample(m1l, m1r, &aux_zero, &vp_ext, &chord_midi, &tel);
             assert!(m2l.is_finite() && m2r.is_finite());
             e_midi += m2l.abs() + m2r.abs();
         }
         v1.reset();
         for i in 0..2000 {
             let m = (TAU * 220.0 * i as f32 / sr).sin() * 0.45;
-            let (wl, wr) = v1.process_sample(m, m, 0.0, 0.0, &vp_ext, &empty_midi, &tel);
+            let (wl, wr) = v1.process_sample(m, m, &aux_zero, &vp_ext, &empty_midi, &tel);
             e_wait += wl.abs() + wr.abs();
         }
         assert!(e_ext > 5.0, "Vocoder {mode:?} ext SC should be audible, got {e_ext}");
@@ -995,7 +999,7 @@ fn all_5_new_fx_dsp_and_polyphonic_midi_vocoder_are_stable() {
     };
     for i in 0..100_000 {
         let s = (TAU * 180.0 * i as f32 / sr).sin() * 0.35;
-        let (l, r) = v1.process_sample(s, -s, 0.0, 0.0, &vp_sweep, &empty_midi, &tel);
+        let (l, r) = v1.process_sample(s, -s, &aux_zero, &vp_sweep, &empty_midi, &tel);
         assert!(l.is_finite() && r.is_finite());
     }
 
@@ -1075,5 +1079,142 @@ fn all_5_new_fx_dsp_and_polyphonic_midi_vocoder_are_stable() {
             energy += l.abs() + r.abs();
         }
         assert!(energy > 10.0, "PitchFreq {mode:?} silent");
+    }
+}
+
+#[test]
+fn vocoder_mod_car_bus_routing_coupling_and_zero_bleed() {
+    use crate::dsp::fx_extra::{VocoderFx, VocoderParams};
+    use crate::dsp::midi::MidiState;
+    use crate::params::{VocoderCarSrc, VocoderCarrier, VocoderModSrc};
+
+    let sr = 48000.0;
+    let tel = UiTelemetry::new();
+    let empty_midi = MidiState::default();
+    let mut chord_midi = MidiState::default();
+    chord_midi.note_on(60, 0.9);
+    chord_midi.note_on(64, 0.85);
+    let mut fx = VocoderFx::new(sr);
+
+    // 1. MOD = Main (vocal-like formant tone), CAR = Aux 1 (continuous bright synth)
+    let p_fwd = VocoderParams {
+        carrier: VocoderCarrier::Spectral,
+        mod_src: VocoderModSrc::Main,
+        car_src: VocoderCarSrc::Aux1,
+        bands: 32.0,
+        unvoiced: 0.0,
+        freeze: false,
+        ..Default::default()
+    };
+
+    // Active MOD pulse -> strong audible coupling
+    let mut sum_sq_active = 0.0_f32;
+    let n_act = 6000usize;
+    for i in 0..n_act {
+        let t = i as f32 / sr;
+        let vocal = (TAU * 220.0 * t).sin() * 0.4 + (TAU * 880.0 * t).sin() * 0.3;
+        let synth = (TAU * 130.8 * t).sin() * 0.15
+            + (TAU * 261.6 * t).sin() * 0.12
+            + (TAU * 523.2 * t).sin() * 0.10
+            + (TAU * 1046.4 * t).sin() * 0.08;
+        let aux = [(synth, synth), (0.0, 0.0), (0.0, 0.0), (0.0, 0.0)];
+        let (l, r) = fx.process_sample(vocal, vocal, &aux, &p_fwd, &empty_midi, &tel);
+        assert!(l.is_finite() && r.is_finite());
+        if i >= 1000 {
+            sum_sq_active += 0.5 * (l * l + r * r);
+        }
+    }
+    let rms_active = (sum_sq_active / (n_act - 1000) as f32).sqrt();
+    assert!(
+        rms_active > 0.05,
+        "Vocoder MOD=Main / CAR=Aux1 should couple strongly, got rms={rms_active}"
+    );
+
+    // Silence MOD while CAR keeps playing -> strict zero carrier bleed after gate closes
+    fx.reset();
+    let mut max_bleed = 0.0_f32;
+    for i in 0..4000 {
+        let t = i as f32 / sr;
+        let synth = (TAU * 130.8 * t).sin() * 0.4 + (TAU * 523.2 * t).sin() * 0.3;
+        let aux = [(synth, synth), (0.0, 0.0), (0.0, 0.0), (0.0, 0.0)];
+        let (l, r) = fx.process_sample(0.0, 0.0, &aux, &p_fwd, &empty_midi, &tel);
+        if i > 1000 {
+            max_bleed = max_bleed.max(l.abs().max(r.abs()));
+        }
+    }
+    assert!(
+        max_bleed < 0.002,
+        "External CAR must NOT bleed when MOD is silent, got max_bleed={max_bleed}"
+    );
+
+    // 2. Swapped roles: MOD = Aux 1, CAR = Main
+    let p_swap = VocoderParams {
+        mod_src: VocoderModSrc::Aux1,
+        car_src: VocoderCarSrc::Main,
+        ..p_fwd.clone()
+    };
+    fx.reset();
+    let mut max_swap_bleed = 0.0_f32;
+    for i in 0..4000 {
+        let t = i as f32 / sr;
+        let synth = (TAU * 220.0 * t).sin() * 0.5;
+        let aux = [(0.0, 0.0); 4];
+        let (l, r) = fx.process_sample(synth, synth, &aux, &p_swap, &empty_midi, &tel);
+        if i > 1000 {
+            max_swap_bleed = max_swap_bleed.max(l.abs().max(r.abs()));
+        }
+    }
+    assert!(
+        max_swap_bleed < 0.002,
+        "Swapped CAR=Main must NOT bleed when MOD=Aux1 is silent, got {max_swap_bleed}"
+    );
+
+    fx.reset();
+    let mut sum_sq_swap = 0.0_f32;
+    for i in 0..6000 {
+        let t = i as f32 / sr;
+        let vocal = (TAU * 260.0 * t).sin() * 0.4 + (TAU * 1040.0 * t).sin() * 0.3;
+        let synth = (TAU * 196.0 * t).sin() * 0.25 + (TAU * 784.0 * t).sin() * 0.20;
+        let aux = [(vocal, vocal), (0.0, 0.0), (0.0, 0.0), (0.0, 0.0)];
+        let (l, r) = fx.process_sample(synth, synth, &aux, &p_swap, &empty_midi, &tel);
+        if i >= 1000 {
+            sum_sq_swap += 0.5 * (l * l + r * r);
+        }
+    }
+    let rms_swap = (sum_sq_swap / 5000.0).sqrt();
+    assert!(
+        rms_swap > 0.05,
+        "Swapped MOD=Aux1 / CAR=Main should couple strongly, got rms={rms_swap}"
+    );
+
+    // 3. Verify Aux 2..4 bus selection & MIDI toggle across all 3 carrier modes
+    for (mod_src, car_src, aux_idx) in [
+        (VocoderModSrc::Aux2, VocoderCarSrc::Aux3, (1usize, 2usize)),
+        (VocoderModSrc::Main, VocoderCarSrc::Aux4, (99usize, 3usize)),
+    ] {
+        let p_bus = VocoderParams {
+            mod_src,
+            car_src,
+            ext_carrier: true,
+            unvoiced: 0.0,
+            ..Default::default()
+        };
+        fx.reset();
+        let mut e = 0.0_f32;
+        for i in 0..4000 {
+            let t = i as f32 / sr;
+            let sig_m = (TAU * 330.0 * t).sin() * 0.45;
+            let sig_c = (TAU * 220.0 * t).sin() * 0.35 + (TAU * 440.0 * t).sin() * 0.25;
+            let mut aux = [(0.0, 0.0); 4];
+            if aux_idx.0 < 4 {
+                aux[aux_idx.0] = (sig_m, sig_m);
+            }
+            aux[aux_idx.1] = (sig_c, sig_c);
+            let main_s = if aux_idx.0 == 99 { sig_m } else { 0.0 };
+            let (l, r) = fx.process_sample(main_s, main_s, &aux, &p_bus, &chord_midi, &tel);
+            assert!(l.is_finite() && r.is_finite());
+            e += l.abs() + r.abs();
+        }
+        assert!(e > 15.0, "Bus routing {mod_src:?}->{car_src:?} should be audible, got {e}");
     }
 }

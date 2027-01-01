@@ -773,8 +773,23 @@ pub fn draw_shaper_unified_editor(
 
             let col_time = accent_color(accent, (120.0 + m * 135.0) as u8);
             let col_vol = accent_color([238.0, 168.0, 74.0], (120.0 + m * 135.0) as u8);
-            let active_arr = if edit_vol { &p.curve } else { &p.time_curve };
-            let ghost_arr = if edit_vol { &p.time_curve } else { &p.curve };
+            let curve_anim_s = if resp.dragged() { 0.0 } else { anim_time(ui.ctx(), 0.16) };
+            let mut disp_time = [0.0_f32; 16];
+            let mut disp_vol = [0.0_f32; 16];
+            for i in 0..16 {
+                disp_time[i] = ui.ctx().animate_value_with_time(
+                    id.with(("tc", i)),
+                    p.time_curve[i],
+                    curve_anim_s,
+                );
+                disp_vol[i] = ui.ctx().animate_value_with_time(
+                    id.with(("vc", i)),
+                    p.curve[i],
+                    curve_anim_s,
+                );
+            }
+            let active_arr = if edit_vol { &disp_vol } else { &disp_time };
+            let ghost_arr = if edit_vol { &disp_time } else { &disp_vol };
             let active_col = if edit_vol { col_vol } else { col_time };
             let ghost_col = if edit_vol {
                 accent_color(accent, 80)
@@ -860,6 +875,9 @@ pub fn draw_shaper_unified_editor(
                 }
                 // RND button
                 let (rr, rresp) = ui.allocate_exact_size(egui::vec2(bw, 14.0 * scale), Sense::click());
+                if rresp.hovered() {
+                    ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                }
                 if rresp.clicked() {
                     let seed = (ui.input(|i| i.time) * 1000.0) as u32;
                     for si in 0..16 {
@@ -872,17 +890,22 @@ pub fn draw_shaper_unified_editor(
                     }
                     changed = true;
                 }
-                ui.painter().rect_filled(rr, 2.0 * scale, palette.well_fill);
-                ui.painter().text(rr.center(), egui::Align2::CENTER_CENTER, "RND", font_micro(scale * 0.72), palette.text_secondary);
+                let rnd_h = ui.ctx().animate_bool_with_time(id.with("rnd_h"), rresp.hovered(), anim_time(ui.ctx(), 0.12));
+                ui.painter().rect_filled(rr, 2.0 * scale, lerp_color(palette.well_fill, palette.bg_elevated, rnd_h));
+                ui.painter().text(rr.center(), egui::Align2::CENTER_CENTER, "RND", font_micro(scale * 0.72), lerp_color(palette.text_secondary, palette.text_primary, rnd_h));
 
                 // CLR button
                 let (cr, cresp) = ui.allocate_exact_size(egui::vec2(bw, 14.0 * scale), Sense::click());
+                if cresp.hovered() {
+                    ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                }
                 if cresp.clicked() {
                     p.steps = [STEP_PASS; 16];
                     changed = true;
                 }
-                ui.painter().rect_filled(cr, 2.0 * scale, palette.well_fill);
-                ui.painter().text(cr.center(), egui::Align2::CENTER_CENTER, "CLR", font_micro(scale * 0.72), palette.text_muted);
+                let clr_h = ui.ctx().animate_bool_with_time(id.with("clr_h"), cresp.hovered(), anim_time(ui.ctx(), 0.12));
+                ui.painter().rect_filled(cr, 2.0 * scale, lerp_color(palette.well_fill, palette.bg_elevated, clr_h));
+                ui.painter().text(cr.center(), egui::Align2::CENTER_CENTER, "CLR", font_micro(scale * 0.72), lerp_color(palette.text_muted, palette.text_primary, clr_h));
             });
             ui.add_space(3.0 * scale);
 
@@ -1778,7 +1801,12 @@ pub fn draw_vocoder_visual(
         if entry <= 0.02 {
             continue;
         }
-        let lvl = telemetry.load_vocoder_band(i);
+        let lvl_raw = telemetry.load_vocoder_band(i);
+        let lvl = ui.ctx().animate_value_with_time(
+            id.with(("vb_lv", i)),
+            lvl_raw,
+            anim_time(ui.ctx(), 0.065),
+        );
         let g_idx = if n_active > 1 {
             (i.min(n_active - 1) * 39) / (n_active - 1)
         } else {
@@ -1920,21 +1948,19 @@ pub fn draw_vocoder_visual(
         palette.text_muted,
     );
 
-    // Right-side 3 clickable pills: universal SC/MD toggle, FRZ, RST
+    // Right-side 3 clickable pills: universal MIDI toggle, FRZ, RST
     let badge_x = inner.max.x - right_col_w;
-    let bh = 16.0 * scale;
+    let bh = ((inner.height() - 4.0 * scale) / 3.0).clamp(13.0 * scale, 16.0 * scale);
     let gap = ((inner.height() - bh * 3.0) * 0.5).max(1.0 * scale);
 
     let (ext_lbl, ext_lit) = if p.ext_carrier {
-        if sc_active {
-            ("EXT SC".to_string(), true)
-        } else if midi_voices > 0 {
+        if midi_voices > 0 {
             (format!("MIDI {midi_voices}"), true)
         } else {
-            ("SC/MD".to_string(), true)
+            ("MIDI".to_string(), true)
         }
     } else {
-        ("SC/MD".to_string(), false)
+        ("MIDI".to_string(), false)
     };
     let ext_rect = Rect::from_min_size(egui::pos2(badge_x, inner.min.y), egui::vec2(right_col_w, bh));
     let ext_resp = ui.interact(ext_rect, id.with("voc_ext_btn"), Sense::click());
@@ -1942,35 +1968,32 @@ pub fn draw_vocoder_visual(
         ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
         set_hover_hint(
             ui.ctx(),
-            "EXT CARRIER (SC/MIDI)",
+            "MIDI",
             tr_ctx(
                 ui.ctx(),
-                "Toggle external Sidechain synth or live MIDI carrier in ANY Vocoder mode",
-                "Activa un sinte externo (Sidechain) o notas MIDI en CUALQUIER modo",
+                "Enable polyphonic MIDI carrier (or Aux 1 fallback) in ANY Vocoder mode",
+                "Activa el portador MIDI polifónico (o Aux 1) en CUALQUIER modo del Vocoder",
             ),
         );
     }
-    painter.rect_filled(
-        ext_rect,
-        2.0 * scale,
-        if ext_lit {
-            if sc_active || midi_voices > 0 {
-                accent_color(accent, 238)
-            } else {
-                accent_color(accent, 145)
-            }
-        } else if ext_resp.hovered() {
-            palette.bg_elevated
-        } else {
-            palette.card_bg
-        },
+    let ext_h = ui.ctx().animate_bool_with_time(
+        id.with("voc_ext_h"),
+        ext_resp.hovered(),
+        anim_time(ui.ctx(), 0.12),
     );
+    let ext_bg = if ext_lit {
+        let on_a = if sc_active || midi_voices > 0 { 240 } else { 170 };
+        lerp_color(accent_color(accent, on_a), accent_color(accent, 255), ext_h)
+    } else {
+        lerp_color(palette.card_bg, palette.bg_elevated, ext_h)
+    };
+    painter.rect_filled(ext_rect, 2.0 * scale, ext_bg);
     painter.text(
         ext_rect.center(),
         egui::Align2::CENTER_CENTER,
         ext_lbl,
-        font_micro(scale * 0.76),
-        if ext_lit { Color32::WHITE } else { palette.text_secondary },
+        font_micro(scale * 0.78),
+        if ext_lit { Color32::WHITE } else { lerp_color(palette.text_secondary, palette.text_primary, ext_h) },
     );
     if ext_resp.clicked() {
         p.ext_carrier = !p.ext_carrier;
@@ -1984,19 +2007,29 @@ pub fn draw_vocoder_visual(
     let frz_resp = ui.interact(frz_rect, id.with("voc_frz"), Sense::click());
     if frz_resp.hovered() {
         ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-        set_hover_hint(ui.ctx(), "FREEZE", "Freeze current spectral band envelopes indefinitely");
+        set_hover_hint(
+            ui.ctx(),
+            tr_ctx(ui.ctx(), "FREEZE", "CONGELAR"),
+            tr_ctx(
+                ui.ctx(),
+                "Freeze current spectral band envelopes indefinitely",
+                "Congela indefinidamente las envolventes de banda espectral",
+            ),
+        );
     }
+    let frz_h = ui.ctx().animate_bool_with_time(id.with("voc_frz_h"), frz_resp.hovered(), anim_time(ui.ctx(), 0.12));
+    let frz_on = ui.ctx().animate_bool_with_time(id.with("voc_frz_on"), p.freeze, anim_time(ui.ctx(), 0.14));
     painter.rect_filled(
         frz_rect,
         2.0 * scale,
-        if p.freeze { accent_color(accent, 235) } else { palette.card_bg },
+        lerp_color(lerp_color(palette.card_bg, palette.bg_elevated, frz_h), accent_color(accent, 238), frz_on),
     );
     painter.text(
         frz_rect.center(),
         egui::Align2::CENTER_CENTER,
         "FRZ",
         font_micro(scale * 0.80),
-        if p.freeze { Color32::WHITE } else { palette.text_secondary },
+        lerp_color(palette.text_secondary, Color32::WHITE, frz_on),
     );
     if frz_resp.clicked() {
         p.freeze = !p.freeze;
@@ -2010,19 +2043,28 @@ pub fn draw_vocoder_visual(
     let rst_resp = ui.interact(rst_rect, id.with("voc_rst"), Sense::click());
     if rst_resp.hovered() {
         ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-        set_hover_hint(ui.ctx(), "RESET BANDS", "Reset all band gain multipliers back to unity (100%)");
+        set_hover_hint(
+            ui.ctx(),
+            tr_ctx(ui.ctx(), "RESET BANDS", "REINICIAR BANDAS"),
+            tr_ctx(
+                ui.ctx(),
+                "Reset all band gain multipliers back to unity (100%)",
+                "Reinicia todas las ganancias de banda al 100%",
+            ),
+        );
     }
+    let rst_h = ui.ctx().animate_bool_with_time(id.with("voc_rst_h"), rst_resp.hovered(), anim_time(ui.ctx(), 0.12));
     painter.rect_filled(
         rst_rect,
         2.0 * scale,
-        if rst_resp.hovered() { palette.bg_elevated } else { palette.card_bg },
+        lerp_color(palette.card_bg, palette.bg_elevated, rst_h),
     );
     painter.text(
         rst_rect.center(),
         egui::Align2::CENTER_CENTER,
         "RST",
         font_micro(scale * 0.80),
-        palette.text_secondary,
+        lerp_color(palette.text_secondary, palette.text_primary, rst_h),
     );
     if rst_resp.clicked() {
         p.band_gains = [1.0; 40];
@@ -2069,7 +2111,12 @@ pub fn draw_dynamics_visual(
         let meter_x0 = inner.min.x + 56.0 * scale;
         let meter_w = (inner.max.x - meter_x0).max(40.0 * scale);
         let mid_x = meter_x0 + meter_w * 0.5;
-        let gr = telemetry.load_dyn_band_gr(b);
+        let gr_raw = telemetry.load_dyn_band_gr(b);
+        let gr = ui.ctx().animate_value_with_time(
+            egui::Id::new(("dyn_gr_anim", b)),
+            gr_raw,
+            anim_time(ui.ctx(), 0.08),
+        );
 
         painter.text(
             egui::pos2(inner.min.x, ry + row_h * 0.5),
@@ -2209,26 +2256,29 @@ pub fn draw_pitch_freq_visual(
     let link_resp = ui.interact(link_rect, id.with("pf_link"), Sense::click());
     if link_resp.hovered() {
         ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+        set_hover_hint(
+            ui.ctx(),
+            "LINK",
+            tr_ctx(
+                ui.ctx(),
+                "Link vocal formant shift directly to pitch shift",
+                "Vincula el formante directamente al cambio de tono",
+            ),
+        );
     }
+    let link_h = ui.ctx().animate_bool_with_time(id.with("pf_lh"), link_resp.hovered(), anim_time(ui.ctx(), 0.12));
+    let link_on = ui.ctx().animate_bool_with_time(id.with("pf_lon"), p.link, anim_time(ui.ctx(), 0.14));
     painter.rect_filled(
         link_rect,
         2.0 * scale,
-        if p.link {
-            accent_color(accent, 235)
-        } else {
-            palette.card_bg
-        },
+        lerp_color(lerp_color(palette.card_bg, palette.bg_elevated, link_h), accent_color(accent, 238), link_on),
     );
     painter.text(
         link_rect.center(),
         egui::Align2::CENTER_CENTER,
         "LINK",
         font_micro(scale * 0.82),
-        if p.link {
-            Color32::WHITE
-        } else {
-            palette.text_secondary
-        },
+        lerp_color(palette.text_secondary, Color32::WHITE, link_on),
     );
     if link_resp.clicked() {
         p.link = !p.link;

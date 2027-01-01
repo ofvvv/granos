@@ -102,13 +102,31 @@ impl Plugin for OfvGrain {
         AudioIOLayout {
             main_input_channels: NonZeroU32::new(2),
             main_output_channels: NonZeroU32::new(2),
+            aux_input_ports: &[
+                new_nonzero_u32(2),
+                new_nonzero_u32(2),
+                new_nonzero_u32(2),
+                new_nonzero_u32(2),
+            ],
+            aux_output_ports: &[],
+            names: PortNames {
+                layout: Some("Stereo + 4 Sidechain Buses"),
+                main_input: Some("Main In"),
+                main_output: Some("Main Out"),
+                aux_inputs: &["Aux 1", "Aux 2", "Aux 3", "Aux 4"],
+                aux_outputs: &[],
+            },
+        },
+        AudioIOLayout {
+            main_input_channels: NonZeroU32::new(2),
+            main_output_channels: NonZeroU32::new(2),
             aux_input_ports: &[new_nonzero_u32(2)],
             aux_output_ports: &[],
             names: PortNames {
                 layout: Some("Stereo + Sidechain Carrier"),
                 main_input: Some("Main In"),
                 main_output: Some("Main Out"),
-                aux_inputs: &["Carrier Sidechain"],
+                aux_inputs: &["Aux 1"],
                 aux_outputs: &[],
             },
         },
@@ -299,12 +317,13 @@ impl Plugin for OfvGrain {
 
         let mut sample_pos_cur = pos_samples;
         let frame_count = num_samples.min(left.len()).min(right.len());
-        let sc_slices = aux
-            .inputs
-            .first_mut()
-            .filter(|b| b.channels() > 0 && b.samples() > 0)
-            .map(|b| b.as_slice());
-        let mut sc_peak = 0.0_f32;
+        let mut aux_slices: [Option<&mut [&mut [f32]]>; 4] = [None, None, None, None];
+        for (dst, buf) in aux_slices.iter_mut().zip(aux.inputs.iter_mut().take(4)) {
+            if buf.channels() > 0 && buf.samples() > 0 {
+                *dst = Some(buf.as_slice());
+            }
+        }
+        let mut aux_peaks = [0.0_f32; 4];
         let mut next_event = context.next_event();
 
         for i in 0..frame_count {
@@ -329,22 +348,22 @@ impl Plugin for OfvGrain {
 
             let dry_l = if left[i].is_finite() { left[i] } else { 0.0 };
             let dry_r = if right[i].is_finite() { right[i] } else { 0.0 };
-            let (sc_l, sc_r) = if let Some(ref sc) = sc_slices {
-                let raw_l = sc.first().and_then(|c| c.get(i)).copied().unwrap_or(0.0);
-                let raw_r = sc
-                    .get(1)
-                    .or_else(|| sc.first())
-                    .and_then(|c| c.get(i))
-                    .copied()
-                    .unwrap_or(0.0);
-                (
-                    if raw_l.is_finite() { raw_l } else { 0.0 },
-                    if raw_r.is_finite() { raw_r } else { 0.0 },
-                )
-            } else {
-                (0.0, 0.0)
-            };
-            sc_peak = sc_peak.max(sc_l.abs().max(sc_r.abs()));
+            let mut aux_bus = [(0.0_f32, 0.0_f32); 4];
+            for k in 0..4 {
+                if let Some(ref sc) = aux_slices[k] {
+                    let raw_l = sc.first().and_then(|c| c.get(i)).copied().unwrap_or(0.0);
+                    let raw_r = sc
+                        .get(1)
+                        .or_else(|| sc.first())
+                        .and_then(|c| c.get(i))
+                        .copied()
+                        .unwrap_or(0.0);
+                    let al = if raw_l.is_finite() { raw_l } else { 0.0 };
+                    let ar = if raw_r.is_finite() { raw_r } else { 0.0 };
+                    aux_bus[k] = (al, ar);
+                    aux_peaks[k] = aux_peaks[k].max(al.abs().max(ar.abs()));
+                }
+            }
             in_peak = in_peak.max(dry_l.abs().max(dry_r.abs()));
 
             if let Some(ref mut p) = sample_pos_cur {
@@ -446,8 +465,7 @@ impl Plugin for OfvGrain {
             let (post_l, post_r) = self.rack.process_sample(
                 stage1_l,
                 stage1_r,
-                sc_l,
-                sc_r,
+                &aux_bus,
                 bpm,
                 sample_pos_cur,
                 &self.midi_state,
@@ -513,12 +531,24 @@ impl Plugin for OfvGrain {
         self.telemetry
             .energy_treble
             .store((self.env_treble * 5.8).clamp(0.0, 1.0), Ordering::Relaxed);
+        let mut aux_mask = 0u32;
+        for (k, &pk) in aux_peaks.iter().enumerate() {
+            if pk > 1e-4 {
+                aux_mask |= 1u32 << k;
+            }
+        }
         self.telemetry
             .midi_active_voices
             .store(self.midi_state.active_count() as u32, Ordering::Relaxed);
         self.telemetry
+            .main_in_active
+            .store(in_peak > 1e-4, Ordering::Relaxed);
+        self.telemetry
+            .aux_active_mask
+            .store(aux_mask, Ordering::Relaxed);
+        self.telemetry
             .sidechain_active
-            .store(sc_peak > 1e-4, Ordering::Relaxed);
+            .store(aux_mask != 0, Ordering::Relaxed);
 
         ProcessStatus::Normal
     }

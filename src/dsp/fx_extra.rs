@@ -12,7 +12,7 @@ use crate::dsp::{
 };
 use crate::params::{
     DynamicsMode, MorphFilterType, PitchFreqMode, ResonatorChord, ResonatorMode, SyncDiv,
-    VocoderCarrier, VocoderDist, VocoderOrder,
+    VocoderCarSrc, VocoderCarrier, VocoderDist, VocoderModSrc, VocoderOrder,
 };
 use crate::telemetry::UiTelemetry;
 use serde::{Deserialize, Serialize};
@@ -679,6 +679,8 @@ pub struct VocoderParams {
     pub carrier: VocoderCarrier,
     pub order: VocoderOrder,
     pub dist: VocoderDist,
+    pub mod_src: VocoderModSrc,
+    pub car_src: VocoderCarSrc,
     pub ext_carrier: bool,
     pub bands: f32,
     pub bandwidth: f32,
@@ -699,6 +701,8 @@ impl Default for VocoderParams {
             carrier: VocoderCarrier::Spectral,
             order: VocoderOrder::Crisp2x,
             dist: VocoderDist::Log,
+            mod_src: VocoderModSrc::Main,
+            car_src: VocoderCarSrc::Internal,
             ext_carrier: false,
             bands: 32.0,
             bandwidth: 0.50,
@@ -730,6 +734,8 @@ pub struct VocoderFx {
     uni_write: usize,
     uni_phase: f32,
     sc_env: f32,
+    mod_rms: f32,
+    car_rms: f32,
     unv_hp: SvfStereo,
     unv_env: f32,
     low_env: f32,
@@ -760,6 +766,8 @@ impl VocoderFx {
             uni_write: 0,
             uni_phase: 0.0,
             sc_env: 0.0,
+            mod_rms: 0.0,
+            car_rms: 0.0,
             unv_hp,
             unv_env: 0.0,
             low_env: 0.0,
@@ -793,6 +801,8 @@ impl VocoderFx {
         self.uni_write = 0;
         self.uni_phase = 0.0;
         self.sc_env = 0.0;
+        self.mod_rms = 0.0;
+        self.car_rms = 0.0;
         self.unv_hp.reset();
         self.unv_env = 0.0;
         self.low_env = 0.0;
@@ -944,43 +954,82 @@ impl VocoderFx {
         &mut self,
         l: f32,
         r: f32,
-        sc_l: f32,
-        sc_r: f32,
+        aux: &[(f32, f32); 4],
         p: &VocoderParams,
         midi: &MidiState,
         telemetry: &UiTelemetry,
     ) -> (f32, f32) {
-        let mod_l = flush_denorm(l);
-        let mod_r = flush_denorm(r);
-        let clean_scl = flush_denorm(sc_l);
-        let clean_scr = flush_denorm(sc_r);
+        let main_l = flush_denorm(l);
+        let main_r = flush_denorm(r);
+
+        // Select Modulator bus (analysis side: e.g. voice / drums)
+        let (mod_l, mod_r) = match p.mod_src {
+            VocoderModSrc::Main => (main_l, main_r),
+            VocoderModSrc::Aux1 => (flush_denorm(aux[0].0), flush_denorm(aux[0].1)),
+            VocoderModSrc::Aux2 => (flush_denorm(aux[1].0), flush_denorm(aux[1].1)),
+            VocoderModSrc::Aux3 => (flush_denorm(aux[2].0), flush_denorm(aux[2].1)),
+            VocoderModSrc::Aux4 => (flush_denorm(aux[3].0), flush_denorm(aux[3].1)),
+        };
+
+        // Resolve optional explicit external Carrier bus
+        let explicit_car_bus = match p.car_src {
+            VocoderCarSrc::Internal => None,
+            VocoderCarSrc::Main => Some((main_l, main_r)),
+            VocoderCarSrc::Aux1 => Some((flush_denorm(aux[0].0), flush_denorm(aux[0].1))),
+            VocoderCarSrc::Aux2 => Some((flush_denorm(aux[1].0), flush_denorm(aux[1].1))),
+            VocoderCarSrc::Aux3 => Some((flush_denorm(aux[2].0), flush_denorm(aux[2].1))),
+            VocoderCarSrc::Aux4 => Some((flush_denorm(aux[3].0), flush_denorm(aux[3].1))),
+        };
+
         let n_bands = (p.bands.round() as usize).clamp(8, VOC_BANDS);
         self.update_filterbank(n_bands, p.formant, p.bandwidth, p.order, p.dist);
 
-        // Track external sidechain audio activity
-        let sc_mag = clean_scl.abs().max(clean_scr.abs());
+        // Track Aux 1 fallback activity when MIDI toggle is on with CAR = Internal
+        let aux1_l = flush_denorm(aux[0].0);
+        let aux1_r = flush_denorm(aux[0].1);
+        let sc_mag = explicit_car_bus
+            .map(|(cl, cr)| cl.abs().max(cr.abs()))
+            .unwrap_or_else(|| aux1_l.abs().max(aux1_r.abs()));
         if sc_mag > self.sc_env {
             self.sc_env = sc_mag;
         } else {
             self.sc_env = flush_denorm(self.sc_env * 0.9990);
         }
 
-        // Optional universal External Sidechain / Polyphonic MIDI carrier (usable in ALL 3 modes!)
-        let ext_sig = if p.ext_carrier {
-            if self.sc_env > 1e-4 {
-                Some(self.apply_unison_shimmer(clean_scl, clean_scr, p.unison))
-            } else if midi.any_active {
-                Some(self.synth_midi_carrier(p.unison, midi))
+        // Fast modulator RMS envelope follower (2ms att / 35ms rel) for strict zero-bleed gating
+        let mod_mag = mod_l.abs().max(mod_r.abs());
+        let mod_c = if mod_mag > self.mod_rms {
+            1.0 - (-1.0 / (0.002 * self.sample_rate)).exp()
+        } else {
+            1.0 - (-1.0 / (0.035 * self.sample_rate)).exp()
+        };
+        self.mod_rms = flush_denorm(self.mod_rms + mod_c * (mod_mag - self.mod_rms));
+
+        // Resolve external Carrier (explicit CAR bus and/or MIDI polyphonic synth)
+        let (ext_sig, using_external_carrier) = if let Some((cl, cr)) = explicit_car_bus {
+            let (bl, br) = if p.ext_carrier && midi.any_active {
+                let (ml, mr) = self.synth_midi_carrier(p.unison, midi);
+                (cl * 0.65 + ml * 0.65, cr * 0.65 + mr * 0.65)
             } else {
-                None
+                (cl, cr)
+            };
+            (Some(self.apply_unison_shimmer(bl, br, p.unison)), true)
+        } else if p.ext_carrier {
+            // CAR = Internal + MIDI pill ON: live MIDI notes take priority, else Aux 1 if active
+            if midi.any_active {
+                (Some(self.synth_midi_carrier(p.unison, midi)), true)
+            } else if self.sc_env > 1e-4 {
+                (Some(self.apply_unison_shimmer(aux1_l, aux1_r, p.unison)), true)
+            } else {
+                (None, true)
             }
         } else {
-            None
+            (None, false)
         };
 
-        let (car_l, car_r) = match p.carrier {
+        let (mut car_l, mut car_r) = match p.carrier {
             VocoderCarrier::Spectral => {
-                if p.ext_carrier {
+                if using_external_carrier {
                     ext_sig.unwrap_or((0.0, 0.0))
                 } else {
                     let (ul, ur) = self.apply_unison_shimmer(mod_l, mod_r, p.unison);
@@ -994,9 +1043,9 @@ impl VocoderFx {
             VocoderCarrier::Whisper => {
                 let nl = self.rng.next_bipolar() * 0.65;
                 let nr = self.rng.next_bipolar() * 0.65;
-                if p.ext_carrier {
+                if using_external_carrier {
                     if let Some((el, er)) = ext_sig {
-                        (nl * 0.45 + el * 0.55, nr * 0.45 + er * 0.55)
+                        (nl * 0.35 + el * 0.65, nr * 0.35 + er * 0.65)
                     } else {
                         (0.0, 0.0)
                     }
@@ -1005,12 +1054,12 @@ impl VocoderFx {
                 }
             }
             VocoderCarrier::SelfRobot => {
-                let (bl, br) = if p.ext_carrier {
+                let (bl, br) = if using_external_carrier {
                     ext_sig.unwrap_or((0.0, 0.0))
                 } else {
                     (mod_l, mod_r)
                 };
-                if p.ext_carrier && ext_sig.is_none() {
+                if using_external_carrier && ext_sig.is_none() {
                     (0.0, 0.0)
                 } else {
                     let drv = 3.0 + p.unison.clamp(0.0, 1.0) * 5.0;
@@ -1023,6 +1072,20 @@ impl VocoderFx {
                 }
             }
         };
+
+        // Soft carrier AGC/leveling so external synths of any loudness drive the synthesis bank strongly
+        let car_mag = car_l.abs().max(car_r.abs());
+        let car_c = if car_mag > self.car_rms {
+            1.0 - (-1.0 / (0.004 * self.sample_rate)).exp()
+        } else {
+            1.0 - (-1.0 / (0.065 * self.sample_rate)).exp()
+        };
+        self.car_rms = flush_denorm(self.car_rms + car_c * (car_mag - self.car_rms));
+        if using_external_carrier && self.car_rms > 1e-4 {
+            let car_agc = (0.52 / (self.car_rms + 0.055)).clamp(0.45, 5.5);
+            car_l *= car_agc;
+            car_r *= car_agc;
+        }
         let car_mono = 0.5 * (car_l + car_r);
 
         let att_c = 1.0 - (-1.0 / (0.0025 * self.sample_rate)).exp();
@@ -1037,6 +1100,7 @@ impl VocoderFx {
             VocoderOrder::Sharp3x => 3u8,
         };
         let is_spectral = p.carrier == VocoderCarrier::Spectral;
+        let band_scale = 3.8 * (n_bands as f32).sqrt();
 
         let mut out_l = 0.0_f32;
         let mut out_r = 0.0_f32;
@@ -1078,10 +1142,12 @@ impl VocoderFx {
                 0
             };
             let band_gain = p.band_gains[g_idx].clamp(0.0, 2.0);
-            let mod_env = if is_spectral && !p.ext_carrier {
-                (0.45 + self.env[i] * 3.8).min(2.4)
+            let mod_env = if is_spectral && !using_external_carrier {
+                let raw_e = 0.40 + self.env[i] * band_scale * 0.65;
+                (raw_e / (1.0 + 0.25 * raw_e)).min(2.6)
             } else {
-                (self.env[i] * 4.8).min(2.8)
+                let raw_e = self.env[i] * band_scale;
+                (raw_e / (1.0 + 0.22 * raw_e)).min(3.4)
             };
 
             let pan_sign = if i & 1 == 0 { -1.0 } else { 1.0 };
@@ -1089,6 +1155,13 @@ impl VocoderFx {
             let gr = 1.0 - gl;
             out_l += sl * mod_env * band_gain * (gl * 1.65);
             out_r += sr * mod_env * band_gain * (gr * 1.65);
+        }
+
+        // Strict modulator silence gate so an external synth NEVER bleeds when MOD is silent
+        if using_external_carrier && !p.freeze {
+            let mod_gate = ((self.mod_rms - 0.00012) / 0.00075).clamp(0.0, 1.0);
+            out_l *= mod_gate;
+            out_r *= mod_gate;
         }
 
         // Unvoiced sibilance detector (4.8 kHz HP vs modulator body)
@@ -1114,7 +1187,7 @@ impl VocoderFx {
         if (self.tel_ctr & 31) == 0 {
             for b in 0..VOC_BANDS {
                 if b < n_bands {
-                    telemetry.store_vocoder_band(b, (self.env[b] * 4.5).clamp(0.0, 1.0));
+                    telemetry.store_vocoder_band(b, (self.env[b] * band_scale * 0.22).clamp(0.0, 1.0));
                 } else {
                     telemetry.store_vocoder_band(b, 0.0);
                 }

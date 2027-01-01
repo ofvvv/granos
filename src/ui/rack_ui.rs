@@ -2,8 +2,8 @@ use crate::dsp::rack::{FxKind, FxSlotConfig, FxSlotParams, RackBridge};
 use crate::fx_presets::fx_factory_presets;
 use crate::params::{
     DynamicsMode, FurnaceBand, FurnaceMode, ModMode, MorphFilterType, PitchFreqMode,
-    ResonatorChord, ResonatorMode, ShaperRate, ShaperTarget, SyncDiv, VocoderCarrier,
-    VocoderDist, VocoderOrder,
+    ResonatorChord, ResonatorMode, ShaperRate, ShaperTarget, SyncDiv, VocoderCarSrc,
+    VocoderCarrier, VocoderDist, VocoderModSrc, VocoderOrder,
 };
 use crate::telemetry::UiTelemetry;
 use crate::ui::dither_bg::{CardRippleSpawn, FxHaloSpec};
@@ -142,7 +142,6 @@ fn fmt_int(v: f32) -> String {
 pub struct RackFrameReport {
     pub halos: Vec<FxHaloSpec>,
     pub trigger_pulses: Vec<CardRippleSpawn>,
-    pub want_expanded: bool,
 }
 
 fn card_width(kind: FxKind, scale: f32) -> f32 {
@@ -287,7 +286,7 @@ fn draw_fx_preset_bar(
     let mut save_name: String = ui.data(|d| d.get_temp(name_key).unwrap_or_default());
     let mut cur_lbl: String = ui.data(|d| {
         d.get_temp(label_key)
-            .unwrap_or_else(|| "Presets...".to_string())
+            .unwrap_or_else(|| tr_ctx(ui.ctx(), "Presets...", "Presets...").to_string())
     });
 
     let dirty: bool = ui.data(|d| d.get_temp(dirty_key).unwrap_or(true));
@@ -312,7 +311,7 @@ fn draw_fx_preset_bar(
                 let resp = ui.add_sized(
                     egui::vec2(tw, 18.0 * scale),
                     egui::TextEdit::singleline(&mut save_name)
-                        .hint_text("Preset name...")
+                        .hint_text(tr_ctx(ui.ctx(), "Preset name...", "Nombre del preset..."))
                         .font(font_micro(scale)),
                 );
                 let commit = (ui.input(|i| i.key_pressed(egui::Key::Enter)) && resp.has_focus())
@@ -426,7 +425,15 @@ fn draw_fx_preset_bar(
                         }
                     });
                 if cb.response.hovered() {
-                    set_hover_hint(ui.ctx(), "FX PRESETS", "Load factory or saved user presets for this effect");
+                    set_hover_hint(
+                        ui.ctx(),
+                        tr_ctx(ui.ctx(), "FX PRESETS", "PRESETS FX"),
+                        tr_ctx(
+                            ui.ctx(),
+                            "Load factory or saved user presets for this effect",
+                            "Carga presets de fábrica o de usuario para este efecto",
+                        ),
+                    );
                 }
 
                 if let Some(del_name) = to_delete {
@@ -658,7 +665,6 @@ pub fn draw_fx_card_rack(
 
     let mut dragging_slot_id: Option<u64> = ui.data(|d| d.get_temp::<u64>(drag_id_key));
     let mut picker_open: bool = ui.data(|d| d.get_temp(picker_open_key).unwrap_or(false));
-    let want_expanded = !slots.is_empty() || picker_open || !closing_cards.is_empty();
 
     let mut dirty_persist = false;
     let mut pending_remove: Option<(u64, usize, FxKind, [f32; 3], f32)> = None;
@@ -693,8 +699,8 @@ pub fn draw_fx_card_rack(
         let hint = if slots.is_empty() {
             tr_ctx(
                 ui.ctx(),
-                "Click + to add effects (window expands automatically)",
-                "Pulsa + para añadir efectos (la ventana se agranda sola)",
+                "Click + to add effects to the serial chain",
+                "Pulsa + para añadir efectos a la cadena serial",
             )
         } else {
             tr_ctx(
@@ -713,64 +719,6 @@ pub fn draw_fx_card_rack(
 
     let feather_cell = 1.25 * scale;
     let scroll_h = (rack_height - 24.0 * scale).max(72.0 * scale);
-
-    // Compact horizontal "+ ADD FX" strip when rack is empty and picker is closed
-    if slots.is_empty() && !picker_open && closing_cards.is_empty() {
-        ui.data_mut(|d| {
-            d.insert_temp(closing_key, Vec::<ClosingCard>::new());
-            d.insert_temp(has_closing_key, false);
-        });
-        let strip_h = (scroll_h - 6.0 * scale).clamp(64.0 * scale, 82.0 * scale);
-        let strip_w = ui.available_width().max(240.0 * scale);
-        let (add_rect, add_resp) =
-            ui.allocate_exact_size(egui::vec2(strip_w, strip_h), Sense::click());
-        if add_resp.hovered() {
-            ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-            set_hover_hint(
-                ui.ctx(),
-                "ADD FX",
-                tr_ctx(
-                    ui.ctx(),
-                    "Add your first effect card to the serial FX chain",
-                    "Añade tu primer efecto a la cadena serial",
-                ),
-            );
-        }
-        let ah = ui.ctx().animate_bool_with_time(
-            egui::Id::new("fx_empty_add_h"),
-            add_resp.hovered(),
-            anim_time(ui.ctx(), 0.14),
-        );
-        let fill = lerp_color(palette.surface_fill, palette.bg_elevated, ah * 0.65);
-        let p = ui.painter_at(add_rect);
-        dither_surface.paint_surface(ui.ctx(), &p, add_rect, fill, feather_cell);
-        if ah > 0.03 {
-            paint_square_radial_dither(
-                &p,
-                add_rect.center(),
-                48.0 * scale,
-                accent_color(fallback_accent, (ah * 65.0) as u8),
-                scale,
-            );
-        }
-        let plus_col = lerp_color(palette.text_secondary, accent_color(fallback_accent, 255), ah);
-        p.text(
-            add_rect.center(),
-            egui::Align2::CENTER_CENTER,
-            format!("+  {}", tr_ctx(ui.ctx(), "ADD FX", "AÑADIR FX")),
-            font_section(scale),
-            plus_col,
-        );
-        if add_resp.clicked() {
-            ui.data_mut(|d| d.insert_temp(picker_open_key, true));
-        }
-
-        return RackFrameReport {
-            halos,
-            trigger_pulses,
-            want_expanded: add_resp.clicked(),
-        };
-    }
 
     let mut card_rects: Vec<Rect> = Vec::with_capacity(slots.len());
     let wheel_y_raw = ui.input(|i| i.smooth_scroll_delta.y);
@@ -934,16 +882,39 @@ pub fn draw_fx_card_rack(
                                 Sense::click(),
                             );
                             if led_resp.hovered() {
-                                set_hover_hint(ui.ctx(), "BYPASS", "Toggle this effect card on or off");
+                                ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                                set_hover_hint(
+                                    ui.ctx(),
+                                    tr_ctx(ui.ctx(), "BYPASS", "ACTIVAR / BYPASS"),
+                                    tr_ctx(
+                                        ui.ctx(),
+                                        "Toggle this effect card on or off",
+                                        "Activa o desactiva esta tarjeta de efecto",
+                                    ),
+                                );
                             }
                             if led_resp.clicked() {
                                 slot.enabled = !slot.enabled;
                                 slot_changed = true;
                             }
+                            let led_h = ui.ctx().animate_bool_with_time(
+                                egui::Id::new(("fx_led_h", slot.id)),
+                                led_resp.hovered(),
+                                anim_time(ui.ctx(), 0.12),
+                            );
+                            if led_h > 0.04 || on_t > 0.5 {
+                                paint_square_radial_dither(
+                                    ui.painter(),
+                                    led_rect.center(),
+                                    (5.5 + led_h * 3.5) * scale,
+                                    accent_color(live_accent, ((led_h * 110.0) + on_t * 55.0) as u8),
+                                    scale,
+                                );
+                            }
                             ui.painter().rect_filled(
                                 Rect::from_center_size(
                                     led_rect.center(),
-                                    egui::vec2(7.5 * scale, 7.5 * scale),
+                                    egui::vec2((7.5 + led_h * 1.2) * scale, (7.5 + led_h * 1.2) * scale),
                                 ),
                                 1.5 * scale,
                                 lerp_color(
@@ -961,8 +932,12 @@ pub fn draw_fx_card_rack(
                                 ui.ctx().set_cursor_icon(CursorIcon::Grab);
                                 set_hover_hint(
                                     ui.ctx(),
-                                    "REORDER FX",
-                                    "Drag this 4-dot grip left or right to reorder the FX chain",
+                                    tr_ctx(ui.ctx(), "REORDER FX", "REORDENAR FX"),
+                                    tr_ctx(
+                                        ui.ctx(),
+                                        "Drag this 4-dot grip left or right to reorder the FX chain",
+                                        "Arrastra los 4 cuadritos a izquierda o derecha para reordenar",
+                                    ),
                                 );
                             }
                             if grip_resp.drag_started()
@@ -1027,7 +1002,16 @@ pub fn draw_fx_card_rack(
                                     Sense::click(),
                                 );
                                 if xresp.hovered() {
-                                    set_hover_hint(ui.ctx(), "REMOVE FX", "Remove this effect card from the chain");
+                                    ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                                    set_hover_hint(
+                                        ui.ctx(),
+                                        tr_ctx(ui.ctx(), "REMOVE FX", "ELIMINAR FX"),
+                                        tr_ctx(
+                                            ui.ctx(),
+                                            "Remove this effect card from the chain",
+                                            "Elimina esta tarjeta de efecto de la cadena",
+                                        ),
+                                    );
                                 }
                                 let xh = ui
                                     .ctx()
@@ -1103,18 +1087,18 @@ pub fn draw_fx_card_rack(
                             let kgap = ((inner_w - 4.0 * KNOB_SLOT_W * scale) / 3.0).max(2.0 * scale);
                             card_ui.horizontal(|ui| {
                                 ui.spacing_mut().item_spacing.x = kgap;
-                                slot_changed |= ofv_float_knob(ui, dither_surface, id_base.with("pamt"), &mut p.paint_amt, 0.0, 1.0, 0.72, "Paint", "Blend of the 12-band tempo-swept spectral paint matrix", fmt_pct, live_accent, palette, scale);
-                                slot_changed |= ofv_float_knob(ui, dither_surface, id_base.with("tel"), &mut p.telecom_amt, 0.0, 1.0, 0.25, "Tel", "Band-limited telephone/radio codec coloration", fmt_pct, live_accent, palette, scale);
-                                slot_changed |= ofv_float_knob(ui, dither_surface, id_base.with("loss"), &mut p.telecom_loss, 0.0, 1.0, 0.10, "Loss", "Random packet dropout glitches inside the telecom stage", fmt_pct, live_accent, palette, scale);
-                                slot_changed |= ofv_float_knob(ui, dither_surface, id_base.with("dec"), &mut p.decimate, 0.0, 1.0, 0.18, "Dec", "Sample-rate decimation for crisp aliasing grit", fmt_pct, live_accent, palette, scale);
+                                slot_changed |= ofv_float_knob(ui, dither_surface, id_base.with("pamt"), &mut p.paint_amt, 0.0, 1.0, 0.72, "Paint", tr_ctx(ui.ctx(), "Blend of the 12-band tempo-swept spectral paint matrix", "Mezcla de la matriz espectral de 12 bandas barrida a tempo"), fmt_pct, live_accent, palette, scale);
+                                slot_changed |= ofv_float_knob(ui, dither_surface, id_base.with("tel"), &mut p.telecom_amt, 0.0, 1.0, 0.25, "Tel", tr_ctx(ui.ctx(), "Band-limited telephone/radio codec coloration", "Coloración de códec telefónico/radio de banda limitada"), fmt_pct, live_accent, palette, scale);
+                                slot_changed |= ofv_float_knob(ui, dither_surface, id_base.with("loss"), &mut p.telecom_loss, 0.0, 1.0, 0.10, "Loss", tr_ctx(ui.ctx(), "Random packet dropout glitches inside the telecom stage", "Cortes aleatorios tipo pérdida de paquetes"), fmt_pct, live_accent, palette, scale);
+                                slot_changed |= ofv_float_knob(ui, dither_surface, id_base.with("dec"), &mut p.decimate, 0.0, 1.0, 0.18, "Dec", tr_ctx(ui.ctx(), "Sample-rate decimation for crisp aliasing grit", "Reducción de frecuencia de muestreo para aliasing crudo"), fmt_pct, live_accent, palette, scale);
                             });
                             card_ui.add_space(6.0 * scale);
                             card_ui.horizontal(|ui| {
                                 ui.spacing_mut().item_spacing.x = kgap;
-                                slot_changed |= ofv_float_knob(ui, dither_surface, id_base.with("bc"), &mut p.bitcrush, 0.0, 1.0, 0.18, "Crush", "Bit-depth quantization for raw digital crunch", fmt_pct, live_accent, palette, scale);
-                                slot_changed |= ofv_float_knob(ui, dither_surface, id_base.with("fut"), &mut p.futility, 0.0, 1.0, 0.14, "Futil", "Dynamic envelope-driven bitcrush collapse", fmt_pct, live_accent, palette, scale);
-                                slot_changed |= ofv_float_knob(ui, dither_surface, id_base.with("rot"), &mut p.bitrot, 0.0, 1.0, 0.12, "Rot", "Random buffer skips & corrupted cassette dropouts", fmt_pct, live_accent, palette, scale);
-                                slot_changed |= ofv_float_knob(ui, dither_surface, id_base.with("pit"), &mut p.pitch_st, -12.0, 12.0, 0.0, "Pitch", "Shift pitch inside Databend in semitones", fmt_st, live_accent, palette, scale);
+                                slot_changed |= ofv_float_knob(ui, dither_surface, id_base.with("bc"), &mut p.bitcrush, 0.0, 1.0, 0.18, "Crush", tr_ctx(ui.ctx(), "Bit-depth quantization for raw digital crunch", "Cuantización de bits para textura digital agresiva"), fmt_pct, live_accent, palette, scale);
+                                slot_changed |= ofv_float_knob(ui, dither_surface, id_base.with("fut"), &mut p.futility, 0.0, 1.0, 0.14, "Futil", tr_ctx(ui.ctx(), "Dynamic envelope-driven bitcrush collapse", "Colapso dinámico de bits guiado por envolvente"), fmt_pct, live_accent, palette, scale);
+                                slot_changed |= ofv_float_knob(ui, dither_surface, id_base.with("rot"), &mut p.bitrot, 0.0, 1.0, 0.12, "Rot", tr_ctx(ui.ctx(), "Random buffer skips & corrupted cassette dropouts", "Saltos aleatorios de buffer y fallas tipo cinta dañada"), fmt_pct, live_accent, palette, scale);
+                                slot_changed |= ofv_float_knob(ui, dither_surface, id_base.with("pit"), &mut p.pitch_st, -12.0, 12.0, 0.0, "Pitch", tr_ctx(ui.ctx(), "Shift pitch inside Databend in semitones", "Desplaza el tono dentro de Databend en semitonos"), fmt_st, live_accent, palette, scale);
                             });
                             card_ui.add_space(28.0 * scale);
                         }
@@ -1135,16 +1119,16 @@ pub fn draw_fx_card_rack(
                             card_ui.add_space(10.0 * scale);
                             card_ui.horizontal(|ui| {
                                 ui.spacing_mut().item_spacing.x = 6.0 * scale;
-                                slot_changed |= ofv_raw_enum_combo::<FurnaceMode>(ui, id_base.with("fm"), &mut p.mode, 128.0, "MODE", "Select waveshaping algorithm (tube, tape, fuzz, fold, warp)", live_accent, palette, scale);
-                                slot_changed |= ofv_raw_enum_combo::<FurnaceBand>(ui, id_base.with("fb"), &mut p.band, 82.0, "BAND", "Target full signal, lows, mids, or highs for saturation", live_accent, palette, scale);
+                                slot_changed |= ofv_raw_enum_combo::<FurnaceMode>(ui, id_base.with("fm"), &mut p.mode, 128.0, tr_ctx(ui.ctx(), "MODE", "MODO"), tr_ctx(ui.ctx(), "Select waveshaping algorithm (tube, tape, fuzz, fold, warp)", "Elige el algoritmo de saturación (tubo, cinta, fuzz, fold, warp)"), live_accent, palette, scale);
+                                slot_changed |= ofv_raw_enum_combo::<FurnaceBand>(ui, id_base.with("fb"), &mut p.band, 82.0, tr_ctx(ui.ctx(), "BAND", "BANDA"), tr_ctx(ui.ctx(), "Target full signal, lows, mids, or highs for saturation", "Aplica saturación a toda la señal, graves, medios o agudos"), live_accent, palette, scale);
                             });
                             card_ui.add_space(18.0 * scale);
                             let kgap = ((inner_w - 3.0 * KNOB_SLOT_W * scale) / 2.0).max(4.0 * scale);
                             card_ui.horizontal(|ui| {
                                 ui.spacing_mut().item_spacing.x = kgap;
-                                slot_changed |= ofv_float_knob(ui, dither_surface, id_base.with("drv"), &mut p.drive, 0.0, 1.0, 0.42, "Drive", "Push input level into the waveshaper for richer harmonics", fmt_pct, live_accent, palette, scale);
-                                slot_changed |= ofv_float_knob(ui, dither_surface, id_base.with("bias"), &mut p.bias, -1.0, 1.0, 0.0, "Bias", "Asymmetric DC offset adding even-order tube harmonics", fmt_spct, live_accent, palette, scale);
-                                slot_changed |= ofv_float_knob(ui, dither_surface, id_base.with("ffbk"), &mut p.feedback, 0.0, 0.72, 0.0, "Fdbk", "Resonant distortion feedback loop for aggressive growl", fmt_pct, live_accent, palette, scale);
+                                slot_changed |= ofv_float_knob(ui, dither_surface, id_base.with("drv"), &mut p.drive, 0.0, 1.0, 0.42, "Drive", tr_ctx(ui.ctx(), "Push input level into the waveshaper for richer harmonics", "Empuja la entrada al saturador para añadir armónicos"), fmt_pct, live_accent, palette, scale);
+                                slot_changed |= ofv_float_knob(ui, dither_surface, id_base.with("bias"), &mut p.bias, -1.0, 1.0, 0.0, "Bias", tr_ctx(ui.ctx(), "Asymmetric DC offset adding even-order tube harmonics", "Desplazamiento DC asimétrico para armónicos pares de tubo"), fmt_spct, live_accent, palette, scale);
+                                slot_changed |= ofv_float_knob(ui, dither_surface, id_base.with("ffbk"), &mut p.feedback, 0.0, 0.72, 0.0, "Fdbk", tr_ctx(ui.ctx(), "Resonant distortion feedback loop for aggressive growl", "Realimentación resonante para distorsión más agresiva"), fmt_pct, live_accent, palette, scale);
                             });
                             card_ui.add_space(54.0 * scale);
                         }
@@ -1179,17 +1163,17 @@ pub fn draw_fx_card_rack(
                             let kgap = ((inner_w - 3.0 * KNOB_SLOT_W * scale) / 2.0).max(4.0 * scale);
                             card_ui.horizontal(|ui| {
                                 ui.spacing_mut().item_spacing.x = kgap;
-                                slot_changed |= ofv_float_knob(ui, dither_surface, id_base.with("dfb"), &mut p.feedback, 0.0, 0.94, 0.48, "Fdbk", "Amount of delayed signal fed back for more repeats", fmt_pct, live_accent, palette, scale);
-                                slot_changed |= ofv_float_knob(ui, dither_surface, id_base.with("dpp"), &mut p.pingpong, 0.0, 1.0, 0.65, "Ping-Pong", "Cross-feed echoes alternately between Left and Right", fmt_pct, live_accent, palette, scale);
-                                slot_changed |= ofv_float_knob(ui, dither_surface, id_base.with("ddm"), &mut p.damp, 0.0, 1.0, 0.38, "Damp", "Darken successive echoes with a warm low-pass filter", fmt_pct, live_accent, palette, scale);
+                                slot_changed |= ofv_float_knob(ui, dither_surface, id_base.with("dfb"), &mut p.feedback, 0.0, 0.94, 0.48, "Fdbk", tr_ctx(ui.ctx(), "Amount of delayed signal fed back for more repeats", "Cantidad de señal realimentada para más repeticiones"), fmt_pct, live_accent, palette, scale);
+                                slot_changed |= ofv_float_knob(ui, dither_surface, id_base.with("dpp"), &mut p.pingpong, 0.0, 1.0, 0.65, "Ping-Pong", tr_ctx(ui.ctx(), "Cross-feed echoes alternately between Left and Right", "Alterna los ecos entre izquierda y derecha"), fmt_pct, live_accent, palette, scale);
+                                slot_changed |= ofv_float_knob(ui, dither_surface, id_base.with("ddm"), &mut p.damp, 0.0, 1.0, 0.38, "Damp", tr_ctx(ui.ctx(), "Darken successive echoes with a warm low-pass filter", "Oscurece los ecos sucesivos con un filtro pasa-bajos"), fmt_pct, live_accent, palette, scale);
                             });
                             card_ui.add_space(6.0 * scale);
                             let side_pad = ((inner_w - 2.0 * KNOB_SLOT_W * scale - 24.0 * scale) * 0.5).max(0.0);
                             card_ui.horizontal(|ui| {
                                 ui.add_space(side_pad);
                                 ui.spacing_mut().item_spacing.x = 24.0 * scale;
-                                slot_changed |= ofv_float_knob(ui, dither_surface, id_base.with("dww"), &mut p.wow, 0.0, 1.0, 0.25, "Wow", "Analog tape pitch wobble applied to echoes", fmt_pct, live_accent, palette, scale);
-                                slot_changed |= ofv_float_knob(ui, dither_surface, id_base.with("ddk"), &mut p.duck, 0.0, 1.0, 0.20, "Duck", "Automatically lower echoes while dry audio plays", fmt_pct, live_accent, palette, scale);
+                                slot_changed |= ofv_float_knob(ui, dither_surface, id_base.with("dww"), &mut p.wow, 0.0, 1.0, 0.25, "Wow", tr_ctx(ui.ctx(), "Analog tape pitch wobble applied to echoes", "Oscilación de tono analógica tipo cinta en los ecos"), fmt_pct, live_accent, palette, scale);
+                                slot_changed |= ofv_float_knob(ui, dither_surface, id_base.with("ddk"), &mut p.duck, 0.0, 1.0, 0.20, "Duck", tr_ctx(ui.ctx(), "Automatically lower echoes while dry audio plays", "Atenúa los ecos automáticamente mientras suena el audio seco"), fmt_pct, live_accent, palette, scale);
                             });
                             card_ui.add_space(8.0 * scale);
                         }
@@ -1223,17 +1207,17 @@ pub fn draw_fx_card_rack(
                             let kgap = ((inner_w - 3.0 * KNOB_SLOT_W * scale) / 2.0).max(4.0 * scale);
                             card_ui.horizontal(|ui| {
                                 ui.spacing_mut().item_spacing.x = kgap;
-                                slot_changed |= ofv_float_knob(ui, dither_surface, id_base.with("gdz"), &mut p.size_ms, 15.0, 280.0, 90.0, "Size", "Duration of each delayed grain slice", fmt_ms, live_accent, palette, scale);
-                                slot_changed |= ofv_float_knob(ui, dither_surface, id_base.with("gdp"), &mut p.pitch, -24.0, 24.0, 12.0, "Pitch", "Transpose delayed grains in semitones", fmt_st, live_accent, palette, scale);
-                                slot_changed |= ofv_float_knob(ui, dither_surface, id_base.with("gdf"), &mut p.feedback, 0.0, 0.86, 0.36, "Fdbk", "Recycle pitched grains back into the delay buffer", fmt_pct, live_accent, palette, scale);
+                                slot_changed |= ofv_float_knob(ui, dither_surface, id_base.with("gdz"), &mut p.size_ms, 15.0, 280.0, 90.0, tr_ctx(ui.ctx(), "Size", "Tamaño"), tr_ctx(ui.ctx(), "Duration of each delayed grain slice", "Duración de cada grano retardado"), fmt_ms, live_accent, palette, scale);
+                                slot_changed |= ofv_float_knob(ui, dither_surface, id_base.with("gdp"), &mut p.pitch, -24.0, 24.0, 12.0, "Pitch", tr_ctx(ui.ctx(), "Transpose delayed grains in semitones", "Transpone los granos retardados en semitonos"), fmt_st, live_accent, palette, scale);
+                                slot_changed |= ofv_float_knob(ui, dither_surface, id_base.with("gdf"), &mut p.feedback, 0.0, 0.86, 0.36, "Fdbk", tr_ctx(ui.ctx(), "Recycle pitched grains back into the delay buffer", "Recicla granos con tono dentro del buffer de delay"), fmt_pct, live_accent, palette, scale);
                             });
                             card_ui.add_space(6.0 * scale);
                             let side_pad = ((inner_w - 2.0 * KNOB_SLOT_W * scale - 24.0 * scale) * 0.5).max(0.0);
                             card_ui.horizontal(|ui| {
                                 ui.add_space(side_pad);
                                 ui.spacing_mut().item_spacing.x = 24.0 * scale;
-                                slot_changed |= ofv_float_knob(ui, dither_surface, id_base.with("gsc"), &mut p.scatter, 0.0, 1.0, 0.55, "Scat", "Randomize grain timing scatter for lush diffusion", fmt_pct, live_accent, palette, scale);
-                                slot_changed |= ofv_float_knob(ui, dither_surface, id_base.with("grv"), &mut p.reverse, 0.0, 1.0, 0.25, "Rev", "Chance each delayed grain plays backwards", fmt_pct, live_accent, palette, scale);
+                                slot_changed |= ofv_float_knob(ui, dither_surface, id_base.with("gsc"), &mut p.scatter, 0.0, 1.0, 0.55, tr_ctx(ui.ctx(), "Scat", "Dispers."), tr_ctx(ui.ctx(), "Randomize grain timing scatter for lush diffusion", "Dispersión aleatoria de tiempo para difusión exuberante"), fmt_pct, live_accent, palette, scale);
+                                slot_changed |= ofv_float_knob(ui, dither_surface, id_base.with("grv"), &mut p.reverse, 0.0, 1.0, 0.25, tr_ctx(ui.ctx(), "Rev", "Reversa"), tr_ctx(ui.ctx(), "Chance each delayed grain plays backwards", "Probabilidad de que cada grano suene al revés"), fmt_pct, live_accent, palette, scale);
                             });
                             card_ui.add_space(8.0 * scale);
                         }
@@ -1251,16 +1235,16 @@ pub fn draw_fx_card_rack(
                             let kgap = ((inner_w - 3.0 * KNOB_SLOT_W * scale) / 2.0).max(4.0 * scale);
                             card_ui.horizontal(|ui| {
                                 ui.spacing_mut().item_spacing.x = kgap;
-                                slot_changed |= ofv_float_knob(ui, dither_surface, id_base.with("rsz"), &mut p.size, 0.1, 1.0, 0.68, "Size", "Virtual room scale of the 8-line FDN reverb", fmt_pct, live_accent, palette, scale);
-                                slot_changed |= ofv_float_knob(ui, dither_surface, id_base.with("rdc"), &mut p.decay, 0.1, 1.0, 0.62, "Decay", "Length of the reverberant tail", fmt_pct, live_accent, palette, scale);
-                                slot_changed |= ofv_float_knob(ui, dither_surface, id_base.with("rdm"), &mut p.damp, 0.0, 1.0, 0.42, "Damp", "High-frequency absorption inside the reverb tank", fmt_pct, live_accent, palette, scale);
+                                slot_changed |= ofv_float_knob(ui, dither_surface, id_base.with("rsz"), &mut p.size, 0.1, 1.0, 0.68, tr_ctx(ui.ctx(), "Size", "Tamaño"), tr_ctx(ui.ctx(), "Virtual room scale of the 8-line FDN reverb", "Tamaño de sala virtual del reverb FDN de 8 líneas"), fmt_pct, live_accent, palette, scale);
+                                slot_changed |= ofv_float_knob(ui, dither_surface, id_base.with("rdc"), &mut p.decay, 0.1, 1.0, 0.62, tr_ctx(ui.ctx(), "Decay", "Cola"), tr_ctx(ui.ctx(), "Length of the reverberant tail", "Duración de la cola reverberante"), fmt_pct, live_accent, palette, scale);
+                                slot_changed |= ofv_float_knob(ui, dither_surface, id_base.with("rdm"), &mut p.damp, 0.0, 1.0, 0.42, "Damp", tr_ctx(ui.ctx(), "High-frequency absorption inside the reverb tank", "Absorción de agudos dentro del tanque de reverb"), fmt_pct, live_accent, palette, scale);
                             });
                             card_ui.add_space(10.0 * scale);
                             card_ui.horizontal(|ui| {
                                 ui.spacing_mut().item_spacing.x = kgap;
-                                slot_changed |= ofv_float_knob(ui, dither_surface, id_base.with("rsh"), &mut p.shimmer, 0.0, 1.0, 0.22, "Shim", "Blend crystalline pitch-shifted shimmer into the tail", fmt_pct, live_accent, palette, scale);
-                                slot_changed |= ofv_float_knob(ui, dither_surface, id_base.with("rmd"), &mut p.modulation, 0.0, 1.0, 0.35, "Mod", "Chorus-like delay-line modulation to avoid metallic ring", fmt_pct, live_accent, palette, scale);
-                                slot_changed |= ofv_float_knob(ui, dither_surface, id_base.with("rpr"), &mut p.predelay_ms, 0.0, 120.0, 18.0, "Pre", "Delay before reverb onset to preserve dry transient clarity", fmt_ms, live_accent, palette, scale);
+                                slot_changed |= ofv_float_knob(ui, dither_surface, id_base.with("rsh"), &mut p.shimmer, 0.0, 1.0, 0.22, tr_ctx(ui.ctx(), "Shim", "Brillo"), tr_ctx(ui.ctx(), "Blend crystalline pitch-shifted shimmer into the tail", "Mezcla brillo agudo octavado dentro de la cola"), fmt_pct, live_accent, palette, scale);
+                                slot_changed |= ofv_float_knob(ui, dither_surface, id_base.with("rmd"), &mut p.modulation, 0.0, 1.0, 0.35, "Mod", tr_ctx(ui.ctx(), "Chorus-like delay-line modulation to avoid metallic ring", "Modulación suave tipo chorus para evitar ring metálico"), fmt_pct, live_accent, palette, scale);
+                                slot_changed |= ofv_float_knob(ui, dither_surface, id_base.with("rpr"), &mut p.predelay_ms, 0.0, 120.0, 18.0, "Pre", tr_ctx(ui.ctx(), "Delay before reverb onset to preserve dry transient clarity", "Retardo previo al reverb para conservar transitorios secos"), fmt_ms, live_accent, palette, scale);
                             });
                             card_ui.add_space(26.0 * scale);
                         }
@@ -1280,27 +1264,27 @@ pub fn draw_fx_card_rack(
                             card_ui.horizontal(|ui| {
                                 ui.spacing_mut().item_spacing.x = 6.0 * scale;
                                 ui.label(
-                                    egui::RichText::new("MODE")
+                                    egui::RichText::new(tr_ctx(ui.ctx(), "MODE", "MODO"))
                                         .font(font_micro(scale))
                                         .color(palette.text_muted),
                                 );
-                                slot_changed |= ofv_raw_enum_combo::<ModMode>(ui, id_base.with("mm"), &mut p.mode, 152.0, "MODE", "Choose Chorus, Ensemble, Flanger, Phaser, or Haas Wide", live_accent, palette, scale);
+                                slot_changed |= ofv_raw_enum_combo::<ModMode>(ui, id_base.with("mm"), &mut p.mode, 152.0, tr_ctx(ui.ctx(), "MODE", "MODO"), tr_ctx(ui.ctx(), "Choose Chorus, Ensemble, Flanger, Phaser, or Haas Wide", "Elige Chorus, Ensemble, Flanger, Phaser o Haas Wide"), live_accent, palette, scale);
                             });
                             card_ui.add_space(8.0 * scale);
                             let kgap = ((inner_w - 3.0 * KNOB_SLOT_W * scale) / 2.0).max(4.0 * scale);
                             card_ui.horizontal(|ui| {
                                 ui.spacing_mut().item_spacing.x = kgap;
-                                slot_changed |= ofv_float_knob(ui, dither_surface, id_base.with("mr"), &mut p.rate, 0.05, 8.0, 0.75, "Rate", "LFO modulation speed in Hz", fmt_hz, live_accent, palette, scale);
-                                slot_changed |= ofv_float_knob(ui, dither_surface, id_base.with("md"), &mut p.depth, 0.0, 1.0, 0.52, "Depth", "Sweep range of the modulation effect", fmt_pct, live_accent, palette, scale);
-                                slot_changed |= ofv_float_knob(ui, dither_surface, id_base.with("mf"), &mut p.feedback, 0.0, 0.85, 0.28, "Fdbk", "Resonance feedback for jet flanging & deep phasing", fmt_pct, live_accent, palette, scale);
+                                slot_changed |= ofv_float_knob(ui, dither_surface, id_base.with("mr"), &mut p.rate, 0.05, 8.0, 0.75, tr_ctx(ui.ctx(), "Rate", "Veloc."), tr_ctx(ui.ctx(), "LFO modulation speed in Hz", "Velocidad de modulación LFO en Hz"), fmt_hz, live_accent, palette, scale);
+                                slot_changed |= ofv_float_knob(ui, dither_surface, id_base.with("md"), &mut p.depth, 0.0, 1.0, 0.52, tr_ctx(ui.ctx(), "Depth", "Prof."), tr_ctx(ui.ctx(), "Sweep range of the modulation effect", "Rango de barrido del efecto de modulación"), fmt_pct, live_accent, palette, scale);
+                                slot_changed |= ofv_float_knob(ui, dither_surface, id_base.with("mf"), &mut p.feedback, 0.0, 0.85, 0.28, "Fdbk", tr_ctx(ui.ctx(), "Resonance feedback for jet flanging & deep phasing", "Realimentación resonante para flanger y phaser profundos"), fmt_pct, live_accent, palette, scale);
                             });
                             card_ui.add_space(6.0 * scale);
                             let side_pad = ((inner_w - 2.0 * KNOB_SLOT_W * scale - 24.0 * scale) * 0.5).max(0.0);
                             card_ui.horizontal(|ui| {
                                 ui.add_space(side_pad);
                                 ui.spacing_mut().item_spacing.x = 24.0 * scale;
-                                slot_changed |= ofv_float_knob(ui, dither_surface, id_base.with("mt"), &mut p.tone, -1.0, 1.0, 0.08, "Tone", "Tilt EQ shaping the brightness of the modulated signal", fmt_spct, live_accent, palette, scale);
-                                slot_changed |= ofv_float_knob(ui, dither_surface, id_base.with("mw"), &mut p.width, 0.0, 2.0, 1.25, "Width", "Mid/side stereo spread multiplier", fmt_pct, live_accent, palette, scale);
+                                slot_changed |= ofv_float_knob(ui, dither_surface, id_base.with("mt"), &mut p.tone, -1.0, 1.0, 0.08, tr_ctx(ui.ctx(), "Tone", "Tono"), tr_ctx(ui.ctx(), "Tilt EQ shaping the brightness of the modulated signal", "EQ tilt para moldear el brillo de la señal modulada"), fmt_spct, live_accent, palette, scale);
+                                slot_changed |= ofv_float_knob(ui, dither_surface, id_base.with("mw"), &mut p.width, 0.0, 2.0, 1.25, tr_ctx(ui.ctx(), "Width", "Anchura"), tr_ctx(ui.ctx(), "Mid/side stereo spread multiplier", "Multiplicador de apertura estéreo mid/side"), fmt_pct, live_accent, palette, scale);
                             });
                             card_ui.add_space(8.0 * scale);
                         }
@@ -1322,19 +1306,19 @@ pub fn draw_fx_card_rack(
                             card_ui.add_space(8.0 * scale);
                             card_ui.horizontal(|ui| {
                                 ui.spacing_mut().item_spacing.x = 6.0 * scale;
-                                slot_changed |= ofv_raw_enum_combo::<ShaperRate>(ui, id_base.with("sr"), &mut p.rate, 76.0, "RATE", "Tempo-synced loop length for curves & 16-step sequencer", live_accent, palette, scale);
-                                slot_changed |= ofv_raw_enum_combo::<ShaperTarget>(ui, id_base.with("st"), &mut p.target, 128.0, "MODE", "Secondary modulation mode (Vol, Half-Time, Filter, Pan, Width, etc.)", live_accent, palette, scale);
-                                slot_changed |= ofv_raw_enum_combo::<FurnaceBand>(ui, id_base.with("sb"), &mut p.band, 90.0, "BAND", "Multiband target (Full, Highs, Mids, Lows)", live_accent, palette, scale);
+                                slot_changed |= ofv_raw_enum_combo::<ShaperRate>(ui, id_base.with("sr"), &mut p.rate, 76.0, tr_ctx(ui.ctx(), "RATE", "TIEMPO"), tr_ctx(ui.ctx(), "Tempo-synced loop length for curves & 16-step sequencer", "Duración del ciclo a tempo para curvas y secuenciador de 16 pasos"), live_accent, palette, scale);
+                                slot_changed |= ofv_raw_enum_combo::<ShaperTarget>(ui, id_base.with("st"), &mut p.target, 128.0, tr_ctx(ui.ctx(), "MODE", "MODO"), tr_ctx(ui.ctx(), "Secondary modulation mode (Vol, Half-Time, Filter, Pan, Width, etc.)", "Modo secundario de modulación (Vol, Half-Time, Filtro, Pan, etc.)"), live_accent, palette, scale);
+                                slot_changed |= ofv_raw_enum_combo::<FurnaceBand>(ui, id_base.with("sb"), &mut p.band, 90.0, tr_ctx(ui.ctx(), "BAND", "BANDA"), tr_ctx(ui.ctx(), "Multiband target (Full, Highs, Mids, Lows)", "Banda objetivo (Full, Agudos, Medios, Graves)"), live_accent, palette, scale);
                             });
                             card_ui.add_space(10.0 * scale);
                             let kgap = ((inner_w - 5.0 * KNOB_SLOT_W * scale) / 4.0).max(2.0 * scale);
                             card_ui.horizontal(|ui| {
                                 ui.spacing_mut().item_spacing.x = kgap;
-                                slot_changed |= ofv_float_knob(ui, dither_surface, id_base.with("std"), &mut p.time_depth, 0.0, 1.0, 0.85, "Time", "Amount of continuous time-warp curve", fmt_pct, live_accent, palette, scale);
-                                slot_changed |= ofv_float_knob(ui, dither_surface, id_base.with("svd"), &mut p.vol_depth, 0.0, 1.0, 0.0, "Vol", "Amount of simultaneous volume/gate curve", fmt_pct, live_accent, palette, scale);
-                                slot_changed |= ofv_float_knob(ui, dither_surface, id_base.with("ssm"), &mut p.smooth, 0.0, 1.0, 0.22, "Smooth", "Crossfade & curve smoothing across steps", fmt_pct, live_accent, palette, scale);
-                                slot_changed |= ofv_float_knob(ui, dither_surface, id_base.with("srtg"), &mut p.retrig_rate, 0.0, 1.0, 0.50, "Retrig", "Stutter repeat rate, scratch speed & crush decimation", fmt_pct, live_accent, palette, scale);
-                                slot_changed |= ofv_float_knob(ui, dither_surface, id_base.with("str"), &mut p.res_tone, 0.0, 1.0, 0.25, "Tone", "Filter resonance, tape curve & step crush grit", fmt_pct, live_accent, palette, scale);
+                                slot_changed |= ofv_float_knob(ui, dither_surface, id_base.with("std"), &mut p.time_depth, 0.0, 1.0, 0.85, tr_ctx(ui.ctx(), "Time", "Tiempo"), tr_ctx(ui.ctx(), "Amount of continuous time-warp curve", "Cantidad de modulación continua de tiempo"), fmt_pct, live_accent, palette, scale);
+                                slot_changed |= ofv_float_knob(ui, dither_surface, id_base.with("svd"), &mut p.vol_depth, 0.0, 1.0, 0.0, "Vol", tr_ctx(ui.ctx(), "Amount of simultaneous volume/gate curve", "Cantidad de curva simultánea de volumen/gate"), fmt_pct, live_accent, palette, scale);
+                                slot_changed |= ofv_float_knob(ui, dither_surface, id_base.with("ssm"), &mut p.smooth, 0.0, 1.0, 0.22, tr_ctx(ui.ctx(), "Smooth", "Suave"), tr_ctx(ui.ctx(), "Crossfade & curve smoothing across steps", "Suavizado y crossfade entre pasos"), fmt_pct, live_accent, palette, scale);
+                                slot_changed |= ofv_float_knob(ui, dither_surface, id_base.with("srtg"), &mut p.retrig_rate, 0.0, 1.0, 0.50, "Retrig", tr_ctx(ui.ctx(), "Stutter repeat rate, scratch speed & crush decimation", "Velocidad de stutter, scratch y reducción crush"), fmt_pct, live_accent, palette, scale);
+                                slot_changed |= ofv_float_knob(ui, dither_surface, id_base.with("str"), &mut p.res_tone, 0.0, 1.0, 0.25, tr_ctx(ui.ctx(), "Tone", "Tono"), tr_ctx(ui.ctx(), "Filter resonance, tape curve & step crush grit", "Resonancia de filtro, curva tape y aspereza crush"), fmt_pct, live_accent, palette, scale);
                             });
                             card_ui.add_space(12.0 * scale);
                         }
@@ -1344,26 +1328,26 @@ pub fn draw_fx_card_rack(
                             card_ui.add_space(6.0 * scale);
                             card_ui.horizontal(|ui| {
                                 ui.spacing_mut().item_spacing.x = 6.0 * scale;
-                                slot_changed |= ofv_raw_enum_combo::<ResonatorMode>(ui, id_base.with("rm"), &mut p.mode, 132.0, "MODE", "Comb Chord, Modal Bank, Disperser-only, or Hybrid Comb+Disperser", live_accent, palette, scale);
-                                slot_changed |= ofv_raw_enum_combo::<ResonatorChord>(ui, id_base.with("rc"), &mut p.chord, 108.0, "CHORD", "Tuning intervals for the 4 resonant voices (overridden by live MIDI)", live_accent, palette, scale);
+                                slot_changed |= ofv_raw_enum_combo::<ResonatorMode>(ui, id_base.with("rm"), &mut p.mode, 132.0, tr_ctx(ui.ctx(), "MODE", "MODO"), tr_ctx(ui.ctx(), "Comb Chord, Modal Bank, Disperser-only, or Hybrid Comb+Disperser", "Acorde Comb, Banco Modal, solo Dispersor o Híbrido Comb+Dispersor"), live_accent, palette, scale);
+                                slot_changed |= ofv_raw_enum_combo::<ResonatorChord>(ui, id_base.with("rc"), &mut p.chord, 108.0, tr_ctx(ui.ctx(), "CHORD", "ACORDE"), tr_ctx(ui.ctx(), "Tuning intervals for the 4 resonant voices (overridden by live MIDI)", "Intervalos de las 4 voces resonantes (prioriza MIDI en vivo)"), live_accent, palette, scale);
                             });
                             card_ui.add_space(8.0 * scale);
                             let kgap = ((inner_w - 4.0 * KNOB_SLOT_W * scale) / 3.0).max(2.0 * scale);
                             card_ui.horizontal(|ui| {
                                 ui.spacing_mut().item_spacing.x = kgap;
-                                slot_changed |= ofv_float_knob(ui, dither_surface, id_base.with("rnt"), &mut p.note, 24.0, 84.0, 48.0, "Note", "Root pitch note for chord resonator", fmt_note, live_accent, palette, scale);
-                                slot_changed |= ofv_float_knob(ui, dither_surface, id_base.with("rdc"), &mut p.decay, 0.05, 0.96, 0.72, "Decay", "Resonator ring-out length / Q", fmt_pct, live_accent, palette, scale);
-                                slot_changed |= ofv_float_knob(ui, dither_surface, id_base.with("rdm"), &mut p.damp, 0.0, 0.95, 0.32, "Damp", "High-frequency damping inside comb feedback", fmt_pct, live_accent, palette, scale);
-                                slot_changed |= ofv_float_knob(ui, dither_surface, id_base.with("rsp"), &mut p.spread, 0.0, 1.0, 0.65, "Spread", "Stereo panning spread across resonator voices", fmt_pct, live_accent, palette, scale);
+                                slot_changed |= ofv_float_knob(ui, dither_surface, id_base.with("rnt"), &mut p.note, 24.0, 84.0, 48.0, tr_ctx(ui.ctx(), "Note", "Nota"), tr_ctx(ui.ctx(), "Root pitch note for chord resonator", "Nota raíz del acorde resonador"), fmt_note, live_accent, palette, scale);
+                                slot_changed |= ofv_float_knob(ui, dither_surface, id_base.with("rdc"), &mut p.decay, 0.05, 0.96, 0.72, tr_ctx(ui.ctx(), "Decay", "Cola"), tr_ctx(ui.ctx(), "Resonator ring-out length / Q", "Duración de resonancia / Q"), fmt_pct, live_accent, palette, scale);
+                                slot_changed |= ofv_float_knob(ui, dither_surface, id_base.with("rdm"), &mut p.damp, 0.0, 0.95, 0.32, "Damp", tr_ctx(ui.ctx(), "High-frequency damping inside comb feedback", "Amortiguación de agudos dentro del comb"), fmt_pct, live_accent, palette, scale);
+                                slot_changed |= ofv_float_knob(ui, dither_surface, id_base.with("rsp"), &mut p.spread, 0.0, 1.0, 0.65, tr_ctx(ui.ctx(), "Spread", "Amplitud"), tr_ctx(ui.ctx(), "Stereo panning spread across resonator voices", "Apertura estéreo de las voces resonadoras"), fmt_pct, live_accent, palette, scale);
                             });
                             card_ui.add_space(6.0 * scale);
                             let side = ((inner_w - 3.0 * KNOB_SLOT_W * scale - 2.0 * 14.0 * scale) * 0.5).max(0.0);
                             card_ui.horizontal(|ui| {
                                 ui.add_space(side);
                                 ui.spacing_mut().item_spacing.x = 14.0 * scale;
-                                slot_changed |= ofv_float_knob(ui, dither_surface, id_base.with("rdf"), &mut p.disp_freq, 40.0, 8000.0, 320.0, "D.Freq", "Center frequency of the 32-stage all-pass phase disperser", fmt_hz_int, live_accent, palette, scale);
-                                slot_changed |= ofv_float_knob(ui, dither_surface, id_base.with("rda"), &mut p.disp_amt, 0.0, 1.0, 0.55, "Disp", "Number of cascaded all-pass dispersion stages (0–32)", fmt_pct, live_accent, palette, scale);
-                                slot_changed |= ofv_float_knob(ui, dither_surface, id_base.with("rdp"), &mut p.disp_pinch, 0.0, 1.0, 0.45, "Pinch", "All-pass Q sharpness concentrating group delay at D.Freq", fmt_pct, live_accent, palette, scale);
+                                slot_changed |= ofv_float_knob(ui, dither_surface, id_base.with("rdf"), &mut p.disp_freq, 40.0, 8000.0, 320.0, "D.Freq", tr_ctx(ui.ctx(), "Center frequency of the 32-stage all-pass phase disperser", "Frecuencia central del dispersor de fase de 32 etapas"), fmt_hz_int, live_accent, palette, scale);
+                                slot_changed |= ofv_float_knob(ui, dither_surface, id_base.with("rda"), &mut p.disp_amt, 0.0, 1.0, 0.55, "Disp", tr_ctx(ui.ctx(), "Number of cascaded all-pass dispersion stages (0–32)", "Cantidad de etapas all-pass en cascada (0–32)"), fmt_pct, live_accent, palette, scale);
+                                slot_changed |= ofv_float_knob(ui, dither_surface, id_base.with("rdp"), &mut p.disp_pinch, 0.0, 1.0, 0.45, "Pinch", tr_ctx(ui.ctx(), "All-pass Q sharpness concentrating group delay at D.Freq", "Estrechamiento Q que concentra el retardo de fase en D.Freq"), fmt_pct, live_accent, palette, scale);
                             });
                             card_ui.add_space(10.0 * scale);
                         }
@@ -1373,82 +1357,172 @@ pub fn draw_fx_card_rack(
                             card_ui.add_space(6.0 * scale);
                             card_ui.horizontal(|ui| {
                                 ui.spacing_mut().item_spacing.x = 6.0 * scale;
-                                slot_changed |= ofv_raw_enum_combo::<MorphFilterType>(ui, id_base.with("mft"), &mut p.mode, 134.0, "MODE", "Select LP-BP-HP, Notch, Vocal Formant, Comb, or Dual Peak", live_accent, palette, scale);
-                                slot_changed |= ofv_raw_enum_combo::<SyncDiv>(ui, id_base.with("mfl"), &mut p.lfo_rate, 94.0, "LFO", "BPM-synced sine LFO rate modulating cutoff", live_accent, palette, scale);
+                                slot_changed |= ofv_raw_enum_combo::<MorphFilterType>(ui, id_base.with("mft"), &mut p.mode, 134.0, tr_ctx(ui.ctx(), "MODE", "MODO"), tr_ctx(ui.ctx(), "Select LP-BP-HP, Notch, Vocal Formant, Comb, or Dual Peak", "Elige LP-BP-HP, Notch, Formante Vocal, Comb o Doble Pico"), live_accent, palette, scale);
+                                slot_changed |= ofv_raw_enum_combo::<SyncDiv>(ui, id_base.with("mfl"), &mut p.lfo_rate, 94.0, "LFO", tr_ctx(ui.ctx(), "BPM-synced sine LFO rate modulating cutoff", "Velocidad LFO senoidal sincronizada al BPM"), live_accent, palette, scale);
                             });
                             card_ui.add_space(8.0 * scale);
                             let kgap = ((inner_w - 4.0 * KNOB_SLOT_W * scale) / 3.0).max(2.0 * scale);
                             card_ui.horizontal(|ui| {
                                 ui.spacing_mut().item_spacing.x = kgap;
-                                slot_changed |= ofv_float_knob(ui, dither_surface, id_base.with("mfc"), &mut p.cutoff, 40.0, 18000.0, 1200.0, "Cutoff", "Base filter cutoff frequency in Hz", fmt_hz_int, live_accent, palette, scale);
-                                slot_changed |= ofv_float_knob(ui, dither_surface, id_base.with("mfm"), &mut p.morph, 0.0, 1.0, 0.35, "Morph", "Continuously morph between filter shapes or vowel formants", fmt_pct, live_accent, palette, scale);
-                                slot_changed |= ofv_float_knob(ui, dither_surface, id_base.with("mfr"), &mut p.resonance, 0.0, 0.93, 0.42, "Reso", "Filter resonance peak intensity", fmt_pct, live_accent, palette, scale);
-                                slot_changed |= ofv_float_knob(ui, dither_surface, id_base.with("mfd"), &mut p.drive, 0.0, 1.0, 0.22, "Drive", "Warm pre-filter analog saturation", fmt_pct, live_accent, palette, scale);
+                                slot_changed |= ofv_float_knob(ui, dither_surface, id_base.with("mfc"), &mut p.cutoff, 40.0, 18000.0, 1200.0, tr_ctx(ui.ctx(), "Cutoff", "Corte"), tr_ctx(ui.ctx(), "Base filter cutoff frequency in Hz", "Frecuencia base de corte del filtro en Hz"), fmt_hz_int, live_accent, palette, scale);
+                                slot_changed |= ofv_float_knob(ui, dither_surface, id_base.with("mfm"), &mut p.morph, 0.0, 1.0, 0.35, "Morph", tr_ctx(ui.ctx(), "Continuously morph between filter shapes or vowel formants", "Transición continua entre formas de filtro o vocales"), fmt_pct, live_accent, palette, scale);
+                                slot_changed |= ofv_float_knob(ui, dither_surface, id_base.with("mfr"), &mut p.resonance, 0.0, 0.93, 0.42, "Reso", tr_ctx(ui.ctx(), "Filter resonance peak intensity", "Intensidad del pico de resonancia"), fmt_pct, live_accent, palette, scale);
+                                slot_changed |= ofv_float_knob(ui, dither_surface, id_base.with("mfd"), &mut p.drive, 0.0, 1.0, 0.22, "Drive", tr_ctx(ui.ctx(), "Warm pre-filter analog saturation", "Saturación analógica cálida previa al filtro"), fmt_pct, live_accent, palette, scale);
                             });
                             card_ui.add_space(6.0 * scale);
                             let side = ((inner_w - 2.0 * KNOB_SLOT_W * scale - 24.0 * scale) * 0.5).max(0.0);
                             card_ui.horizontal(|ui| {
                                 ui.add_space(side);
                                 ui.spacing_mut().item_spacing.x = 24.0 * scale;
-                                slot_changed |= ofv_float_knob(ui, dither_surface, id_base.with("mfe"), &mut p.env_amt, -1.0, 1.0, 0.35, "Env", "Envelope follower modulation depth (-/+)", fmt_spct, live_accent, palette, scale);
-                                slot_changed |= ofv_float_knob(ui, dither_surface, id_base.with("mfld"), &mut p.lfo_depth, 0.0, 1.0, 0.25, "LFO", "Synced LFO cutoff sweep depth", fmt_pct, live_accent, palette, scale);
+                                slot_changed |= ofv_float_knob(ui, dither_surface, id_base.with("mfe"), &mut p.env_amt, -1.0, 1.0, 0.35, "Env", tr_ctx(ui.ctx(), "Envelope follower modulation depth (-/+)", "Profundidad de modulación por seguidor de envolvente (-/+)"), fmt_spct, live_accent, palette, scale);
+                                slot_changed |= ofv_float_knob(ui, dither_surface, id_base.with("mfld"), &mut p.lfo_depth, 0.0, 1.0, 0.25, "LFO", tr_ctx(ui.ctx(), "Synced LFO cutoff sweep depth", "Profundidad del barrido LFO sincronizado"), fmt_pct, live_accent, palette, scale);
                             });
                             card_ui.add_space(10.0 * scale);
                         }
                         FxSlotParams::Vocoder(p) => {
-                            if draw_vocoder_visual(&mut card_ui, id_base.with("voc_vis"), p, telemetry, vis_mix, live_accent, palette, egui::vec2(inner_w, 64.0 * scale), scale) {
+                            if draw_vocoder_visual(&mut card_ui, id_base.with("voc_vis"), p, telemetry, vis_mix, live_accent, palette, egui::vec2(inner_w, 50.0 * scale), scale) {
                                 slot_changed = true;
                             }
-                            card_ui.add_space(6.0 * scale);
+                            card_ui.add_space(3.0 * scale);
+                            // Compact MOD / Swap / CAR bus selector row with live signal LEDs
+                            let main_on = telemetry.main_in_active.load(Ordering::Relaxed);
+                            let aux_mask = telemetry.aux_active_mask.load(Ordering::Relaxed);
+                            let midi_on = telemetry.midi_active_voices.load(Ordering::Relaxed) > 0;
+                            let mod_lit = match p.mod_src {
+                                VocoderModSrc::Main => main_on,
+                                VocoderModSrc::Aux1 => (aux_mask & 1) != 0,
+                                VocoderModSrc::Aux2 => (aux_mask & 2) != 0,
+                                VocoderModSrc::Aux3 => (aux_mask & 4) != 0,
+                                VocoderModSrc::Aux4 => (aux_mask & 8) != 0,
+                            };
+                            let car_lit = match p.car_src {
+                                VocoderCarSrc::Internal => p.ext_carrier && (midi_on || (aux_mask & 1) != 0),
+                                VocoderCarSrc::Main => main_on,
+                                VocoderCarSrc::Aux1 => (aux_mask & 1) != 0,
+                                VocoderCarSrc::Aux2 => (aux_mask & 2) != 0,
+                                VocoderCarSrc::Aux3 => (aux_mask & 4) != 0,
+                                VocoderCarSrc::Aux4 => (aux_mask & 8) != 0,
+                            };
+                            card_ui.horizontal(|ui| {
+                                ui.set_height(18.0 * scale);
+                                ui.spacing_mut().item_spacing.x = 4.0 * scale;
+                                let (mled_r, _) = ui.allocate_exact_size(egui::vec2(7.0 * scale, 14.0 * scale), Sense::hover());
+                                let mod_lt = ui.ctx().animate_bool_with_time(id_base.with("vml"), mod_lit, anim_time(ui.ctx(), 0.12));
+                                if mod_lt > 0.08 {
+                                    paint_square_radial_dither(ui.painter(), mled_r.center(), 5.5 * scale, accent_color([92.0, 224.0, 146.0], (mod_lt * 130.0) as u8), scale);
+                                }
+                                ui.painter().circle_filled(mled_r.center(), 2.6 * scale, lerp_color(palette.border_strong, Color32::from_rgb(92, 224, 146), mod_lt));
+                                ui.label(egui::RichText::new("MOD").font(font_micro(scale * 0.80)).color(palette.text_muted));
+                                slot_changed |= ofv_raw_enum_combo::<VocoderModSrc>(ui, id_base.with("vms"), &mut p.mod_src, 68.0, "MOD", tr_ctx(ui.ctx(), "Choose Modulator input bus (voice/drums that sculpt the sound)", "Elige el bus Modulador (voz/batería que moldea el sonido)"), live_accent, palette, scale);
+
+                                // Swap MOD <-> CAR button
+                                let (sw_r, sw_resp) = ui.allocate_exact_size(egui::vec2(22.0 * scale, 16.0 * scale), Sense::click());
+                                if sw_resp.hovered() {
+                                    ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                                    set_hover_hint(
+                                        ui.ctx(),
+                                        tr_ctx(ui.ctx(), "SWAP MOD / CAR", "INTERCAMBIAR MOD / CAR"),
+                                        tr_ctx(ui.ctx(), "Swap which connected input modulates and which gets modulated", "Intercambia qué entrada modula y cuál es modulada"),
+                                    );
+                                }
+                                let sw_h = ui.ctx().animate_bool_with_time(id_base.with("vsw_h"), sw_resp.hovered(), anim_time(ui.ctx(), 0.12));
+                                let sw_p = ui.ctx().animate_bool_with_time(id_base.with("vsw_p"), sw_resp.is_pointer_button_down_on(), anim_time(ui.ctx(), 0.06));
+                                ui.painter().rect_filled(sw_r.translate(egui::vec2(0.0, sw_p * 0.8 * scale)), 2.0 * scale, lerp_color(palette.well_fill, accent_color(live_accent, 210), sw_h));
+                                ui.painter().text(sw_r.center(), egui::Align2::CENTER_CENTER, "⇄", font_control(scale * 0.88), lerp_color(palette.text_secondary, Color32::WHITE, sw_h));
+                                if sw_resp.clicked() {
+                                    let prev_mod = p.mod_src;
+                                    let prev_car = p.car_src;
+                                    match prev_car {
+                                        VocoderCarSrc::Internal => {
+                                            p.mod_src = VocoderModSrc::Aux1;
+                                            p.car_src = match prev_mod {
+                                                VocoderModSrc::Main => VocoderCarSrc::Main,
+                                                VocoderModSrc::Aux1 => VocoderCarSrc::Aux1,
+                                                VocoderModSrc::Aux2 => VocoderCarSrc::Aux2,
+                                                VocoderModSrc::Aux3 => VocoderCarSrc::Aux3,
+                                                VocoderModSrc::Aux4 => VocoderCarSrc::Aux4,
+                                            };
+                                        }
+                                        VocoderCarSrc::Main | VocoderCarSrc::Aux1 | VocoderCarSrc::Aux2 | VocoderCarSrc::Aux3 | VocoderCarSrc::Aux4 => {
+                                            p.mod_src = match prev_car {
+                                                VocoderCarSrc::Main => VocoderModSrc::Main,
+                                                VocoderCarSrc::Aux1 => VocoderModSrc::Aux1,
+                                                VocoderCarSrc::Aux2 => VocoderModSrc::Aux2,
+                                                VocoderCarSrc::Aux3 => VocoderModSrc::Aux3,
+                                                VocoderCarSrc::Aux4 => VocoderModSrc::Aux4,
+                                                VocoderCarSrc::Internal => VocoderModSrc::Main,
+                                            };
+                                            p.car_src = match prev_mod {
+                                                VocoderModSrc::Main => VocoderCarSrc::Main,
+                                                VocoderModSrc::Aux1 => VocoderCarSrc::Aux1,
+                                                VocoderModSrc::Aux2 => VocoderCarSrc::Aux2,
+                                                VocoderModSrc::Aux3 => VocoderCarSrc::Aux3,
+                                                VocoderModSrc::Aux4 => VocoderCarSrc::Aux4,
+                                            };
+                                        }
+                                    }
+                                    slot_changed = true;
+                                }
+
+                                let (cled_r, _) = ui.allocate_exact_size(egui::vec2(7.0 * scale, 14.0 * scale), Sense::hover());
+                                let car_lt = ui.ctx().animate_bool_with_time(id_base.with("vcl"), car_lit, anim_time(ui.ctx(), 0.12));
+                                if car_lt > 0.08 {
+                                    paint_square_radial_dither(ui.painter(), cled_r.center(), 5.5 * scale, accent_color(live_accent, (car_lt * 135.0) as u8), scale);
+                                }
+                                ui.painter().circle_filled(cled_r.center(), 2.6 * scale, lerp_color(palette.border_strong, accent_color(live_accent, 255), car_lt));
+                                ui.label(egui::RichText::new("CAR").font(font_micro(scale * 0.80)).color(palette.text_muted));
+                                slot_changed |= ofv_raw_enum_combo::<VocoderCarSrc>(ui, id_base.with("vcs"), &mut p.car_src, 78.0, "CAR", tr_ctx(ui.ctx(), "Choose Carrier synth/audio bus that gets sculpted by MOD", "Elige el synth/bus Portador que será moldeado por MOD"), live_accent, palette, scale);
+                            });
+                            card_ui.add_space(3.0 * scale);
                             card_ui.horizontal(|ui| {
                                 ui.spacing_mut().item_spacing.x = 6.0 * scale;
-                                slot_changed |= ofv_raw_enum_combo::<VocoderCarrier>(ui, id_base.with("vc"), &mut p.carrier, 124.0, "MODE", "Spectral (self-colorizer), Whisper (airy noise), or Self-Robot — combine with SC/MD toggle for external synth or MIDI!", live_accent, palette, scale);
-                                slot_changed |= ofv_raw_enum_combo::<VocoderOrder>(ui, id_base.with("vo"), &mut p.order, 82.0, "ORDER", "Filterbank slope steepness (1x Soft, 2x Crisp, 3x Sharp)", live_accent, palette, scale);
-                                slot_changed |= ofv_raw_enum_combo::<VocoderDist>(ui, id_base.with("vd"), &mut p.dist, 64.0, "DIST", "Frequency band distribution (Log, Vocal/Mel, or Linear metallic)", live_accent, palette, scale);
+                                slot_changed |= ofv_raw_enum_combo::<VocoderCarrier>(ui, id_base.with("vc"), &mut p.carrier, 124.0, tr_ctx(ui.ctx(), "MODE", "MODO"), tr_ctx(ui.ctx(), "Spectral (colorizer), Whisper (noise), or Self-Robot — pair with CAR or MIDI in ANY mode", "Spectral (colorizador), Whisper (aire) o Self-Robot — combínalo con CAR o MIDI en CUALQUIER modo"), live_accent, palette, scale);
+                                slot_changed |= ofv_raw_enum_combo::<VocoderOrder>(ui, id_base.with("vo"), &mut p.order, 82.0, tr_ctx(ui.ctx(), "ORDER", "ORDEN"), tr_ctx(ui.ctx(), "Filterbank slope steepness (1x Soft, 2x Crisp, 3x Sharp)", "Pendiente del banco de filtros (1x Suave, 2x Nítido, 3x Filoso)"), live_accent, palette, scale);
+                                slot_changed |= ofv_raw_enum_combo::<VocoderDist>(ui, id_base.with("vd"), &mut p.dist, 64.0, tr_ctx(ui.ctx(), "DIST", "DIST"), tr_ctx(ui.ctx(), "Frequency band distribution (Log, Vocal/Mel, or Linear metallic)", "Distribución de bandas (Log, Vocal/Mel o Lineal metálico)"), live_accent, palette, scale);
                             });
-                            card_ui.add_space(6.0 * scale);
+                            card_ui.add_space(4.0 * scale);
                             let kgap = ((inner_w - 4.0 * KNOB_SLOT_W * scale) / 3.0).max(2.0 * scale);
                             card_ui.horizontal(|ui| {
                                 ui.spacing_mut().item_spacing.x = kgap;
-                                slot_changed |= ofv_float_knob(ui, dither_surface, id_base.with("vb"), &mut p.bands, 8.0, 40.0, 32.0, "Bands", "Active parallel analysis/synthesis bands (8–40)", fmt_int, live_accent, palette, scale);
-                                slot_changed |= ofv_float_knob(ui, dither_surface, id_base.with("vbw"), &mut p.bandwidth, 0.15, 1.0, 0.50, "Width", "Band filter width / resonance sharpness", fmt_pct, live_accent, palette, scale);
-                                slot_changed |= ofv_float_knob(ui, dither_surface, id_base.with("vf"), &mut p.formant, -12.0, 12.0, 0.0, "Formant", "Shift synthesis band frequencies up/down in semitones", fmt_st, live_accent, palette, scale);
-                                slot_changed |= ofv_float_knob(ui, dither_surface, id_base.with("vh"), &mut p.hold, 0.0, 1.0, 0.15, "Hold", "Keep each frequency band open after peaks before releasing", fmt_pct, live_accent, palette, scale);
+                                slot_changed |= ofv_float_knob(ui, dither_surface, id_base.with("vb"), &mut p.bands, 8.0, 40.0, 32.0, tr_ctx(ui.ctx(), "Bands", "Bandas"), tr_ctx(ui.ctx(), "Active parallel analysis/synthesis bands (8–40)", "Bandas paralelas activas de análisis y síntesis (8–40)"), fmt_int, live_accent, palette, scale);
+                                slot_changed |= ofv_float_knob(ui, dither_surface, id_base.with("vbw"), &mut p.bandwidth, 0.15, 1.0, 0.50, tr_ctx(ui.ctx(), "Width", "Anchura"), tr_ctx(ui.ctx(), "Band filter width / resonance sharpness", "Ancho de filtro y resonancia por banda"), fmt_pct, live_accent, palette, scale);
+                                slot_changed |= ofv_float_knob(ui, dither_surface, id_base.with("vf"), &mut p.formant, -12.0, 12.0, 0.0, tr_ctx(ui.ctx(), "Formant", "Formante"), tr_ctx(ui.ctx(), "Shift synthesis band frequencies up/down in semitones", "Desplaza frecuencias de síntesis en semitonos"), fmt_st, live_accent, palette, scale);
+                                slot_changed |= ofv_float_knob(ui, dither_surface, id_base.with("vh"), &mut p.hold, 0.0, 1.0, 0.15, "Hold", tr_ctx(ui.ctx(), "Keep each frequency band open after peaks before releasing", "Sostiene cada banda tras un pico antes de caer"), fmt_pct, live_accent, palette, scale);
                             });
-                            card_ui.add_space(4.0 * scale);
+                            card_ui.add_space(3.0 * scale);
                             card_ui.horizontal(|ui| {
                                 ui.spacing_mut().item_spacing.x = kgap;
-                                slot_changed |= ofv_float_knob(ui, dither_surface, id_base.with("vrl"), &mut p.release, 0.0, 1.0, 0.26, "Rel", "Envelope follower release time per band", fmt_pct, live_accent, palette, scale);
-                                slot_changed |= ofv_float_knob(ui, dither_surface, id_base.with("vuv"), &mut p.unvoiced, 0.0, 1.0, 0.38, "Unv", "High-frequency unvoiced sibilance pass-through", fmt_pct, live_accent, palette, scale);
-                                slot_changed |= ofv_float_knob(ui, dither_surface, id_base.with("vun"), &mut p.unison, 0.0, 1.0, 0.35, "Unison", "Stereo carrier unison shimmer & harmonic sheen", fmt_pct, live_accent, palette, scale);
-                                slot_changed |= ofv_float_knob(ui, dither_surface, id_base.with("vst"), &mut p.stereo_width, 0.0, 1.0, 0.72, "Stereo", "Alternating L/R panning spread across frequency bands", fmt_pct, live_accent, palette, scale);
+                                slot_changed |= ofv_float_knob(ui, dither_surface, id_base.with("vrl"), &mut p.release, 0.0, 1.0, 0.26, "Rel", tr_ctx(ui.ctx(), "Envelope follower release time per band", "Tiempo de caída del seguidor de envolvente por banda"), fmt_pct, live_accent, palette, scale);
+                                slot_changed |= ofv_float_knob(ui, dither_surface, id_base.with("vuv"), &mut p.unvoiced, 0.0, 1.0, 0.38, tr_ctx(ui.ctx(), "Unv", "Sibil."), tr_ctx(ui.ctx(), "High-frequency unvoiced sibilance pass-through", "Paso de sibilancia aguda (consonantes sin tono)"), fmt_pct, live_accent, palette, scale);
+                                slot_changed |= ofv_float_knob(ui, dither_surface, id_base.with("vun"), &mut p.unison, 0.0, 1.0, 0.35, "Unison", tr_ctx(ui.ctx(), "Stereo carrier unison shimmer & harmonic sheen", "Unísono estéreo y brillo armónico del portador"), fmt_pct, live_accent, palette, scale);
+                                slot_changed |= ofv_float_knob(ui, dither_surface, id_base.with("vst"), &mut p.stereo_width, 0.0, 1.0, 0.72, "Stereo", tr_ctx(ui.ctx(), "Alternating L/R panning spread across frequency bands", "Panorama alternado L/R entre bandas de frecuencia"), fmt_pct, live_accent, palette, scale);
                             });
-                            card_ui.add_space(4.0 * scale);
+                            card_ui.add_space(2.0 * scale);
                         }
                         FxSlotParams::Dynamics(p) => {
                             draw_dynamics_visual(&mut card_ui, telemetry, vis_mix, live_accent, palette, egui::vec2(inner_w, 54.0 * scale), scale);
                             card_ui.add_space(6.0 * scale);
                             card_ui.horizontal(|ui| {
                                 ui.spacing_mut().item_spacing.x = 6.0 * scale;
-                                ui.label(egui::RichText::new("MODE").font(font_micro(scale)).color(palette.text_muted));
-                                slot_changed |= ofv_raw_enum_combo::<DynamicsMode>(ui, id_base.with("dym"), &mut p.mode, 168.0, "MODE", "Over-Top (dual up/down), Clean 3B, Transient shaper, or Glue bus", live_accent, palette, scale);
+                                ui.label(egui::RichText::new(tr_ctx(ui.ctx(), "MODE", "MODO")).font(font_micro(scale)).color(palette.text_muted));
+                                slot_changed |= ofv_raw_enum_combo::<DynamicsMode>(ui, id_base.with("dym"), &mut p.mode, 168.0, tr_ctx(ui.ctx(), "MODE", "MODO"), tr_ctx(ui.ctx(), "Over-Top (dual up/down), Clean 3B, Transient shaper, or Glue bus", "Over-Top (doble arriba/abajo), Clean 3B, Transitorios o Glue"), live_accent, palette, scale);
                             });
                             card_ui.add_space(8.0 * scale);
                             let kgap = ((inner_w - 4.0 * KNOB_SLOT_W * scale) / 3.0).max(2.0 * scale);
                             card_ui.horizontal(|ui| {
                                 ui.spacing_mut().item_spacing.x = kgap;
-                                slot_changed |= ofv_float_knob(ui, dither_surface, id_base.with("dyd"), &mut p.depth, 0.0, 1.0, 0.75, "Depth", "Global blend of 3-band dynamics engine", fmt_pct, live_accent, palette, scale);
-                                slot_changed |= ofv_float_knob(ui, dither_surface, id_base.with("dyt"), &mut p.time, 0.0, 1.0, 0.45, "Time", "Global attack/release ballistics scaling", fmt_pct, live_accent, palette, scale);
-                                slot_changed |= ofv_float_knob(ui, dither_surface, id_base.with("dyu"), &mut p.upward, 0.0, 1.0, 0.75, "Upward", "Gated upward lift bringing quiet micro-detail forward", fmt_pct, live_accent, palette, scale);
-                                slot_changed |= ofv_float_knob(ui, dither_surface, id_base.with("dydn"), &mut p.downward, 0.0, 1.0, 0.75, "Down", "Downward peak control above band threshold", fmt_pct, live_accent, palette, scale);
+                                slot_changed |= ofv_float_knob(ui, dither_surface, id_base.with("dyd"), &mut p.depth, 0.0, 1.0, 0.75, tr_ctx(ui.ctx(), "Depth", "Prof."), tr_ctx(ui.ctx(), "Global blend of 3-band dynamics engine", "Mezcla global del motor de dinámica de 3 bandas"), fmt_pct, live_accent, palette, scale);
+                                slot_changed |= ofv_float_knob(ui, dither_surface, id_base.with("dyt"), &mut p.time, 0.0, 1.0, 0.45, tr_ctx(ui.ctx(), "Time", "Tiempo"), tr_ctx(ui.ctx(), "Global attack/release ballistics scaling", "Escala global de ataque y liberación"), fmt_pct, live_accent, palette, scale);
+                                slot_changed |= ofv_float_knob(ui, dither_surface, id_base.with("dyu"), &mut p.upward, 0.0, 1.0, 0.75, tr_ctx(ui.ctx(), "Upward", "Subida"), tr_ctx(ui.ctx(), "Gated upward lift bringing quiet micro-detail forward", "Elevación ascendente con puerta para destacar micro-detalles"), fmt_pct, live_accent, palette, scale);
+                                slot_changed |= ofv_float_knob(ui, dither_surface, id_base.with("dydn"), &mut p.downward, 0.0, 1.0, 0.75, tr_ctx(ui.ctx(), "Down", "Bajada"), tr_ctx(ui.ctx(), "Downward peak control above band threshold", "Control descendente de picos sobre el umbral"), fmt_pct, live_accent, palette, scale);
                             });
                             card_ui.add_space(6.0 * scale);
                             card_ui.horizontal(|ui| {
                                 ui.spacing_mut().item_spacing.x = kgap;
-                                slot_changed |= ofv_float_knob(ui, dither_surface, id_base.with("dylg"), &mut p.low_gain, -12.0, 12.0, 1.5, "Low", "Low band (< 88.3 Hz) makeup gain in dB", fmt_db, live_accent, palette, scale);
-                                slot_changed |= ofv_float_knob(ui, dither_surface, id_base.with("dymg"), &mut p.mid_gain, -12.0, 12.0, 0.0, "Mid", "Mid band (88.3–2.5 kHz) makeup gain in dB", fmt_db, live_accent, palette, scale);
-                                slot_changed |= ofv_float_knob(ui, dither_surface, id_base.with("dyhg"), &mut p.high_gain, -12.0, 12.0, 2.5, "High", "High band (> 2.5 kHz) air makeup gain in dB", fmt_db, live_accent, palette, scale);
-                                slot_changed |= ofv_float_knob(ui, dither_surface, id_base.with("dypn"), &mut p.punch, -1.0, 1.0, 0.0, "Punch", "Per-band transient attack boost (+) or softening (-)", fmt_spct, live_accent, palette, scale);
+                                slot_changed |= ofv_float_knob(ui, dither_surface, id_base.with("dylg"), &mut p.low_gain, -12.0, 12.0, 1.5, tr_ctx(ui.ctx(), "Low", "Graves"), tr_ctx(ui.ctx(), "Low band (< 88.3 Hz) makeup gain in dB", "Ganancia de banda grave (< 88.3 Hz) en dB"), fmt_db, live_accent, palette, scale);
+                                slot_changed |= ofv_float_knob(ui, dither_surface, id_base.with("dymg"), &mut p.mid_gain, -12.0, 12.0, 0.0, tr_ctx(ui.ctx(), "Mid", "Medios"), tr_ctx(ui.ctx(), "Mid band (88.3–2.5 kHz) makeup gain in dB", "Ganancia de banda media (88.3–2.5 kHz) en dB"), fmt_db, live_accent, palette, scale);
+                                slot_changed |= ofv_float_knob(ui, dither_surface, id_base.with("dyhg"), &mut p.high_gain, -12.0, 12.0, 2.5, tr_ctx(ui.ctx(), "High", "Agudos"), tr_ctx(ui.ctx(), "High band (> 2.5 kHz) air makeup gain in dB", "Ganancia de banda aguda (> 2.5 kHz) en dB"), fmt_db, live_accent, palette, scale);
+                                slot_changed |= ofv_float_knob(ui, dither_surface, id_base.with("dypn"), &mut p.punch, -1.0, 1.0, 0.0, "Punch", tr_ctx(ui.ctx(), "Per-band transient attack boost (+) or softening (-)", "Realce (+) o suavizado (-) de transitorios por banda"), fmt_spct, live_accent, palette, scale);
                             });
                             card_ui.add_space(10.0 * scale);
                         }
@@ -1460,25 +1534,25 @@ pub fn draw_fx_card_rack(
                             card_ui.add_space(6.0 * scale);
                             card_ui.horizontal(|ui| {
                                 ui.spacing_mut().item_spacing.x = 6.0 * scale;
-                                ui.label(egui::RichText::new("MODE").font(font_micro(scale)).color(palette.text_muted));
-                                slot_changed |= ofv_raw_enum_combo::<PitchFreqMode>(ui, id_base.with("pfm"), &mut p.mode, 178.0, "MODE", "Transpose, Hard Tune, Robot (MIDI), Freq Shift (SSB), Ring Mod, or Hybrid", live_accent, palette, scale);
+                                ui.label(egui::RichText::new(tr_ctx(ui.ctx(), "MODE", "MODO")).font(font_micro(scale)).color(palette.text_muted));
+                                slot_changed |= ofv_raw_enum_combo::<PitchFreqMode>(ui, id_base.with("pfm"), &mut p.mode, 178.0, tr_ctx(ui.ctx(), "MODE", "MODO"), tr_ctx(ui.ctx(), "Transpose, Hard Tune, Robot (MIDI), Freq Shift (SSB), Ring Mod, or Hybrid", "Transpose, Hard Tune, Robot (MIDI), Freq Shift (SSB), Ring Mod o Híbrido"), live_accent, palette, scale);
                             });
                             card_ui.add_space(8.0 * scale);
                             let kgap = ((inner_w - 4.0 * KNOB_SLOT_W * scale) / 3.0).max(2.0 * scale);
                             card_ui.horizontal(|ui| {
                                 ui.spacing_mut().item_spacing.x = kgap;
-                                slot_changed |= ofv_float_knob(ui, dither_surface, id_base.with("pfp"), &mut p.pitch_st, -12.0, 12.0, 0.0, "Pitch", "Pitch transposition in semitones (±12 st)", fmt_st, live_accent, palette, scale);
-                                slot_changed |= ofv_float_knob(ui, dither_surface, id_base.with("pff"), &mut p.formant_st, -12.0, 12.0, 0.0, "Formant", "Independent vocal tract formant shift (bypassed when LINK is on)", fmt_st, live_accent, palette, scale);
-                                slot_changed |= ofv_float_knob(ui, dither_surface, id_base.with("pfhz"), &mut p.freq_hz, -500.0, 500.0, 0.0, "Freq Hz", "Linear Hilbert SSB shift or Ring Mod carrier frequency in Hz", fmt_hz_int, live_accent, palette, scale);
-                                slot_changed |= ofv_float_knob(ui, dither_surface, id_base.with("pfr"), &mut p.ring_amt, 0.0, 1.0, 0.0, "Ring", "Ring modulation blend (tracks MIDI note when held)", fmt_pct, live_accent, palette, scale);
+                                slot_changed |= ofv_float_knob(ui, dither_surface, id_base.with("pfp"), &mut p.pitch_st, -12.0, 12.0, 0.0, "Pitch", tr_ctx(ui.ctx(), "Pitch transposition in semitones (±12 st)", "Transposición de tono en semitonos (±12 st)"), fmt_st, live_accent, palette, scale);
+                                slot_changed |= ofv_float_knob(ui, dither_surface, id_base.with("pff"), &mut p.formant_st, -12.0, 12.0, 0.0, tr_ctx(ui.ctx(), "Formant", "Formante"), tr_ctx(ui.ctx(), "Independent vocal tract formant shift (bypassed when LINK is on)", "Desplazamiento independiente del formante vocal (ignorado con LINK)"), fmt_st, live_accent, palette, scale);
+                                slot_changed |= ofv_float_knob(ui, dither_surface, id_base.with("pfhz"), &mut p.freq_hz, -500.0, 500.0, 0.0, "Freq Hz", tr_ctx(ui.ctx(), "Linear Hilbert SSB shift or Ring Mod carrier frequency in Hz", "Desplazamiento lineal Hilbert SSB o portador Ring Mod en Hz"), fmt_hz_int, live_accent, palette, scale);
+                                slot_changed |= ofv_float_knob(ui, dither_surface, id_base.with("pfr"), &mut p.ring_amt, 0.0, 1.0, 0.0, "Ring", tr_ctx(ui.ctx(), "Ring modulation blend (tracks MIDI note when held)", "Mezcla de modulación en anillo (sigue notas MIDI)"), fmt_pct, live_accent, palette, scale);
                             });
                             card_ui.add_space(6.0 * scale);
                             let side = ((inner_w - 2.0 * KNOB_SLOT_W * scale - 24.0 * scale) * 0.5).max(0.0);
                             card_ui.horizontal(|ui| {
                                 ui.add_space(side);
                                 ui.spacing_mut().item_spacing.x = 24.0 * scale;
-                                slot_changed |= ofv_float_knob(ui, dither_surface, id_base.with("pfdr"), &mut p.drive, 0.0, 1.0, 0.25, "Drive", "Warm asymmetric analog tube saturation", fmt_pct, live_accent, palette, scale);
-                                slot_changed |= ofv_float_knob(ui, dither_surface, id_base.with("pfst"), &mut p.stereo_shift, 0.0, 1.0, 0.35, "Stereo", "Opposite-direction barberpole offset for L/R channels", fmt_pct, live_accent, palette, scale);
+                                slot_changed |= ofv_float_knob(ui, dither_surface, id_base.with("pfdr"), &mut p.drive, 0.0, 1.0, 0.25, "Drive", tr_ctx(ui.ctx(), "Warm asymmetric analog tube saturation", "Saturación analógica cálida asimétrica"), fmt_pct, live_accent, palette, scale);
+                                slot_changed |= ofv_float_knob(ui, dither_surface, id_base.with("pfst"), &mut p.stereo_shift, 0.0, 1.0, 0.35, "Stereo", tr_ctx(ui.ctx(), "Opposite-direction barberpole offset for L/R channels", "Desfase estéreo opuesto entre canales L/R"), fmt_pct, live_accent, palette, scale);
                             });
                             card_ui.add_space(10.0 * scale);
                         }
@@ -1517,17 +1591,13 @@ pub fn draw_fx_card_rack(
                     );
                 }
 
-                // ===== TRAILING `+ ADD FX` FEATHERED CARD =====
-                let target_add_w = (if picker_open {
-                    268.0
-                } else {
-                    88.0
-                }) * scale;
-                let add_w = ui.ctx().animate_value_with_time(
-                    egui::Id::new("fx_add_w"),
-                    target_add_w,
-                    anim_time(ui.ctx(), 0.18),
+                // ===== TRAILING `+ ADD FX` FEATHERED CARD (smooth width & crossfade) =====
+                let picker_t = ui.ctx().animate_bool_with_time(
+                    egui::Id::new("fx_picker_t"),
+                    picker_open,
+                    anim_time(ui.ctx(), 0.20),
                 );
+                let add_w = (88.0 + (268.0 - 88.0) * picker_t) * scale;
                 let (add_rect, add_resp) = ui.allocate_exact_size(
                     egui::vec2(add_w, card_h),
                     if picker_open {
@@ -1537,7 +1607,16 @@ pub fn draw_fx_card_rack(
                     },
                 );
                 if add_resp.hovered() && !picker_open {
-                    set_hover_hint(ui.ctx(), "ADD FX", "Append a new effect card to the serial chain");
+                    ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                    set_hover_hint(
+                        ui.ctx(),
+                        tr_ctx(ui.ctx(), "ADD FX", "AÑADIR FX"),
+                        tr_ctx(
+                            ui.ctx(),
+                            "Append a new effect card to the serial chain",
+                            "Añade una nueva tarjeta de efecto a la cadena serial",
+                        ),
+                    );
                 }
                 let ah = ui.ctx().animate_bool_with_time(
                     egui::Id::new("fx_add_hover"),
@@ -1548,11 +1627,18 @@ pub fn draw_fx_card_rack(
                 let p = ui.painter_at(add_rect);
                 dither_surface.paint_surface(ui.ctx(), &p, add_rect, add_fill, feather_cell);
 
-                if !picker_open {
-                    let plus_col = lerp_color(
+                if picker_t < 0.55 {
+                    let plus_fade = (1.0 - picker_t / 0.55).clamp(0.0, 1.0);
+                    let plus_rgb = lerp_color(
                         palette.text_secondary,
                         accent_color(fallback_accent, 255),
                         ah,
+                    );
+                    let plus_col = Color32::from_rgba_unmultiplied(
+                        plus_rgb.r(),
+                        plus_rgb.g(),
+                        plus_rgb.b(),
+                        (plus_rgb.a() as f32 * plus_fade) as u8,
                     );
                     let c = add_rect.center();
                     if ah > 0.03 {
@@ -1560,7 +1646,7 @@ pub fn draw_fx_card_rack(
                             &p,
                             egui::pos2(c.x, c.y - 10.0 * scale),
                             28.0 * scale,
-                            accent_color(fallback_accent, (ah * 85.0) as u8),
+                            accent_color(fallback_accent, (ah * 85.0 * plus_fade) as u8),
                             scale,
                         );
                     }
@@ -1580,23 +1666,31 @@ pub fn draw_fx_card_rack(
                         ],
                         stroke,
                     );
+                    let lbl_col = lerp_color(palette.text_muted, palette.text_primary, ah);
                     p.text(
                         egui::pos2(c.x, c.y + 18.0 * scale),
                         egui::Align2::CENTER_CENTER,
                         tr_ctx(ui.ctx(), "ADD FX", "AÑADIR FX"),
                         font_control(scale),
-                        lerp_color(palette.text_muted, palette.text_primary, ah),
+                        Color32::from_rgba_unmultiplied(
+                            lbl_col.r(),
+                            lbl_col.g(),
+                            lbl_col.b(),
+                            (lbl_col.a() as f32 * plus_fade) as u8,
+                        ),
                     );
-                    if add_resp.clicked() {
+                    if !picker_open && add_resp.clicked() {
                         picker_open = true;
                         ui.data_mut(|d| d.insert_temp(picker_open_key, true));
                     }
-                } else {
+                }
+                if picker_t > 0.45 {
                     let mut pk_ui = ui.new_child(
                         egui::UiBuilder::new()
                             .max_rect(add_rect.shrink2(egui::vec2(14.0 * scale, 12.0 * scale)))
                             .layout(egui::Layout::top_down(egui::Align::LEFT)),
                     );
+                    pk_ui.set_clip_rect(add_rect);
                     pk_ui.spacing_mut().item_spacing.y = 6.0 * scale;
                     pk_ui.horizontal(|ui| {
                         ui.label(
@@ -1609,12 +1703,24 @@ pub fn draw_fx_card_rack(
                                 egui::vec2(18.0 * scale, 18.0 * scale),
                                 Sense::click(),
                             );
+                            let pxh = ui.ctx().animate_bool_with_time(
+                                egui::Id::new("fx_pk_xh"),
+                                xresp.hovered(),
+                                anim_time(ui.ctx(), 0.12),
+                            );
+                            if pxh > 0.02 {
+                                ui.painter().rect_filled(
+                                    xr.shrink(1.0 * scale),
+                                    2.0 * scale,
+                                    Color32::from_rgba_unmultiplied(228, 86, 86, (pxh * 180.0) as u8),
+                                );
+                            }
                             ui.painter().text(
                                 xr.center(),
                                 egui::Align2::CENTER_CENTER,
                                 "x",
                                 font_control(scale),
-                                palette.text_secondary,
+                                lerp_color(palette.text_secondary, Color32::WHITE, pxh),
                             );
                             if xresp.clicked() {
                                 picker_open = false;
@@ -1779,6 +1885,5 @@ pub fn draw_fx_card_rack(
     RackFrameReport {
         halos,
         trigger_pulses,
-        want_expanded: want_expanded || pending_add.is_some() || picker_open || has_closing,
     }
 }

@@ -284,12 +284,24 @@ pub fn draw_preset_browser_overlay(
                         egui::vec2(16.0 * scale, 16.0 * scale),
                     );
                     let xresp = ui.interact(xr, egui::Id::new("pb_search_clr"), Sense::click());
+                    let xh = ui.ctx().animate_bool_with_time(
+                        egui::Id::new("pb_srch_clr_h"),
+                        xresp.hovered(),
+                        anim_time(ui.ctx(), 0.12),
+                    );
+                    if xh > 0.02 {
+                        ui.painter().rect_filled(
+                            xr.shrink(1.0 * scale),
+                            2.0 * scale,
+                            accent_color(accent, (xh * 140.0) as u8),
+                        );
+                    }
                     ui.painter().text(
                         xr.center(),
                         egui::Align2::CENTER_CENTER,
                         "x",
                         font_micro(scale),
-                        palette.text_muted,
+                        crate::ui::theme::lerp_color(palette.text_muted, Color32::WHITE, xh),
                     );
                     if xresp.clicked() {
                         browser.search.clear();
@@ -297,99 +309,121 @@ pub fn draw_preset_browser_overlay(
                 }
             });
 
-            // ===== OPTIONAL PANEL 1b: FLOATING INLINE SAVE PANEL =====
-            if browser.saving_mode {
-                let save_h = 48.0 * scale;
+            // ===== OPTIONAL PANEL 1b: SMOOTH ANIMATED INLINE SAVE DRAWER =====
+            let save_t = ctx.animate_bool_with_time(
+                egui::Id::new("pb_save_drawer_t"),
+                browser.saving_mode,
+                anim_time(ctx, 0.18),
+            );
+            if save_t > 0.01 {
+                let save_h = 48.0 * scale * save_t;
                 let save_rect = Rect::from_min_size(
                     egui::pos2(modal_rect.min.x, cur_y),
                     egui::vec2(modal_rect.width(), save_h),
                 );
-                cur_y += save_h + 10.0 * scale;
+                cur_y += save_h + 10.0 * scale * save_t;
 
                 let sp = ui.painter_at(save_rect);
-                dither_surface.paint_surface(ctx, &sp, save_rect, modal_fill, cell_px);
+                let save_fill = Color32::from_rgba_unmultiplied(
+                    modal_fill.r(),
+                    modal_fill.g(),
+                    modal_fill.b(),
+                    (modal_fill.a() as f32 * save_t) as u8,
+                );
+                dither_surface.paint_surface(ctx, &sp, save_rect, save_fill, cell_px);
 
-                let mut sui = ui.new_child(
-                    egui::UiBuilder::new()
-                        .max_rect(save_rect.shrink2(egui::vec2(16.0 * scale, 10.0 * scale)))
-                        .layout(egui::Layout::left_to_right(egui::Align::Center)),
-                );
-                sui.spacing_mut().item_spacing.x = 8.0 * scale;
-                sui.add_sized(
-                    egui::vec2(168.0 * scale, 24.0 * scale),
-                    egui::TextEdit::singleline(&mut browser.save_name)
-                        .hint_text("Preset name...")
-                        .font(font_control(scale)),
-                );
-                sui.add_sized(
-                    egui::vec2(214.0 * scale, 24.0 * scale),
-                    egui::TextEdit::singleline(&mut browser.save_desc)
-                        .hint_text("Short description...")
-                        .font(font_control(scale)),
-                );
-                egui::ComboBox::from_id_salt("pb_save_purpose")
-                    .selected_text(
-                        egui::RichText::new(browser.save_purpose.label()).font(font_micro(scale)),
-                    )
-                    .width(124.0 * scale)
-                    .show_ui(&mut sui, |ui| {
-                        for pp in PresetPurpose::ALL {
-                            if ui
-                                .selectable_label(browser.save_purpose == pp, pp.label())
-                                .clicked()
-                            {
-                                browser.save_purpose = pp;
+                if save_t > 0.45 {
+                    let mut sui = ui.new_child(
+                        egui::UiBuilder::new()
+                            .max_rect(save_rect.shrink2(egui::vec2(16.0 * scale, 10.0 * scale)))
+                            .layout(egui::Layout::left_to_right(egui::Align::Center)),
+                    );
+                    sui.set_clip_rect(save_rect);
+                    sui.spacing_mut().item_spacing.x = 8.0 * scale;
+                    sui.add_sized(
+                        egui::vec2(168.0 * scale, 24.0 * scale),
+                        egui::TextEdit::singleline(&mut browser.save_name)
+                            .hint_text(tr(lang, "Preset name...", "Nombre del preset..."))
+                            .font(font_control(scale)),
+                    );
+                    sui.add_sized(
+                        egui::vec2(214.0 * scale, 24.0 * scale),
+                        egui::TextEdit::singleline(&mut browser.save_desc)
+                            .hint_text(tr(lang, "Short description...", "Descripción corta..."))
+                            .font(font_control(scale)),
+                    );
+                    egui::ComboBox::from_id_salt("pb_save_purpose")
+                        .selected_text(
+                            egui::RichText::new(purpose_label(browser.save_purpose, lang))
+                                .font(font_micro(scale)),
+                        )
+                        .width(124.0 * scale)
+                        .show_ui(&mut sui, |ui| {
+                            for pp in PresetPurpose::ALL {
+                                if ui
+                                    .selectable_label(
+                                        browser.save_purpose == pp,
+                                        purpose_label(pp, lang),
+                                    )
+                                    .clicked()
+                                {
+                                    browser.save_purpose = pp;
+                                }
                             }
-                        }
-                    });
-                egui::ComboBox::from_id_salt("pb_save_inst")
-                    .selected_text(
-                        egui::RichText::new(browser.save_instrument.label()).font(font_micro(scale)),
-                    )
-                    .width(124.0 * scale)
-                    .show_ui(&mut sui, |ui| {
-                        for pi in PresetInstrument::ALL {
-                            if ui
-                                .selectable_label(browser.save_instrument == pi, pi.label())
-                                .clicked()
-                            {
-                                browser.save_instrument = pi;
+                        });
+                    egui::ComboBox::from_id_salt("pb_save_inst")
+                        .selected_text(
+                            egui::RichText::new(instrument_label(browser.save_instrument, lang))
+                                .font(font_micro(scale)),
+                        )
+                        .width(124.0 * scale)
+                        .show_ui(&mut sui, |ui| {
+                            for pi in PresetInstrument::ALL {
+                                if ui
+                                    .selectable_label(
+                                        browser.save_instrument == pi,
+                                        instrument_label(pi, lang),
+                                    )
+                                    .clicked()
+                                {
+                                    browser.save_instrument = pi;
+                                }
                             }
+                        });
+                    if ofv_pill_button(
+                        &mut sui,
+                        dither_surface,
+                        tr(lang, "SAVE", "GUARDAR"),
+                        true,
+                        accent,
+                        palette,
+                        24.0,
+                        scale,
+                        false,
+                    )
+                    .clicked()
+                        && !browser.save_name.trim().is_empty()
+                    {
+                        let snap = capture_full_snapshot(params, rack_bridge);
+                        save_user_full_preset(UserFullPreset {
+                            name: browser.save_name.trim().to_string(),
+                            purpose: browser.save_purpose,
+                            instrument: browser.save_instrument,
+                            description: if browser.save_desc.trim().is_empty() {
+                                tr(lang, "Custom user preset", "Preset de usuario").to_string()
+                            } else {
+                                browser.save_desc.trim().to_string()
+                            },
+                            snapshot: snap,
+                        });
+                        if let Ok(mut n) = params.active_preset_name.lock() {
+                            *n = browser.save_name.trim().to_string();
                         }
-                    });
-                if ofv_pill_button(
-                    &mut sui,
-                    dither_surface,
-                    "SAVE",
-                    true,
-                    accent,
-                    palette,
-                    24.0,
-                    scale,
-                    false,
-                )
-                .clicked()
-                    && !browser.save_name.trim().is_empty()
-                {
-                    let snap = capture_full_snapshot(params, rack_bridge);
-                    save_user_full_preset(UserFullPreset {
-                        name: browser.save_name.trim().to_string(),
-                        purpose: browser.save_purpose,
-                        instrument: browser.save_instrument,
-                        description: if browser.save_desc.trim().is_empty() {
-                            "Custom user preset".to_string()
-                        } else {
-                            browser.save_desc.trim().to_string()
-                        },
-                        snapshot: snap,
-                    });
-                    if let Ok(mut n) = params.active_preset_name.lock() {
-                        *n = browser.save_name.trim().to_string();
+                        browser.save_name.clear();
+                        browser.save_desc.clear();
+                        browser.saving_mode = false;
+                        browser.user_dirty = true;
                     }
-                    browser.save_name.clear();
-                    browser.save_desc.clear();
-                    browser.saving_mode = false;
-                    browser.user_dirty = true;
                 }
             }
 
@@ -628,11 +662,13 @@ pub fn draw_preset_browser_overlay(
                             }
                             if !q.is_empty() {
                                 let hay = format!(
-                                    "{} {} {} {}",
+                                    "{} {} {} {} {} {}",
                                     up.name,
                                     up.description,
                                     up.purpose.label(),
-                                    up.instrument.label()
+                                    purpose_label(up.purpose, lang),
+                                    up.instrument.label(),
+                                    instrument_label(up.instrument, lang)
                                 )
                                 .to_lowercase();
                                 if !hay.contains(&q) {
@@ -648,7 +684,7 @@ pub fn draw_preset_browser_overlay(
                         let (tag, ec) = engine_badge(up.snapshot.engine, palette.is_dark);
                         let is_cur = active_name == up.name;
                         let fx_txt = if up.snapshot.fx_slots.is_empty() {
-                            "CLEAN".to_string()
+                            tr(lang, "CLEAN", "LIMPIO").to_string()
                         } else {
                             up.snapshot
                                 .fx_slots
@@ -660,9 +696,12 @@ pub fn draw_preset_browser_overlay(
                         let row_h = 46.0 * scale;
                         let (rrect, rresp) =
                             ui.allocate_exact_size(egui::vec2(row_w, row_h), Sense::click());
-                        let ht = ui
-                            .ctx()
-                            .animate_bool_with_time(rresp.id.with("h"), rresp.hovered(), 0.12);
+                        let ht = ui.ctx().animate_bool_with_time(
+                            rresp.id.with("h"),
+                            rresp.hovered(),
+                            anim_time(ui.ctx(), 0.12),
+                        );
+                        let nudge = ht * 3.0 * scale;
                         let p = ui.painter_at(rrect);
                         p.rect_filled(rrect, 2.5 * scale, palette.well_fill);
 
@@ -689,7 +728,7 @@ pub fn draw_preset_browser_overlay(
                         );
 
                         let b_rect = Rect::from_min_size(
-                            egui::pos2(rrect.min.x + 12.0 * scale, rrect.min.y + 8.0 * scale),
+                            egui::pos2(rrect.min.x + 12.0 * scale + nudge, rrect.min.y + 8.0 * scale),
                             egui::vec2(34.0 * scale, 14.0 * scale),
                         );
                         p.rect_filled(b_rect, 2.0 * scale, accent_color(ec, 215));
@@ -704,12 +743,16 @@ pub fn draw_preset_browser_overlay(
                         p.text(
                             egui::pos2(b_rect.max.x + 8.0 * scale, b_rect.center().y),
                             egui::Align2::LEFT_CENTER,
-                            format!("{}  ·  USER", up.name.to_uppercase()),
+                            format!(
+                                "{}  ·  {}",
+                                up.name.to_uppercase(),
+                                tr(lang, "USER", "USUARIO")
+                            ),
                             font_control(scale),
                             palette.text_primary,
                         );
                         p.text(
-                            egui::pos2(rrect.min.x + 12.0 * scale, rrect.min.y + 33.0 * scale),
+                            egui::pos2(rrect.min.x + 12.0 * scale + nudge, rrect.min.y + 33.0 * scale),
                             egui::Align2::LEFT_CENTER,
                             &up.description,
                             font_desc(scale),
@@ -718,7 +761,11 @@ pub fn draw_preset_browser_overlay(
                         p.text(
                             egui::pos2(rrect.max.x - 32.0 * scale, b_rect.center().y),
                             egui::Align2::RIGHT_CENTER,
-                            format!("{} · {}", up.purpose.label(), up.instrument.label()),
+                            format!(
+                                "{} · {}",
+                                purpose_label(up.purpose, lang),
+                                instrument_label(up.instrument, lang)
+                            ),
                             font_micro(scale),
                             palette.text_muted,
                         );
@@ -739,12 +786,24 @@ pub fn draw_preset_browser_overlay(
                             egui::Id::new(("pb_del", &up.name)),
                             Sense::click(),
                         );
+                        let dh = ui.ctx().animate_bool_with_time(
+                            dresp.id.with("h"),
+                            dresp.hovered(),
+                            anim_time(ui.ctx(), 0.12),
+                        );
+                        if dh > 0.02 {
+                            p.rect_filled(
+                                drect.shrink(1.0 * scale),
+                                2.0 * scale,
+                                Color32::from_rgba_unmultiplied(228, 86, 86, (dh * 185.0) as u8),
+                            );
+                        }
                         p.text(
                             drect.center(),
                             egui::Align2::CENTER_CENTER,
                             "x",
                             font_control(scale),
-                            palette.text_muted,
+                            crate::ui::theme::lerp_color(palette.text_muted, Color32::WHITE, dh),
                         );
                         if dresp.clicked() {
                             delete_user_name = Some(up.name.clone());
@@ -774,11 +833,13 @@ pub fn draw_preset_browser_overlay(
                         }
                         if !q.is_empty() {
                             let hay = format!(
-                                "{} {} {} {} {}",
+                                "{} {} {} {} {} {} {}",
                                 fp.name,
                                 fp.description,
                                 fp.purpose.label(),
+                                purpose_label(fp.purpose, lang),
                                 fp.instrument.label(),
+                                instrument_label(fp.instrument, lang),
                                 fp.fx_summary
                             )
                             .to_lowercase();
@@ -792,9 +853,12 @@ pub fn draw_preset_browser_overlay(
                         let row_h = 46.0 * scale;
                         let (rrect, rresp) =
                             ui.allocate_exact_size(egui::vec2(row_w, row_h), Sense::click());
-                        let ht = ui
-                            .ctx()
-                            .animate_bool_with_time(rresp.id.with("h"), rresp.hovered(), 0.12);
+                        let ht = ui.ctx().animate_bool_with_time(
+                            rresp.id.with("h"),
+                            rresp.hovered(),
+                            anim_time(ui.ctx(), 0.12),
+                        );
+                        let nudge = ht * 3.0 * scale;
                         let p = ui.painter_at(rrect);
                         p.rect_filled(rrect, 2.5 * scale, palette.well_fill);
 
@@ -821,7 +885,7 @@ pub fn draw_preset_browser_overlay(
                         );
 
                         let b_rect = Rect::from_min_size(
-                            egui::pos2(rrect.min.x + 12.0 * scale, rrect.min.y + 8.0 * scale),
+                            egui::pos2(rrect.min.x + 12.0 * scale + nudge, rrect.min.y + 8.0 * scale),
                             egui::vec2(34.0 * scale, 14.0 * scale),
                         );
                         p.rect_filled(
@@ -845,7 +909,7 @@ pub fn draw_preset_browser_overlay(
                             palette.text_primary,
                         );
                         p.text(
-                            egui::pos2(rrect.min.x + 12.0 * scale, rrect.min.y + 33.0 * scale),
+                            egui::pos2(rrect.min.x + 12.0 * scale + nudge, rrect.min.y + 33.0 * scale),
                             egui::Align2::LEFT_CENTER,
                             fp.description,
                             font_desc(scale),

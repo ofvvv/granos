@@ -18,9 +18,7 @@ use crate::params::{EngineMode, OfvGrainParams};
 use crate::presets::{apply_full_preset, ALL_PRESETS};
 use crate::telemetry::UiTelemetry;
 use crate::ui::dither_bg::{DitherBackground, FxHaloSpec};
-use crate::ui::editor::{
-    AspectWindowState, BASE_HEIGHT_COMPACT, BASE_HEIGHT_EXPANDED, BASE_WIDTH,
-};
+use crate::ui::editor::{AspectWindowState, BASE_HEIGHT, BASE_WIDTH};
 use crate::ui::i18n::{anim_time, set_reduce_motion, set_ui_lang, tr, UiLang};
 use crate::ui::preset_browser::{draw_preset_browser_overlay, PresetBrowserState};
 use crate::ui::rack_ui::draw_fx_card_rack;
@@ -218,28 +216,20 @@ pub fn draw_ui(
     let cloud_acc = accent_for_theme(UiTab::Cloud.accent_rgb(), is_dark);
     let quantic_acc = accent_for_theme(UiTab::Quantic.accent_rgb(), is_dark);
 
-    let has_fx_slots = !rack_bridge.snapshot_ui_slots().is_empty();
     let picker_open = ctx.data(|d| {
         d.get_temp::<bool>(egui::Id::new("ofv_fx_picker_open"))
             .unwrap_or(false)
     });
-    let want_expanded = has_fx_slots || picker_open;
+    let _ = picker_open;
     let closing_active = ctx.data(|d| {
         d.get_temp::<bool>(egui::Id::new("ofv_fx_has_closing"))
             .unwrap_or(false)
     });
-    window_state.set_rack_expanded(want_expanded || closing_active);
-    let base_h = window_state.base_height();
-    let height_animating = window_state.is_height_animating();
 
     let full_rect = ctx.screen_rect();
-    let s = if height_animating {
-        (full_rect.width() / BASE_WIDTH).clamp(0.65, 2.2)
-    } else {
-        (full_rect.width() / BASE_WIDTH)
-            .min(full_rect.height() / base_h)
-            .clamp(0.65, 2.2)
-    };
+    let s = (full_rect.width() / BASE_WIDTH)
+        .min(full_rect.height() / BASE_HEIGHT)
+        .clamp(0.65, 2.2);
 
     let style_key = (
         is_dark,
@@ -272,7 +262,6 @@ pub fn draw_ui(
         if is_interacting
             || has_audio
             || animating_switch
-            || height_animating
             || closing_active
             || ctx.has_requested_repaint()
         {
@@ -313,13 +302,7 @@ pub fn draw_ui(
     let is_frozen = freeze_param.value();
     let is_recording = recorder.state() == CaptureState::Recording;
 
-    let stage_h = if height_animating {
-        full_rect
-            .height()
-            .clamp(BASE_HEIGHT_COMPACT * s, BASE_HEIGHT_EXPANDED * s)
-    } else {
-        base_h * s
-    };
+    let stage_h = BASE_HEIGHT * s;
     let stage_y = full_rect.min.y + ((full_rect.height() - stage_h) * 0.5).max(0.0);
     let stage_rect = Rect::from_min_size(
         egui::pos2(full_rect.center().x - (BASE_WIDTH * s) * 0.5, stage_y),
@@ -660,21 +643,26 @@ pub fn draw_ui(
                 let ip = hdr_ui.painter_at(irect);
                 ip.rect_filled(irect, 2.5 * s, palette.well_fill);
 
+                let hint_t = ctx.animate_bool_with_time(
+                    egui::Id::new("ofv_hdr_hint_t"),
+                    state.last_hover_hint.is_some(),
+                    anim_time(ctx, 0.14),
+                );
                 if let Some((ref title, ref desc)) = state.last_hover_hint {
                     // Restored high-res square-pixel Bayer 4x4 dissolve + crisp readable title
                     paint_square_h_dither_fade(
                         &ip,
                         Rect::from_min_size(
                             irect.min,
-                            egui::vec2(irect.width() * 0.48, irect.height()),
+                            egui::vec2(irect.width() * 0.48 * hint_t.max(0.15), irect.height()),
                         ),
-                        accent_color(accent, if palette.is_dark { 54 } else { 42 }),
+                        accent_color(accent, ((if palette.is_dark { 54.0 } else { 42.0 }) * hint_t) as u8),
                         s,
                     );
                     ip.rect_filled(
                         Rect::from_min_size(irect.min, egui::vec2(3.0 * s, irect.height())),
                         0.0,
-                        accent_color(accent, 255),
+                        accent_color(accent, (255.0 * hint_t) as u8),
                     );
                     let title_txt = title.to_uppercase();
                     let t_galley = ip.layout_no_wrap(
@@ -682,21 +670,33 @@ pub fn draw_ui(
                         font_control(s),
                         palette.text_primary,
                     );
+                    let slide = (1.0 - hint_t) * 5.0 * s;
+                    let text_a = (hint_t.clamp(0.0, 1.0) * 255.0) as u8;
                     ip.text(
-                        egui::pos2(irect.min.x + 10.0 * s, irect.center().y),
+                        egui::pos2(irect.min.x + 10.0 * s + slide, irect.center().y),
                         egui::Align2::LEFT_CENTER,
                         title_txt,
                         font_control(s),
-                        palette.text_primary,
+                        Color32::from_rgba_unmultiplied(
+                            palette.text_primary.r(),
+                            palette.text_primary.g(),
+                            palette.text_primary.b(),
+                            text_a,
+                        ),
                     );
-                    let sep_x = irect.min.x + 16.0 * s + t_galley.size().x;
+                    let sep_x = irect.min.x + 16.0 * s + t_galley.size().x + slide;
                     if sep_x + 20.0 * s < irect.max.x {
                         ip.text(
                             egui::pos2(sep_x, irect.center().y),
                             egui::Align2::LEFT_CENTER,
                             format!("·  {desc}"),
                             font_micro(s),
-                            palette.text_secondary,
+                            Color32::from_rgba_unmultiplied(
+                                palette.text_secondary.r(),
+                                palette.text_secondary.g(),
+                                palette.text_secondary.b(),
+                                text_a,
+                            ),
                         );
                     }
                 } else {
@@ -922,6 +922,17 @@ pub fn draw_ui(
                     .layout(egui::Layout::left_to_right(egui::Align::Center)),
             );
             eng_ui.set_clip_rect(eng_inner);
+            // Smooth deck switch shimmer pulse when changing engines
+            let sw_t = if state.reduce_motion {
+                1.0
+            } else {
+                (((now - state.engine_switch_time) as f32) / 0.22).clamp(0.0, 1.0)
+            };
+            if sw_t < 0.99 {
+                let fade_a = ((1.0 - sw_t) * if palette.is_dark { 65.0 } else { 48.0 }) as u8;
+                paint_square_h_dither_fade(&p_eng, rect_engine, accent_color(accent, fade_a), s);
+            }
+
             match active_engine {
                 EngineMode::Cloud => draw_cloud_deck(
                     &mut eng_ui,
@@ -997,7 +1008,6 @@ pub fn draw_ui(
             for sp in rack_report.trigger_pulses {
                 state.dither_bg.spawn_card_border_ripple(sp, now);
             }
-            window_state.set_rack_expanded(rack_report.want_expanded);
 
             // ===== 6. MASTER STRIP =====
             let p_mk = ui.painter_at(rect_master_knobs);
@@ -1439,7 +1449,8 @@ mod tests {
                 s.params = (fp.build)();
                 bridge.update_slot(&s);
                 engine.sync_commands(&bridge);
-                let (l, r) = engine.process_sample(0.25, -0.25, 0.0, 0.0, 120.0, Some(0), &midi, &tel);
+                let aux = [(0.0, 0.0); 4];
+                let (l, r) = engine.process_sample(0.25, -0.25, &aux, 120.0, Some(0), &midi, &tel);
                 assert!(l.is_finite() && r.is_finite());
             }
         }
@@ -1450,43 +1461,18 @@ mod tests {
     fn aspect_window_state_defaults_to_125_and_locks_4_to_3() {
         assert_eq!(crate::ui::user_store::DEFAULT_UI_SCALE, 1.25);
         let ws = AspectWindowState::from_scale(1.25);
-        assert_eq!(ws.size(), (1400, 813));
+        assert_eq!(ws.size(), (1400, 1170));
         assert!((ws.current_scale() - 1.25).abs() < 1e-4);
-        assert!((ws.base_height() - BASE_HEIGHT_COMPACT).abs() < 1.0);
+        assert!((ws.base_height() - BASE_HEIGHT).abs() < 1.0);
 
-        ws.set_rack_expanded(true);
-        assert!((ws.target_base_height() - BASE_HEIGHT_EXPANDED).abs() < 1.0);
-        assert!(ws.is_height_animating());
-        let h_mid = ws.step_height_animation(0.016, false);
-        assert!(h_mid, "should still be interpolating after one 16ms frame");
-        assert!(
-            ws.base_height() > BASE_HEIGHT_COMPACT + 5.0
-                && ws.base_height() < BASE_HEIGHT_EXPANDED - 5.0
-        );
-        for _ in 0..40 {
-            ws.step_height_animation(0.016, false);
-        }
-        assert!((ws.base_height() - BASE_HEIGHT_EXPANDED).abs() < 1.0);
-        assert!(!ws.is_height_animating());
-
-        // Smooth contraction back to compact
-        ws.set_rack_expanded(false);
-        assert!(ws.is_height_animating());
-        let c_mid = ws.step_height_animation(0.016, false);
-        assert!(c_mid);
-        assert!(ws.base_height() < BASE_HEIGHT_EXPANDED - 5.0);
-        // reduce_motion snaps instantly
-        assert!(!ws.step_height_animation(0.016, true));
-        assert!((ws.base_height() - BASE_HEIGHT_COMPACT).abs() < 1.0);
+        // Legacy compact size migrates cleanly to full aspect ratio at the same scale
+        let legacy = AspectWindowState::from_size(1400, 813);
+        assert_eq!(legacy.size(), (1400, 1170));
 
         for target_s in [0.75_f32, 1.0, 1.25, 1.5] {
-            let (cw, ch) = crate::ui::editor::size_for_scale_and_height(target_s, BASE_HEIGHT_COMPACT);
-            let cratio = cw as f32 / ch as f32;
-            assert!((cratio - (BASE_WIDTH / BASE_HEIGHT_COMPACT)).abs() < 0.01);
-
-            let (ew, eh) = crate::ui::editor::size_for_scale_and_height(target_s, BASE_HEIGHT_EXPANDED);
-            let eratio = ew as f32 / eh as f32;
-            assert!((eratio - (BASE_WIDTH / BASE_HEIGHT_EXPANDED)).abs() < 0.01);
+            let (w, h) = crate::ui::editor::size_for_scale(target_s);
+            let ratio = w as f32 / h as f32;
+            assert!((ratio - (BASE_WIDTH / BASE_HEIGHT)).abs() < 0.01);
         }
     }
 
@@ -1506,7 +1492,7 @@ mod tests {
         state.initialized = true;
         state.last_hover_hint = Some(("Density".to_string(), "Grain spawn rate in Hz".to_string()));
 
-        // 1. Compact mode (0 FX cards) — verify zero panel overlap & swapped Master row
+        // 1. Empty rack (0 FX cards) at full locked size — verify zero panel overlap & swapped Master row
         let out_cmp = render_size(
             &ctx,
             &setter,
@@ -1517,7 +1503,7 @@ mod tests {
             &window_state,
             &mut state,
             1400.0,
-            813.0,
+            1170.0,
             0.05,
         );
         assert!(ctx.tessellate(out_cmp.shapes, 1.0).len() >= 3);

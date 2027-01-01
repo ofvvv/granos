@@ -346,6 +346,49 @@ pub enum VocoderDist {
     Linear,
 }
 
+#[derive(Enum, PartialEq, Eq, Clone, Copy, Debug, Default, Serialize, Deserialize)]
+pub enum VocoderModSrc {
+    #[default]
+    #[id = "main"]
+    #[name = "Main"]
+    Main,
+    #[id = "aux_1"]
+    #[name = "Aux 1"]
+    Aux1,
+    #[id = "aux_2"]
+    #[name = "Aux 2"]
+    Aux2,
+    #[id = "aux_3"]
+    #[name = "Aux 3"]
+    Aux3,
+    #[id = "aux_4"]
+    #[name = "Aux 4"]
+    Aux4,
+}
+
+#[derive(Enum, PartialEq, Eq, Clone, Copy, Debug, Default, Serialize, Deserialize)]
+pub enum VocoderCarSrc {
+    #[default]
+    #[id = "internal"]
+    #[name = "Internal"]
+    Internal,
+    #[id = "main"]
+    #[name = "Main"]
+    Main,
+    #[id = "aux_1"]
+    #[name = "Aux 1"]
+    Aux1,
+    #[id = "aux_2"]
+    #[name = "Aux 2"]
+    Aux2,
+    #[id = "aux_3"]
+    #[name = "Aux 3"]
+    Aux3,
+    #[id = "aux_4"]
+    #[name = "Aux 4"]
+    Aux4,
+}
+
 #[derive(Enum, PartialEq, Eq, Clone, Copy, Debug, Serialize, Deserialize)]
 pub enum DynamicsMode {
     #[id = "over_top"]

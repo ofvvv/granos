@@ -946,6 +946,22 @@ pub fn ofv_enum_combo<T: Enum + PartialEq + 'static>(
         if cb.response.hovered() && !hint.is_empty() {
             set_hover_hint(ui.ctx(), label, hint);
         }
+        let ch = ui.ctx().animate_bool_with_time(
+            cb.response.id.with("cb_h"),
+            cb.response.hovered(),
+            anim_time(ui.ctx(), 0.12),
+        );
+        if ch > 0.02 {
+            let r = cb.response.rect;
+            ui.painter().rect_filled(
+                Rect::from_center_size(
+                    egui::pos2(r.center().x, r.max.y - 0.8 * scale),
+                    egui::vec2((r.width() - 4.0 * scale) * ch, 1.5 * scale),
+                ),
+                0.0,
+                accent_color(accent, (ch * 220.0) as u8),
+            );
+        }
     });
 }
 
@@ -992,6 +1008,22 @@ pub fn ofv_raw_enum_combo<T: Enum + PartialEq + Copy + 'static>(
         });
     if cb.response.hovered() && !hint.is_empty() {
         set_hover_hint(ui.ctx(), hint_title, hint);
+    }
+    let ch = ui.ctx().animate_bool_with_time(
+        id.with("rcb_h"),
+        cb.response.hovered(),
+        anim_time(ui.ctx(), 0.12),
+    );
+    if ch > 0.02 {
+        let r = cb.response.rect;
+        ui.painter().rect_filled(
+            Rect::from_center_size(
+                egui::pos2(r.center().x, r.max.y - 0.8 * scale),
+                egui::vec2((r.width() - 4.0 * scale) * ch, 1.5 * scale),
+            ),
+            0.0,
+            accent_color(accent, (ch * 220.0) as u8),
+        );
     }
     changed
 }
@@ -1159,6 +1191,14 @@ pub fn ofv_grain_envelope_editor(
             resp.hovered() || resp.dragged(),
             anim_time(ui.ctx(), 0.14),
         );
+        let env_t = if resp.dragged() {
+            0.0
+        } else {
+            anim_time(ui.ctx(), 0.18)
+        };
+        let d_atk = ui.ctx().animate_value_with_time(resp.id.with("da"), atk, env_t);
+        let d_hold = ui.ctx().animate_value_with_time(resp.id.with("dh"), hold, env_t);
+        let d_curve = ui.ctx().animate_value_with_time(resp.id.with("dc"), curve, env_t);
         let painter = ui.painter_at(rect);
         painter.rect_filled(rect, 3.0 * scale, palette.well_fill);
 
@@ -1168,7 +1208,7 @@ pub fn ofv_grain_envelope_editor(
             &painter,
             inner,
             |t| {
-                let v = eval_grain_envelope(t, atk, hold, curve);
+                let v = eval_grain_envelope(t, d_atk, d_hold, d_curve);
                 inner.max.y - v * inner.height()
             },
             accent,
@@ -1180,7 +1220,7 @@ pub fn ofv_grain_envelope_editor(
         let mut pts = Vec::with_capacity(segs + 1);
         for i in 0..=segs {
             let t = i as f32 / segs as f32;
-            let v = eval_grain_envelope(t, atk, hold, curve);
+            let v = eval_grain_envelope(t, d_atk, d_hold, d_curve);
             pts.push(egui::pos2(
                 inner.min.x + t * inner.width(),
                 inner.max.y - v * inner.height(),
@@ -1191,11 +1231,12 @@ pub fn ofv_grain_envelope_editor(
             Stroke::new(2.0 * scale, accent_color(accent, 255)),
         ));
 
-        let avail = (1.0 - hold).max(0.04);
-        let a_end = (atk * avail).clamp(0.01, avail - 0.01);
-        let d_start = (a_end + hold).clamp(a_end, 0.99);
+        let avail = (1.0 - d_hold).max(0.04);
+        let a_end = (d_atk * avail).clamp(0.01, avail - 0.01);
+        let d_start = (a_end + d_hold).clamp(a_end, 0.99);
         let p1 = egui::pos2(inner.min.x + a_end * inner.width(), inner.min.y);
         let p2 = egui::pos2(inner.min.x + d_start * inner.width(), inner.min.y);
+        let h_sz = (5.5 + hover_t * 1.4) * scale;
         if hover_t > 0.02 {
             paint_square_radial_dither(
                 &painter,
@@ -1204,15 +1245,24 @@ pub fn ofv_grain_envelope_editor(
                 accent_color(accent, (hover_t * 115.0) as u8),
                 scale,
             );
+            if d_hold > 0.02 {
+                paint_square_radial_dither(
+                    &painter,
+                    p2,
+                    9.0 * scale,
+                    accent_color(accent, (hover_t * 115.0) as u8),
+                    scale,
+                );
+            }
         }
         painter.rect_filled(
-            Rect::from_center_size(p1, egui::vec2(5.5 * scale, 5.5 * scale)),
+            Rect::from_center_size(p1, egui::vec2(h_sz, h_sz)),
             0.0,
             palette.text_primary,
         );
-        if hold > 0.02 {
+        if d_hold > 0.02 {
             painter.rect_filled(
-                Rect::from_center_size(p2, egui::vec2(5.5 * scale, 5.5 * scale)),
+                Rect::from_center_size(p2, egui::vec2(h_sz, h_sz)),
                 0.0,
                 palette.text_primary,
             );
@@ -1285,8 +1335,12 @@ pub fn ofv_spectral_paint_canvas(
                     if bresp.hovered() {
                         set_hover_hint(
                             ui.ctx(),
-                            "PAINT TOOLS",
-                            "Draw/Erase pixels or stamp Wave, Diagonal, Checker, Full, or Clear",
+                            tr_ctx(ui.ctx(), "PAINT TOOLS", "HERRAMIENTAS"),
+                            tr_ctx(
+                                ui.ctx(),
+                                "Draw/Erase pixels or stamp Wave, Diagonal, Checker, Full, or Clear",
+                                "Dibuja/borra píxeles o aplica Onda, Diagonal, Tablero, Lleno o Limpiar",
+                            ),
                         );
                     }
                     if bresp.clicked() {
@@ -1313,8 +1367,12 @@ pub fn ofv_spectral_paint_canvas(
             if resp.hovered() || resp.dragged() {
                 set_hover_hint(
                     ui.ctx(),
-                    "SPECTRAL PAINT",
-                    "Left-drag to paint active frequency bands, right-drag to erase",
+                    tr_ctx(ui.ctx(), "SPECTRAL PAINT", "PINTURA ESPECTRAL"),
+                    tr_ctx(
+                        ui.ctx(),
+                        "Left-drag to paint active frequency bands, right-drag to erase",
+                        "Arrastra izq. para pintar bandas de frecuencia, der. para borrar",
+                    ),
                 );
             }
             let cw = rect.width() / PAINT_COLS as f32;
@@ -1414,8 +1472,12 @@ pub fn ofv_furnace_curve_preview(
     if resp.hovered() {
         set_hover_hint(
             ui.ctx(),
-            "TRANSFER CURVE",
-            "Live waveshaper curve showing input-to-output harmonic distortion",
+            tr_ctx(ui.ctx(), "TRANSFER CURVE", "CURVA DE DISTORSIÓN"),
+            tr_ctx(
+                ui.ctx(),
+                "Live waveshaper curve showing input-to-output harmonic distortion",
+                "Curva de distorsión en vivo mostrando la respuesta armónica",
+            ),
         );
     }
     let painter = ui.painter_at(rect);
@@ -1536,8 +1598,12 @@ pub fn ofv_shaper_curve_editor(
                     if bresp.hovered() {
                         set_hover_hint(
                             ui.ctx(),
-                            "SHAPER PRESET",
-                            "Load Chop, Swell, Saw, Gate, Sidechain Duck, or flat 1/2 Half-Time curve",
+                            tr_ctx(ui.ctx(), "SHAPER PRESET", "PRESET SHAPER"),
+                            tr_ctx(
+                                ui.ctx(),
+                                "Load Chop, Swell, Saw, Gate, Sidechain Duck, or flat 1/2 Half-Time curve",
+                                "Carga Chop, Swell, Saw, Gate, Duck o curva plana 1/2 Half-Time",
+                            ),
                         );
                     }
                     if bresp.clicked() {
@@ -1552,8 +1618,12 @@ pub fn ofv_shaper_curve_editor(
             if response.hovered() || response.dragged() {
                 set_hover_hint(
                     ui.ctx(),
-                    "SHAPER CURVE",
-                    "Click or drag across the 16 steps to draw tempo-synced modulation",
+                    tr_ctx(ui.ctx(), "SHAPER CURVE", "CURVA SHAPER"),
+                    tr_ctx(
+                        ui.ctx(),
+                        "Click or drag across the 16 steps to draw tempo-synced modulation",
+                        "Clic o arrastra sobre los 16 pasos para dibujar modulación a tempo",
+                    ),
                 );
             }
             if response.dragged() || response.clicked() {
@@ -2029,6 +2099,16 @@ pub fn ofv_capture_bar(
         );
         let ic = egui::pos2(rec_rect.min.x + 13.0 * scale, rec_rect.center().y);
         if is_rec {
+            let p_halo = 0.5 + 0.5 * (time * 6.5).sin();
+            if !is_reduce_motion(ui.ctx()) {
+                paint_square_radial_dither(
+                    rp,
+                    ic,
+                    (7.0 + p_halo * 4.5) * scale,
+                    Color32::from_rgba_unmultiplied(255, 255, 255, (55.0 + p_halo * 80.0) as u8),
+                    scale,
+                );
+            }
             rp.rect_filled(
                 Rect::from_center_size(ic, egui::vec2(7.0 * scale, 7.0 * scale)),
                 scale,
@@ -2060,7 +2140,15 @@ pub fn ofv_capture_bar(
             let lbl = format!("{secs}s");
             let br = ofv_pill_button(ui, dither_surface, &lbl, dur_secs == secs, accent, palette, 26.0, scale, true);
             if br.hovered() {
-                set_hover_hint(ui.ctx(), "CAPTURE LENGTH", "Set max WAV capture duration (4s, 8s, or 16s)");
+                set_hover_hint(
+                    ui.ctx(),
+                    tr_ctx(ui.ctx(), "CAPTURE LENGTH", "DURACIÓN CAPTURA"),
+                    tr_ctx(
+                        ui.ctx(),
+                        "Set max WAV capture duration (4s, 8s, or 16s)",
+                        "Elige la duración máxima de captura WAV (4s, 8s o 16s)",
+                    ),
+                );
             }
             if br.clicked() {
                 recorder.set_duration_secs(secs);
@@ -2084,10 +2172,15 @@ pub fn ofv_capture_bar(
         let rec_f = recorder.recorded_frames() as f32;
         let progress = (rec_f / target_f.max(1.0)).clamp(0.0, 1.0);
 
+        let anim_prog = ui.ctx().animate_value_with_time(
+            egui::Id::new("cap_prog_v"),
+            if is_rec { progress } else { 0.0 },
+            if is_rec { anim_time(ui.ctx(), 0.08) } else { 0.0 },
+        );
         if is_rec {
             let prog_rect = Rect::from_min_size(
                 wf_rect.min,
-                egui::vec2(wf_rect.width() * progress, wf_rect.height()),
+                egui::vec2(wf_rect.width() * anim_prog, wf_rect.height()),
             );
             let pulse = 32.0 + 18.0 * (time * 6.0).sin().abs();
             paint_bayer_bar(
@@ -2154,8 +2247,12 @@ pub fn ofv_capture_bar(
         if drag_resp.hovered() {
             set_hover_hint(
                 ui.ctx(),
-                "DRAG TO PLAYLIST",
-                "Drag captured 24-bit WAV directly onto the FL Studio playlist",
+                tr_ctx(ui.ctx(), "DRAG TO PLAYLIST", "ARRASTRA AL PLAYLIST"),
+                tr_ctx(
+                    ui.ctx(),
+                    "Drag captured 24-bit WAV directly onto your DAW playlist",
+                    "Arrastra el WAV 24-bit capturado directo al playlist del DAW",
+                ),
             );
         }
         let hover_t = ui.ctx().animate_bool_with_time(
@@ -2252,7 +2349,15 @@ pub fn ofv_capture_bar(
         }
         let clr_b = ofv_pill_button(ui, dither_surface, "x", false, accent, palette, 26.0, scale, true);
         if clr_b.hovered() {
-            set_hover_hint(ui.ctx(), "CLEAR", "Discard the current captured audio clip");
+            set_hover_hint(
+                ui.ctx(),
+                tr_ctx(ui.ctx(), "CLEAR", "LIMPIAR"),
+                tr_ctx(
+                    ui.ctx(),
+                    "Discard the current captured audio clip",
+                    "Descarta el clip de audio capturado actual",
+                ),
+            );
         }
         if clr_b.clicked() {
             recorder.clear();
