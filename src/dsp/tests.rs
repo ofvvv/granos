@@ -1639,3 +1639,35 @@ fn three_way_morph_weights_and_zero_pdc_parallel_mix() {
     }
     assert!(energy > 100.0, "Expected strong 3-way parallel mix energy, got {energy}");
 }
+
+#[test]
+fn morph_triangle_barycentric_projection_and_corners() {
+    use crate::params::compute_3way_morph_weights;
+    use crate::ui::widgets::project_point_to_triangle_barycentric;
+    use nih_plug_egui::egui::pos2;
+
+    let vc = pos2(50.0, 10.0);
+    let vq = pos2(10.0, 80.0);
+    let vs = pos2(90.0, 80.0);
+
+    assert_eq!(project_point_to_triangle_barycentric(vc.x, vc.y, vc, vq, vs), (1.0, 0.0, 0.0));
+    assert_eq!(project_point_to_triangle_barycentric(vq.x, vq.y, vc, vq, vs), (0.0, 1.0, 0.0));
+    assert_eq!(project_point_to_triangle_barycentric(vs.x, vs.y, vc, vq, vs), (0.0, 0.0, 1.0));
+    let (def_c, def_q, def_s, _, _) = compute_3way_morph_weights(0.0, 1.0);
+    assert!((def_c - 1.0).abs() < 1e-5 && def_q < 1e-5 && def_s < 1e-5);
+
+    let cx = (vc.x + vq.x + vs.x) / 3.0;
+    let cy = (vc.y + vq.y + vs.y) / 3.0;
+    let (bc, bq, bs) = project_point_to_triangle_barycentric(cx, cy, vc, vq, vs);
+    assert!((bc - 1.0 / 3.0).abs() < 1e-3);
+    assert!((bq - 1.0 / 3.0).abs() < 1e-3);
+    assert!((bs - 1.0 / 3.0).abs() < 1e-3);
+
+    for (px, py) in [(-50.0, 120.0), (50.0, 120.0), (140.0, 40.0), (50.0, -30.0)] {
+        let (wc, wq, ws) = project_point_to_triangle_barycentric(px, py, vc, vq, vs);
+        assert!(wc >= 0.0 && wq >= 0.0 && ws >= 0.0);
+        assert!((wc + wq + ws - 1.0).abs() < 1e-4);
+    }
+    let (wc, wq, ws) = project_point_to_triangle_barycentric(50.0, 120.0, vc, vq, vs);
+    assert!(wc < 1e-4 && (wq - 0.5).abs() < 1e-3 && (ws - 0.5).abs() < 1e-3);
+}

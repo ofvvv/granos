@@ -1394,22 +1394,90 @@ pub fn ofv_freeze_button(
     resp
 }
 
-/// Audio-reactive 1:1 square-pixel 4x4 Bayer ordered-dither 3-way Morph ribbon
-/// mixing CLOUD (blue), QUANTIC (purple), and STRETCH (red) simultaneously at 0 ms PDC.
-/// Two opposing protruding handles (`s1` TOP tab, `s2` BOTTOM tab) stay effortlessly
-/// grabbable even when completely merged together (e.g. Quantic = 0%).
+/// Project any 2D point `(px, py)` onto the triangle `(vc, vq, vs)` and return
+/// exact normalized barycentric weights `(w_cloud, w_quantic, w_stretch)` summing to `1.0`.
+/// Points outside the triangle clamp cleanly to the nearest point on its perimeter,
+/// and a subtle vertex magnet makes pure `100%` corners effortless to hit.
+pub fn project_point_to_triangle_barycentric(
+    px: f32,
+    py: f32,
+    vc: egui::Pos2,
+    vq: egui::Pos2,
+    vs: egui::Pos2,
+) -> (f32, f32, f32) {
+    let raw_bary = |x: f32, y: f32| -> (f32, f32, f32) {
+        let det = (vq.y - vs.y) * (vc.x - vs.x) + (vs.x - vq.x) * (vc.y - vs.y);
+        if det.abs() < 1e-6 {
+            return (1.0, 0.0, 0.0);
+        }
+        let inv = 1.0 / det;
+        let bc = ((vq.y - vs.y) * (x - vs.x) + (vs.x - vq.x) * (y - vs.y)) * inv;
+        let bq = ((vs.y - vc.y) * (x - vs.x) + (vc.x - vs.x) * (y - vs.y)) * inv;
+        let bs = 1.0 - bc - bq;
+        (bc, bq, bs)
+    };
+
+    let (mut bc, mut bq, mut bs) = raw_bary(px, py);
+    if bc < 0.0 || bq < 0.0 || bs < 0.0 {
+        let p = egui::pos2(px, py);
+        let closest_on_seg = |a: egui::Pos2, b: egui::Pos2| -> egui::Pos2 {
+            let ab = b - a;
+            let len_sq = ab.length_sq();
+            if len_sq < 1e-6 {
+                return a;
+            }
+            let t = ((p - a).dot(ab) / len_sq).clamp(0.0, 1.0);
+            a + ab * t
+        };
+        let c0 = closest_on_seg(vc, vq);
+        let c1 = closest_on_seg(vq, vs);
+        let c2 = closest_on_seg(vs, vc);
+        let d0 = (p - c0).length_sq();
+        let d1 = (p - c1).length_sq();
+        let d2 = (p - c2).length_sq();
+        let best = if d0 <= d1 && d0 <= d2 {
+            c0
+        } else if d1 <= d2 {
+            c1
+        } else {
+            c2
+        };
+        let (nb_c, nb_q, nb_s) = raw_bary(best.x, best.y);
+        bc = nb_c.max(0.0);
+        bq = nb_q.max(0.0);
+        bs = nb_s.max(0.0);
+    }
+
+    let sum = (bc + bq + bs).max(1e-6);
+    bc /= sum;
+    bq /= sum;
+    bs /= sum;
+
+    if bc > 0.965 {
+        return (1.0, 0.0, 0.0);
+    }
+    if bq > 0.965 {
+        return (0.0, 1.0, 0.0);
+    }
+    if bs > 0.965 {
+        return (0.0, 0.0, 1.0);
+    }
+    (bc, bq, bs)
+}
+
+/// Compact 2D audio-reactive 1:1 square-pixel 4x4 Bayer ordered-dither Morph Triangle
+/// mixing CLOUD (top, blue), QUANTIC (bottom-left, purple), and STRETCH (bottom-right, red)
+/// simultaneously at 0 ms PDC. Active modes glow and blend; distant/unused modes dissolve
+/// via Bayer dither into neutral gray.
 pub struct MorphVisual {
     texture: Option<TextureHandle>,
     pixels: Vec<Color32>,
     last_size: [usize; 2],
-    last_s1: f32,
-    last_s2: f32,
+    last_wc: f32,
+    last_wq: f32,
+    last_ws: f32,
     last_dark: bool,
     last_time: f64,
-    active_drag: u8, // 0 = none, 1 = s1 (top), 2 = s2 (bottom), 3 = slide Quantic window
-    slide_anchor_x: f32,
-    slide_s1_start: f32,
-    slide_s2_start: f32,
 }
 
 impl Default for MorphVisual {
@@ -1424,35 +1492,33 @@ impl MorphVisual {
             texture: None,
             pixels: Vec::new(),
             last_size: [0, 0],
-            last_s1: -1.0,
-            last_s2: -1.0,
+            last_wc: -1.0,
+            last_wq: -1.0,
+            last_ws: -1.0,
             last_dark: true,
             last_time: -1.0,
-            active_drag: 0,
-            slide_anchor_x: 0.0,
-            slide_s1_start: 0.0,
-            slide_s2_start: 0.0,
         }
     }
 
     pub fn invalidate_texture(&mut self) {
         self.texture = None;
         self.last_size = [0, 0];
-        self.last_s1 = -1.0;
-        self.last_s2 = -1.0;
+        self.last_wc = -1.0;
+        self.last_wq = -1.0;
+        self.last_ws = -1.0;
         self.last_time = -1.0;
     }
 
     #[inline]
-    fn write_dividers(
+    fn write_weights(
         morph_param: &FloatParam,
         morph_b_param: &FloatParam,
         setter: &ParamSetter,
-        s1: f32,
-        s2: f32,
+        wc: f32,
+        ws: f32,
     ) {
-        let m_a = (1.0 - s1.clamp(0.0, 1.0)).clamp(0.0, 1.0);
-        let m_b = s2.clamp(0.0, 1.0);
+        let m_a = (1.0 - wc.clamp(0.0, 1.0)).clamp(0.0, 1.0);
+        let m_b = (1.0 - ws.clamp(0.0, 1.0)).clamp(0.0, 1.0);
         setter.set_parameter_normalized(morph_param, m_a);
         setter.set_parameter_normalized(morph_b_param, m_b);
     }
@@ -1461,7 +1527,7 @@ impl MorphVisual {
     pub fn draw(
         &mut self,
         ui: &mut egui::Ui,
-        dither_surface: &mut DitherSurfacePainter,
+        _dither_surface: &mut DitherSurfacePainter,
         morph_param: &FloatParam,
         morph_b_param: &FloatParam,
         setter: &ParamSetter,
@@ -1476,7 +1542,7 @@ impl MorphVisual {
     ) {
         let raw_a = morph_param.modulated_normalized_value().clamp(0.0, 1.0);
         let raw_b = morph_b_param.modulated_normalized_value().clamp(0.0, 1.0);
-        let (w_c, w_q, w_s, s1, s2) = compute_3way_morph_weights(raw_a, raw_b);
+        let (w_c, w_q, w_s, _, _) = compute_3way_morph_weights(raw_a, raw_b);
         let energy = (audio_bass * 0.45 + audio_mid * 0.35 + audio_treble * 0.25).clamp(0.0, 1.0);
         let time = ui.input(|i| i.time);
         let reduce = is_reduce_motion(ui.ctx());
@@ -1486,513 +1552,337 @@ impl MorphVisual {
         } else {
             [134.0_f32, 142.0, 158.0]
         };
-        let blend_acc = |rgb: [f32; 3], w: f32| {
-            let k = (0.18 + w * 0.82).clamp(0.0, 1.0);
-            [
-                gray_rgb[0] + (rgb[0] - gray_rgb[0]) * k,
-                gray_rgb[1] + (rgb[1] - gray_rgb[1]) * k,
-                gray_rgb[2] + (rgb[2] - gray_rgb[2]) * k,
-            ]
+
+        let area = ui.max_rect();
+        let cx = area.center().x;
+        let tri_top = area.min.y + 18.0 * scale;
+        let tri_h = (area.height() - 34.0 * scale).clamp(48.0 * scale, 74.0 * scale);
+        let tri_hw = ((area.width() - 20.0 * scale) * 0.5).clamp(32.0 * scale, 44.0 * scale);
+        let vc = egui::pos2(cx, tri_top);
+        let vq = egui::pos2(cx - tri_hw, tri_top + tri_h);
+        let vs = egui::pos2(cx + tri_hw, tri_top + tri_h);
+
+        let lbl_c_rect = Rect::from_center_size(
+            egui::pos2(cx, area.min.y + 7.5 * scale),
+            egui::vec2(52.0 * scale, 14.0 * scale),
+        );
+        let lbl_q_rect = Rect::from_min_max(
+            egui::pos2(area.min.x, tri_top + tri_h + 2.0 * scale),
+            egui::pos2(cx - 2.0 * scale, area.max.y),
+        );
+        let lbl_s_rect = Rect::from_min_max(
+            egui::pos2(cx + 2.0 * scale, tri_top + tri_h + 2.0 * scale),
+            egui::pos2(area.max.x, area.max.y),
+        );
+
+        let resp_c = ui.interact(lbl_c_rect, egui::Id::new("morph_tri_lbl_c"), Sense::click());
+        let resp_q = ui.interact(lbl_q_rect, egui::Id::new("morph_tri_lbl_q"), Sense::click());
+        let resp_s = ui.interact(lbl_s_rect, egui::Id::new("morph_tri_lbl_s"), Sense::click());
+
+        let tri_hit_rect = Rect::from_min_max(
+            egui::pos2(vq.x - 6.0 * scale, vc.y - 4.0 * scale),
+            egui::pos2(vs.x + 6.0 * scale, vq.y + 4.0 * scale),
+        );
+        let resp = ui.interact(
+            tri_hit_rect,
+            egui::Id::new("morph_tri_pad"),
+            Sense::click_and_drag(),
+        );
+
+        let snap_target = if resp_c.clicked() {
+            Some((1.0, 0.0))
+        } else if resp_q.clicked() {
+            Some((0.0, 0.0))
+        } else if resp_s.clicked() {
+            Some((0.0, 1.0))
+        } else {
+            None
         };
+        if let Some((tc, ts)) = snap_target {
+            setter.begin_set_parameter(morph_param);
+            setter.begin_set_parameter(morph_b_param);
+            Self::write_weights(morph_param, morph_b_param, setter, tc, ts);
+            setter.end_set_parameter(morph_param);
+            setter.end_set_parameter(morph_b_param);
+        }
 
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 6.0 * scale;
-
-            let bc = ofv_pill_button(
-                ui,
-                dither_surface,
-                "CLOUD",
-                w_c > 0.94,
-                blend_acc(cloud_rgb, w_c),
-                palette,
-                22.0,
-                scale,
-                false,
-            );
-            if bc.hovered() {
-                set_hover_hint(
-                    ui.ctx(),
-                    "CLOUD",
-                    tr_ctx(
-                        ui.ctx(),
-                        "Snap 3-way Morph to 100% Cloud (0 ms PDC)",
-                        "Fija el Morph al 100% en Cloud (0 ms PDC)",
-                    ),
-                );
+        if resp.drag_started() {
+            setter.begin_set_parameter(morph_param);
+            setter.begin_set_parameter(morph_b_param);
+        }
+        if resp.dragged() {
+            if let Some(pos) = resp.interact_pointer_pos() {
+                let (nc, _nq, ns) = project_point_to_triangle_barycentric(pos.x, pos.y, vc, vq, vs);
+                Self::write_weights(morph_param, morph_b_param, setter, nc, ns);
             }
-            if bc.clicked() {
+        }
+        if resp.drag_stopped() {
+            setter.end_set_parameter(morph_param);
+            setter.end_set_parameter(morph_b_param);
+        }
+        if resp.double_clicked() {
+            setter.begin_set_parameter(morph_param);
+            setter.begin_set_parameter(morph_b_param);
+            Self::write_weights(morph_param, morph_b_param, setter, 1.0 / 3.0, 1.0 / 3.0);
+            setter.end_set_parameter(morph_param);
+            setter.end_set_parameter(morph_b_param);
+        } else if resp.clicked() {
+            if let Some(pos) = resp.interact_pointer_pos() {
+                let (nc, _nq, ns) = project_point_to_triangle_barycentric(pos.x, pos.y, vc, vq, vs);
                 setter.begin_set_parameter(morph_param);
                 setter.begin_set_parameter(morph_b_param);
-                Self::write_dividers(morph_param, morph_b_param, setter, 1.0, 1.0);
+                Self::write_weights(morph_param, morph_b_param, setter, nc, ns);
                 setter.end_set_parameter(morph_param);
                 setter.end_set_parameter(morph_b_param);
             }
+        }
 
-            let q_btn_w = 66.0 * scale;
-            let s_btn_w = 68.0 * scale;
-            let status_w = 82.0 * scale;
-            let reserve = q_btn_w + s_btn_w + status_w + 26.0 * scale;
-            let track_w = (ui.available_width() - reserve).max(120.0 * scale);
-            let track_h = 26.0 * scale;
-
-            let (rect, resp) =
-                ui.allocate_exact_size(egui::vec2(track_w, track_h), Sense::click_and_drag());
-            let pad_x = 7.0 * scale;
-            let inner_w = (rect.width() - pad_x * 2.0).max(16.0);
-            let inner_x0 = rect.min.x + pad_x;
-            let x_to_u = |x: f32| ((x - inner_x0) / inner_w).clamp(0.0, 1.0);
-            let u_to_x = |u: f32| inner_x0 + u.clamp(0.0, 1.0) * inner_w;
-
-            let x1 = u_to_x(s1);
-            let x2 = u_to_x(s2);
-            let cy = rect.center().y;
-            let handles_close = (x2 - x1).abs() < 20.0 * scale;
-
-            let pick_handle = |pos: egui::Pos2| -> u8 {
-                let d1 = (pos.x - x1).abs();
-                let d2 = (pos.x - x2).abs();
-                // Opposing tabs: when close or overlapping, upper half ALWAYS grabs TOP handle (s1),
-                // lower half ALWAYS grabs BOTTOM handle (s2) — effortless separation!
-                if handles_close && d1.min(d2) <= 18.0 * scale {
-                    if pos.y < cy {
-                        1
-                    } else {
-                        2
-                    }
-                } else if d1 <= 13.0 * scale && d1 <= d2 {
-                    1
-                } else if d2 <= 13.0 * scale {
-                    2
-                } else if pos.x > x1 + 13.0 * scale && pos.x < x2 - 13.0 * scale {
-                    3 // Slide the Quantic middle segment cleanly
-                } else if d1 < d2 {
-                    1
-                } else {
-                    2
-                }
-            };
-
-            if resp.drag_started() {
-                if let Some(pos) = resp.interact_pointer_pos() {
-                    let h = pick_handle(pos);
-                    self.active_drag = h;
-                    self.slide_anchor_x = pos.x;
-                    self.slide_s1_start = s1;
-                    self.slide_s2_start = s2;
-                    setter.begin_set_parameter(morph_param);
-                    setter.begin_set_parameter(morph_b_param);
-                }
-            }
-            if resp.dragged() && self.active_drag != 0 {
-                if let Some(pos) = resp.interact_pointer_pos() {
-                    match self.active_drag {
-                        1 => {
-                            let ns1 = x_to_u(pos.x);
-                            let ns2 = s2.max(ns1);
-                            Self::write_dividers(morph_param, morph_b_param, setter, ns1, ns2);
-                        }
-                        2 => {
-                            let ns2 = x_to_u(pos.x);
-                            let ns1 = s1.min(ns2);
-                            Self::write_dividers(morph_param, morph_b_param, setter, ns1, ns2);
-                        }
-                        3 => {
-                            let du = (pos.x - self.slide_anchor_x) / inner_w;
-                            let span = (self.slide_s2_start - self.slide_s1_start).clamp(0.0, 1.0);
-                            let ns1 = (self.slide_s1_start + du).clamp(0.0, 1.0 - span);
-                            let ns2 = (ns1 + span).clamp(0.0, 1.0);
-                            Self::write_dividers(morph_param, morph_b_param, setter, ns1, ns2);
-                        }
-                        _ => {}
-                    }
-                }
-            }
-            if resp.drag_stopped() && self.active_drag != 0 {
-                setter.end_set_parameter(morph_param);
-                setter.end_set_parameter(morph_b_param);
-                self.active_drag = 0;
-            }
-            if resp.clicked() && !resp.double_clicked() {
-                if let Some(pos) = resp.interact_pointer_pos() {
-                    let h = pick_handle(pos);
-                    if h == 1 || h == 2 {
-                        let u = x_to_u(pos.x);
-                        let (ns1, ns2) = if h == 1 {
-                            (u, s2.max(u))
-                        } else {
-                            (s1.min(u), u)
-                        };
-                        setter.begin_set_parameter(morph_param);
-                        setter.begin_set_parameter(morph_b_param);
-                        Self::write_dividers(morph_param, morph_b_param, setter, ns1, ns2);
-                        setter.end_set_parameter(morph_param);
-                        setter.end_set_parameter(morph_b_param);
-                    }
-                }
-            }
-            if resp.double_clicked() {
-                setter.begin_set_parameter(morph_param);
-                setter.begin_set_parameter(morph_b_param);
-                Self::write_dividers(morph_param, morph_b_param, setter, 1.0 / 3.0, 2.0 / 3.0);
-                setter.end_set_parameter(morph_param);
-                setter.end_set_parameter(morph_b_param);
-            }
-
-            let hover_pos = ui.input(|i| i.pointer.hover_pos()).filter(|p| rect.contains(*p));
-            let hover_h = if self.active_drag != 0 {
-                self.active_drag
+        let hovered = resp.hovered() || resp.dragged();
+        if hovered || resp_c.hovered() || resp_q.hovered() || resp_s.hovered() {
+            ui.ctx().set_cursor_icon(if hovered {
+                CursorIcon::Grab
             } else {
-                hover_pos.map(pick_handle).unwrap_or(0)
-            };
-            if hover_h != 0 {
-                ui.ctx().set_cursor_icon(if hover_h == 3 {
-                    CursorIcon::Grab
-                } else {
-                    CursorIcon::ResizeHorizontal
-                });
-            }
-            if resp.hovered() || self.active_drag != 0 {
-                set_hover_hint(
-                    ui.ctx(),
-                    "3-WAY MORPH",
-                    tr_ctx(
-                        ui.ctx(),
-                        "0 ms parallel mix: drag TOP handle (Cloud|Quantic) & BOTTOM handle (Quantic|Stretch). Dbl-click = 33/34/33",
-                        "Mezcla paralela 0 ms: asa SUPERIOR (Cloud|Quantic) e INFERIOR (Quantic|Stretch). Doble clic = 33/34/33",
-                    ),
-                );
-            }
-
-            // Centered Bayer 4x4 audio-reactive ribbon leaving crisp space above & below for opposing tabs
-            let ribbon_h = (13.0 * scale).round().max(8.0);
-            let ribbon_rect = Rect::from_min_max(
-                egui::pos2(inner_x0, cy - ribbon_h * 0.5),
-                egui::pos2(inner_x0 + inner_w, cy + ribbon_h * 0.5),
-            );
-            let cell = (2.0 * scale).round().max(2.0);
-            let tex_w = ((ribbon_rect.width() / cell).round() as usize).clamp(48, 640);
-            let tex_h = ((ribbon_rect.height() / cell).round() as usize).clamp(5, 24);
-            let size_changed = self.last_size != [tex_w, tex_h];
-            let anim_due = !reduce
-                && (energy > 0.015 || self.active_drag != 0)
-                && (self.last_time < 0.0 || (time - self.last_time) >= 0.032);
-
-            if self.texture.is_none()
-                || size_changed
-                || (s1 - self.last_s1).abs() > 0.002
-                || (s2 - self.last_s2).abs() > 0.002
-                || palette.is_dark != self.last_dark
-                || anim_due
-            {
-                if size_changed {
-                    self.last_size = [tex_w, tex_h];
-                    self.pixels.resize(tex_w * tex_h, Color32::TRANSPARENT);
-                }
-                self.last_s1 = s1;
-                self.last_s2 = s2;
-                self.last_dark = palette.is_dark;
-                self.last_time = time;
-
-                let mid = (tex_h as f32 - 1.0) * 0.5;
-                let t32 = time as f32;
-                let fade_half = 0.038_f32;
-                let col_boost = if palette.is_dark { 1.0 } else { 0.94 };
-
-                for x in 0..tex_w {
-                    let u = x as f32 / (tex_w - 1).max(1) as f32;
-                    // Smooth 3-zone color blend across boundaries s1 and s2
-                    let (mut rgb, band_e) = if u < s1 - fade_half {
-                        (cloud_rgb, audio_bass * 0.55 + audio_mid * 0.45)
-                    } else if u < s1 + fade_half && (s2 - s1) > 0.002 {
-                        let k = ((u - (s1 - fade_half)) / (2.0 * fade_half)).clamp(0.0, 1.0);
-                        (
-                            [
-                                cloud_rgb[0] + (quantic_rgb[0] - cloud_rgb[0]) * k,
-                                cloud_rgb[1] + (quantic_rgb[1] - cloud_rgb[1]) * k,
-                                cloud_rgb[2] + (quantic_rgb[2] - cloud_rgb[2]) * k,
-                            ],
-                            audio_mid,
-                        )
-                    } else if u < s2 - fade_half {
-                        (quantic_rgb, audio_mid * 0.55 + audio_treble * 0.45)
-                    } else if u < s2 + fade_half {
-                        let left_rgb = if (s2 - s1) > 0.002 {
-                            quantic_rgb
-                        } else {
-                            cloud_rgb
-                        };
-                        let k = ((u - (s2 - fade_half)) / (2.0 * fade_half)).clamp(0.0, 1.0);
-                        (
-                            [
-                                left_rgb[0] + (stretch_rgb[0] - left_rgb[0]) * k,
-                                left_rgb[1] + (stretch_rgb[1] - left_rgb[1]) * k,
-                                left_rgb[2] + (stretch_rgb[2] - left_rgb[2]) * k,
-                            ],
-                            audio_mid * 0.4 + audio_treble * 0.6,
-                        )
-                    } else {
-                        (stretch_rgb, audio_bass * 0.35 + audio_treble * 0.65)
-                    };
-
-                    // Live audio-reactive wave breathing & shimmer pulse along the Bayer halftone
-                    let wave = if reduce {
-                        0.0
-                    } else {
-                        let freq_ripple = (u * 22.0 - t32 * (3.2 + energy * 7.5)).sin() * 0.5 + 0.5;
-                        freq_ripple * (0.08 + band_e * 0.52)
-                    };
-                    let crest = (band_e * 0.45 + wave * 0.45).clamp(0.0, 0.72);
-                    for c in &mut rgb {
-                        *c = (*c + (255.0 - *c) * crest * if palette.is_dark { 0.45 } else { 0.08 })
-                            .clamp(0.0, 255.0);
-                    }
-                    let breath_scale = (0.76 + band_e * 0.28 + wave * 0.24).clamp(0.68, 1.0);
-
-                    for y in 0..tex_h {
-                        let yd = if mid > 0.0 {
-                            (y as f32 - mid).abs() / mid
-                        } else {
-                            0.0
-                        };
-                        let thr = BAYER_4X4[((y & 3) << 2) + (x & 3)];
-                        let y_cov = ((1.0 - (yd / breath_scale).powf(1.55)) * 1.15).clamp(0.0, 1.0);
-                        // Add crisp Bayer shimmer crest at zone borders
-                        let d_edge = (u - s1).abs().min((u - s2).abs());
-                        let seam_glow = if d_edge < 0.018 { 0.28 } else { 0.0 };
-                        let cov = (y_cov * (0.58 + band_e * 0.34 + wave * 0.22) + seam_glow)
-                            .clamp(0.0, 1.0);
-
-                        self.pixels[y * tex_w + x] = if cov > thr {
-                            let alpha = ((150.0 + cov * 105.0) * col_boost).clamp(90.0, 255.0) as u8;
-                            accent_color(rgb, alpha)
-                        } else {
-                            Color32::TRANSPARENT
-                        };
-                    }
-                }
-                let img = ColorImage {
-                    size: [tex_w, tex_h],
-                    pixels: self.pixels.clone(),
-                };
-                let opts = TextureOptions {
-                    magnification: TextureFilter::Nearest,
-                    minification: TextureFilter::Nearest,
-                    wrap_mode: TextureWrapMode::ClampToEdge,
-                    ..Default::default()
-                };
-                if size_changed || self.texture.is_none() {
-                    self.texture = Some(ui.ctx().load_texture("ofv_morph_dither", img, opts));
-                } else if let Some(tex) = &mut self.texture {
-                    tex.set(img, opts);
-                }
-            }
-
-            let painter = ui.painter();
-            painter.rect_filled(
-                Rect::from_min_max(
-                    egui::pos2(rect.min.x, cy - ribbon_h * 0.5 - 1.5 * scale),
-                    egui::pos2(rect.max.x, cy + ribbon_h * 0.5 + 1.5 * scale),
-                ),
-                2.5 * scale,
-                palette.well_fill,
-            );
-
-            if let Some(tex) = &self.texture {
-                painter.image(
-                    tex.id(),
-                    ribbon_rect,
-                    Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
-                    Color32::WHITE,
-                );
-            }
-
-            // Draw subtle animated divider lines + opposing TOP (`s1`) and BOTTOM (`s2`) handles
-            let anim_x1 = ui.ctx().animate_value_with_time(
-                resp.id.with("x1"),
-                x1,
-                if self.active_drag == 1 || self.active_drag == 3 {
-                    0.0
-                } else {
-                    anim_time(ui.ctx(), 0.08)
-                },
-            );
-            let anim_x2 = ui.ctx().animate_value_with_time(
-                resp.id.with("x2"),
-                x2,
-                if self.active_drag == 2 || self.active_drag == 3 {
-                    0.0
-                } else {
-                    anim_time(ui.ctx(), 0.08)
-                },
-            );
-
-            let h1_t = ui.ctx().animate_bool_with_time(
-                resp.id.with("h1"),
-                hover_h == 1 || hover_h == 3,
-                anim_time(ui.ctx(), 0.12),
-            );
-            let h2_t = ui.ctx().animate_bool_with_time(
-                resp.id.with("h2"),
-                hover_h == 2 || hover_h == 3,
-                anim_time(ui.ctx(), 0.12),
-            );
-
-            // Handle 1 (`s1`): Cloud | Quantic — protrudes ABOVE the ribbon
-            let col1 = accent_color(cloud_rgb, 255);
-            let line1_w = (1.6 + h1_t * 1.0) * scale;
-            painter.rect_filled(
-                Rect::from_min_max(
-                    egui::pos2(anim_x1 - line1_w * 0.5, rect.min.y + 5.0 * scale),
-                    egui::pos2(anim_x1 + line1_w * 0.5, cy + ribbon_h * 0.5 + 1.0 * scale),
-                ),
-                0.0,
-                lerp_color(palette.text_primary, col1, h1_t * 0.45),
-            );
-            let tw1 = (5.0 + h1_t * 1.4) * scale;
-            let top_tip = cy - ribbon_h * 0.5 + 1.2 * scale;
-            let top_base = rect.min.y + 0.5 * scale;
-            if h1_t > 0.04 {
-                paint_square_radial_dither(
-                    painter,
-                    egui::pos2(anim_x1, (top_base + top_tip) * 0.5),
-                    (8.0 + h1_t * 3.0) * scale,
-                    accent_color(cloud_rgb, (95.0 * h1_t) as u8),
-                    scale,
-                );
-            }
-            painter.add(egui::Shape::convex_polygon(
-                vec![
-                    egui::pos2(anim_x1 - tw1, top_base),
-                    egui::pos2(anim_x1 + tw1, top_base),
-                    egui::pos2(anim_x1 + tw1, top_tip - 3.0 * scale),
-                    egui::pos2(anim_x1, top_tip + 0.8 * scale),
-                    egui::pos2(anim_x1 - tw1, top_tip - 3.0 * scale),
-                ],
-                lerp_color(col1, palette.text_primary, h1_t * 0.3),
-                Stroke::new(0.9 * scale, palette.text_primary),
-            ));
-
-            // Handle 2 (`s2`): Quantic | Stretch — protrudes BELOW the ribbon
-            let col2 = accent_color(stretch_rgb, 255);
-            let line2_w = (1.6 + h2_t * 1.0) * scale;
-            painter.rect_filled(
-                Rect::from_min_max(
-                    egui::pos2(anim_x2 - line2_w * 0.5, cy - ribbon_h * 0.5 - 1.0 * scale),
-                    egui::pos2(anim_x2 + line2_w * 0.5, rect.max.y - 5.0 * scale),
-                ),
-                0.0,
-                lerp_color(palette.text_primary, col2, h2_t * 0.45),
-            );
-            let tw2 = (5.0 + h2_t * 1.4) * scale;
-            let bot_tip = cy + ribbon_h * 0.5 - 1.2 * scale;
-            let bot_base = rect.max.y - 0.5 * scale;
-            if h2_t > 0.04 {
-                paint_square_radial_dither(
-                    painter,
-                    egui::pos2(anim_x2, (bot_base + bot_tip) * 0.5),
-                    (8.0 + h2_t * 3.0) * scale,
-                    accent_color(stretch_rgb, (95.0 * h2_t) as u8),
-                    scale,
-                );
-            }
-            painter.add(egui::Shape::convex_polygon(
-                vec![
-                    egui::pos2(anim_x2 - tw2, bot_base),
-                    egui::pos2(anim_x2 + tw2, bot_base),
-                    egui::pos2(anim_x2 + tw2, bot_tip + 3.0 * scale),
-                    egui::pos2(anim_x2, bot_tip - 0.8 * scale),
-                    egui::pos2(anim_x2 - tw2, bot_tip + 3.0 * scale),
-                ],
-                lerp_color(col2, palette.text_primary, h2_t * 0.3),
-                Stroke::new(0.9 * scale, palette.text_primary),
-            ));
-
-            let bq = ofv_pill_button(
-                ui,
-                dither_surface,
-                "QUANTIC",
-                w_q > 0.94,
-                blend_acc(quantic_rgb, w_q),
-                palette,
-                22.0,
-                scale,
-                false,
-            );
-            if bq.hovered() {
-                set_hover_hint(
-                    ui.ctx(),
-                    "QUANTIC",
-                    tr_ctx(
-                        ui.ctx(),
-                        "Snap 3-way Morph to 100% Quantic (0 ms PDC)",
-                        "Fija el Morph al 100% en Quantic (0 ms PDC)",
-                    ),
-                );
-            }
-            if bq.clicked() {
-                setter.begin_set_parameter(morph_param);
-                setter.begin_set_parameter(morph_b_param);
-                Self::write_dividers(morph_param, morph_b_param, setter, 0.0, 1.0);
-                setter.end_set_parameter(morph_param);
-                setter.end_set_parameter(morph_b_param);
-            }
-
-            let bs = ofv_pill_button(
-                ui,
-                dither_surface,
-                "STRETCH",
-                w_s > 0.94,
-                blend_acc(stretch_rgb, w_s),
-                palette,
-                22.0,
-                scale,
-                false,
-            );
-            if bs.hovered() {
-                set_hover_hint(
-                    ui.ctx(),
-                    "STRETCH",
-                    tr_ctx(
-                        ui.ctx(),
-                        "Snap 3-way Morph to 100% Stretch N=16384 (0 ms PDC)",
-                        "Fija el Morph al 100% en Stretch N=16384 (0 ms PDC)",
-                    ),
-                );
-            }
-            if bs.clicked() {
-                setter.begin_set_parameter(morph_param);
-                setter.begin_set_parameter(morph_b_param);
-                Self::write_dividers(morph_param, morph_b_param, setter, 0.0, 0.0);
-                setter.end_set_parameter(morph_param);
-                setter.end_set_parameter(morph_b_param);
-            }
-
-            // Crisp live C/Q/S integer percentages summing strictly to 100
+                CursorIcon::PointingHand
+            });
             let pc = (w_c * 100.0).round() as i32;
             let ps = (w_s * 100.0).round() as i32;
             let pq = (100 - pc - ps).max(0);
-            let status_txt = format!("{pc:>2}/{pq:>2}/{ps:<2}");
-            let (srect, sresp) =
-                ui.allocate_exact_size(egui::vec2(status_w, 22.0 * scale), Sense::hover());
-            if sresp.hovered() {
-                set_hover_hint(
-                    ui.ctx(),
-                    "C / Q / S",
-                    tr_ctx(
-                        ui.ctx(),
-                        "Live equal-power blend percentages: Cloud / Quantic / Stretch",
-                        "Porcentajes en vivo: Cloud / Quantic / Stretch",
-                    ),
-                );
+            let hint = if tr_ctx(ui.ctx(), "EN", "ES") == "ES" {
+                format!("CLOUD {pc}% · QUANTIC {pq}% · STRETCH {ps}% (doble clic = 33/34/33)")
+            } else {
+                format!("CLOUD {pc}% · QUANTIC {pq}% · STRETCH {ps}% (dbl-click = 33/34/33)")
+            };
+            set_hover_hint(ui.ctx(), "MORPH", &hint);
+        }
+
+        let tex_rect = Rect::from_min_max(egui::pos2(vq.x, vc.y), egui::pos2(vs.x, vq.y));
+        let cell = (2.0 * scale).round().max(2.0);
+        let tex_w = ((tex_rect.width() / cell).round() as usize).clamp(24, 160);
+        let tex_h = ((tex_rect.height() / cell).round() as usize).clamp(20, 140);
+        let size_changed = self.last_size != [tex_w, tex_h];
+        let anim_due = !reduce
+            && (energy > 0.015 || resp.dragged())
+            && (self.last_time < 0.0 || (time - self.last_time) >= 0.032);
+
+        if self.texture.is_none()
+            || size_changed
+            || (w_c - self.last_wc).abs() > 0.002
+            || (w_q - self.last_wq).abs() > 0.002
+            || (w_s - self.last_ws).abs() > 0.002
+            || palette.is_dark != self.last_dark
+            || anim_due
+        {
+            if size_changed {
+                self.last_size = [tex_w, tex_h];
+                self.pixels.resize(tex_w * tex_h, Color32::TRANSPARENT);
             }
-            ui.painter().text(
-                egui::pos2(srect.max.x, srect.center().y),
-                egui::Align2::RIGHT_CENTER,
-                status_txt,
-                font_control(scale),
-                palette.text_secondary,
+            self.last_wc = w_c;
+            self.last_wq = w_q;
+            self.last_ws = w_s;
+            self.last_dark = palette.is_dark;
+            self.last_time = time;
+
+            let lvc = egui::pos2(0.5, 0.0);
+            let lvq = egui::pos2(0.0, 1.0);
+            let lvs = egui::pos2(1.0, 1.0);
+            let lpuck = egui::pos2(
+                w_c * lvc.x + w_q * lvq.x + w_s * lvs.x,
+                w_c * lvc.y + w_q * lvq.y + w_s * lvs.y,
             );
-        });
+            let det = (lvq.y - lvs.y) * (lvc.x - lvs.x) + (lvs.x - lvq.x) * (lvc.y - lvs.y);
+            let inv_det = 1.0 / det;
+            let t32 = time as f32;
+
+            for y in 0..tex_h {
+                let uy = (y as f32 + 0.5) / tex_h as f32;
+                for x in 0..tex_w {
+                    let ux = (x as f32 + 0.5) / tex_w as f32;
+                    let bc =
+                        ((lvq.y - lvs.y) * (ux - lvs.x) + (lvs.x - lvq.x) * (uy - lvs.y)) * inv_det;
+                    let bq =
+                        ((lvs.y - lvc.y) * (ux - lvs.x) + (lvc.x - lvs.x) * (uy - lvs.y)) * inv_det;
+                    let bs = 1.0 - bc - bq;
+                    let edge_min = bc.min(bq).min(bs);
+                    if edge_min < -0.015 {
+                        self.pixels[y * tex_w + x] = Color32::TRANSPARENT;
+                        continue;
+                    }
+
+                    let bc_c = bc.max(0.0);
+                    let bq_c = bq.max(0.0);
+                    let bs_c = bs.max(0.0);
+                    let bsum = (bc_c + bq_c + bs_c).max(1e-5);
+                    let nc = bc_c / bsum;
+                    let nq = bq_c / bsum;
+                    let ns = bs_c / bsum;
+
+                    let spatial_rgb = [
+                        nc * cloud_rgb[0] + nq * quantic_rgb[0] + ns * stretch_rgb[0],
+                        nc * cloud_rgb[1] + nq * quantic_rgb[1] + ns * stretch_rgb[1],
+                        nc * cloud_rgb[2] + nq * quantic_rgb[2] + ns * stretch_rgb[2],
+                    ];
+
+                    let dx = ux - lpuck.x;
+                    let dy = uy - lpuck.y;
+                    let dist = (dx * dx + dy * dy).sqrt();
+                    let prox = (1.0 - dist / 0.78).clamp(0.0, 1.0).powf(1.25);
+                    let active_w = (nc * w_c + nq * w_q + ns * w_s).clamp(0.0, 1.0);
+                    let ripple = if reduce {
+                        0.0
+                    } else {
+                        ((dist * 16.0 - t32 * (3.2 + energy * 7.5)).sin() * 0.5 + 0.5)
+                            * energy
+                            * 0.22
+                    };
+                    let color_str = (prox * 0.72 + active_w.sqrt() * 0.36 + ripple).clamp(0.0, 1.0);
+                    let thr = BAYER_4X4[((y & 3) << 2) + (x & 3)];
+
+                    let edge_cov = ((edge_min + 0.015) / 0.085).clamp(0.0, 1.0);
+                    let fill_cov = (0.34 + color_str * 0.66) * edge_cov;
+                    if fill_cov <= thr {
+                        self.pixels[y * tex_w + x] = Color32::TRANSPARENT;
+                    } else {
+                        let use_color = color_str > thr * 0.90;
+                        let rgb = if use_color {
+                            let sat = 0.24 + 0.76 * color_str;
+                            [
+                                gray_rgb[0] + (spatial_rgb[0] - gray_rgb[0]) * sat,
+                                gray_rgb[1] + (spatial_rgb[1] - gray_rgb[1]) * sat,
+                                gray_rgb[2] + (spatial_rgb[2] - gray_rgb[2]) * sat,
+                            ]
+                        } else {
+                            gray_rgb
+                        };
+                        let alpha = if use_color {
+                            (130.0 + color_str * 125.0).clamp(80.0, 255.0) as u8
+                        } else {
+                            (58.0 + (1.0 - dist).clamp(0.0, 1.0) * 62.0).clamp(42.0, 140.0) as u8
+                        };
+                        self.pixels[y * tex_w + x] = accent_color(rgb, alpha);
+                    }
+                }
+            }
+            let img = ColorImage {
+                size: [tex_w, tex_h],
+                pixels: self.pixels.clone(),
+            };
+            let opts = TextureOptions {
+                magnification: TextureFilter::Nearest,
+                minification: TextureFilter::Nearest,
+                wrap_mode: TextureWrapMode::ClampToEdge,
+                ..Default::default()
+            };
+            if size_changed || self.texture.is_none() {
+                self.texture = Some(ui.ctx().load_texture("ofv_morph_dither", img, opts));
+            } else if let Some(tex) = &mut self.texture {
+                tex.set(img, opts);
+            }
+        }
+
+        let painter = ui.painter();
+        painter.add(egui::Shape::convex_polygon(
+            vec![vc, vq, vs],
+            palette.well_fill,
+            Stroke::NONE,
+        ));
+        if let Some(tex) = &self.texture {
+            painter.image(
+                tex.id(),
+                tex_rect,
+                Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                Color32::WHITE,
+            );
+        }
+
+        let edge_stroke = |rgb_a: [f32; 3], rgb_b: [f32; 3], wa: f32, wb: f32| {
+            let act = (wa + wb).clamp(0.0, 1.0);
+            let mix = [
+                (rgb_a[0] * (wa + 0.05) + rgb_b[0] * (wb + 0.05)) / (wa + wb + 0.10),
+                (rgb_a[1] * (wa + 0.05) + rgb_b[1] * (wb + 0.05)) / (wa + wb + 0.10),
+                (rgb_a[2] * (wa + 0.05) + rgb_b[2] * (wb + 0.05)) / (wa + wb + 0.10),
+            ];
+            let col = lerp_color(palette.border_strong, accent_color(mix, 210), act * 0.75);
+            Stroke::new(1.0 * scale, col)
+        };
+        painter.line_segment([vc, vq], edge_stroke(cloud_rgb, quantic_rgb, w_c, w_q));
+        painter.line_segment([vq, vs], edge_stroke(quantic_rgb, stretch_rgb, w_q, w_s));
+        painter.line_segment([vs, vc], edge_stroke(stretch_rgb, cloud_rgb, w_s, w_c));
+
+        for (vpos, vrgb, vw) in [
+            (vc, cloud_rgb, w_c),
+            (vq, quantic_rgb, w_q),
+            (vs, stretch_rgb, w_s),
+        ] {
+            let col = lerp_color(
+                accent_color(gray_rgb, 180),
+                accent_color(vrgb, 255),
+                vw.powf(0.55),
+            );
+            painter.circle_filled(vpos, (2.2 + vw * 1.1) * scale, col);
+        }
+
+        let anim_wc = ui.ctx().animate_value_with_time(
+            resp.id.with("wc"),
+            w_c,
+            if resp.dragged() { 0.0 } else { anim_time(ui.ctx(), 0.08) },
+        );
+        let anim_wq = ui.ctx().animate_value_with_time(
+            resp.id.with("wq"),
+            w_q,
+            if resp.dragged() { 0.0 } else { anim_time(ui.ctx(), 0.08) },
+        );
+        let anim_ws = (1.0 - anim_wc - anim_wq).clamp(0.0, 1.0);
+        let puck = egui::pos2(
+            anim_wc * vc.x + anim_wq * vq.x + anim_ws * vs.x,
+            anim_wc * vc.y + anim_wq * vq.y + anim_ws * vs.y,
+        );
+        let puck_rgb = [
+            w_c * cloud_rgb[0] + w_q * quantic_rgb[0] + w_s * stretch_rgb[0],
+            w_c * cloud_rgb[1] + w_q * quantic_rgb[1] + w_s * stretch_rgb[1],
+            w_c * cloud_rgb[2] + w_q * quantic_rgb[2] + w_s * stretch_rgb[2],
+        ];
+        let hover_t = ui.ctx().animate_bool_with_time(
+            resp.id.with("h"),
+            hovered,
+            anim_time(ui.ctx(), 0.14),
+        );
+        paint_square_radial_dither(
+            painter,
+            puck,
+            (9.5 + hover_t * 4.5 + energy * 2.5) * scale,
+            accent_color(puck_rgb, (105.0 + hover_t * 90.0) as u8),
+            scale,
+        );
+        let puck_r = (4.2 + hover_t * 1.1) * scale;
+        painter.circle_filled(puck, puck_r, accent_color(puck_rgb, 255));
+        painter.circle_stroke(puck, puck_r, Stroke::new(1.35 * scale, palette.text_primary));
+
+        let lbl_col = |vrgb: [f32; 3], vw: f32, hov: bool| {
+            let k = (vw.powf(0.55) + if hov { 0.35 } else { 0.0 }).clamp(0.0, 1.0);
+            lerp_color(palette.text_muted, accent_color(vrgb, 255), k)
+        };
+        let lbl_font = font_micro(scale * 0.86);
+        painter.text(
+            lbl_c_rect.center(),
+            egui::Align2::CENTER_CENTER,
+            "CLOUD",
+            lbl_font.clone(),
+            lbl_col(cloud_rgb, w_c, resp_c.hovered()),
+        );
+        painter.text(
+            egui::pos2(lbl_q_rect.min.x + 1.0 * scale, lbl_q_rect.center().y),
+            egui::Align2::LEFT_CENTER,
+            "QUANTIC",
+            lbl_font.clone(),
+            lbl_col(quantic_rgb, w_q, resp_q.hovered()),
+        );
+        painter.text(
+            egui::pos2(lbl_s_rect.max.x - 1.0 * scale, lbl_s_rect.center().y),
+            egui::Align2::RIGHT_CENTER,
+            "STRETCH",
+            lbl_font,
+            lbl_col(stretch_rgb, w_s, resp_s.hovered()),
+        );
     }
 }
 
@@ -2208,7 +2098,7 @@ pub fn ofv_grain_envelope_editor(
                         .font(font_control(scale))
                         .color(palette.text_primary),
                 )
-                .width(74.0 * scale)
+                .width(66.0 * scale)
                 .height(190.0 * scale)
                 .show_ui(ui, |ui| {
                     for (vi, &vname) in variants.iter().enumerate() {

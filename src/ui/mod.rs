@@ -461,9 +461,9 @@ pub fn draw_ui(
                 &state.fx_halos,
             );
 
-            // Exact feather-safe vertical budget inside BASE_WIDTH x base_h (compact 650 / expanded 936):
-            // 30 + 10 + 128 + 10 + 114 + 14 + 26 + 10 + rack_h (108 or 394) + 12 + 100 + 10 + 34
-            let fixed_h = (30.0 + 10.0 + 128.0 + 10.0 + 114.0 + 14.0 + 26.0 + 10.0 + 12.0 + 100.0 + 10.0 + 34.0) * s;
+            // Exact feather-safe vertical budget inside BASE_WIDTH x base_h (Morph Triangle sits inline on Row 3!):
+            // 30 + 10 + 128 + 10 + 122 + 14 + rack_h + 12 + 100 + 10 + 34
+            let fixed_h = (30.0 + 10.0 + 128.0 + 10.0 + 122.0 + 14.0 + 12.0 + 100.0 + 10.0 + 34.0) * s;
             let rack_h = (content_rect.height() - fixed_h).max(92.0 * s);
 
             let mut y = content_rect.min.y;
@@ -475,11 +475,15 @@ pub fn draw_ui(
             let rect_timeline = Rect::from_min_size(egui::pos2(x, y), egui::vec2(cw, 128.0 * s));
             y += (128.0 + 10.0) * s;
 
-            // Dynamic animated Engine Controls width with constant 9*s knob spacing across all modes
+            // Dynamic animated Engine Controls + paired 2D Morph Triangle right beside Grain Shape
+            let tri_w = 128.0 * s;
+            let tri_gap = 10.0 * s;
+            let eng_h = 122.0 * s;
+            let max_eng_w = (cw - tri_w - tri_gap).max(480.0 * s);
             let target_eng_w = match active_engine {
-                EngineMode::Cloud => (1013.0 * s).min(cw),
-                EngineMode::Quantic => (915.0 * s).min(cw),
-                EngineMode::Stretch => (523.0 * s).min(cw),
+                EngineMode::Cloud => (936.0 * s).min(max_eng_w),
+                EngineMode::Quantic => (846.0 * s).min(max_eng_w),
+                EngineMode::Stretch => (523.0 * s).min(max_eng_w),
             };
             let anim_eng_w = ctx
                 .animate_value_with_time(
@@ -487,14 +491,16 @@ pub fn draw_ui(
                     target_eng_w,
                     anim_time(ctx, 0.22),
                 )
-                .clamp(480.0 * s, cw);
-            let eng_x = content_rect.center().x - anim_eng_w * 0.5;
+                .clamp(480.0 * s, max_eng_w);
+            let row3_w = anim_eng_w + tri_gap + tri_w;
+            let eng_x = content_rect.center().x - row3_w * 0.5;
             let rect_engine =
-                Rect::from_min_size(egui::pos2(eng_x, y), egui::vec2(anim_eng_w, 114.0 * s));
-            y += (114.0 + 14.0) * s;
-
-            let rect_morph = Rect::from_min_size(egui::pos2(x, y), egui::vec2(cw, 26.0 * s));
-            y += (26.0 + 10.0) * s;
+                Rect::from_min_size(egui::pos2(eng_x, y), egui::vec2(anim_eng_w, eng_h));
+            let rect_morph_tri = Rect::from_min_size(
+                egui::pos2(rect_engine.max.x + tri_gap, y),
+                egui::vec2(tri_w, eng_h),
+            );
+            y += eng_h + 14.0 * s;
 
             let rect_rack = Rect::from_min_size(egui::pos2(x, y), egui::vec2(cw, rack_h));
             y += rack_h + 12.0 * s;
@@ -521,7 +527,7 @@ pub fn draw_ui(
                 rect_header,
                 rect_timeline,
                 rect_engine,
-                rect_morph,
+                rect_morph_tri,
                 rect_rack,
                 rect_master_meter,
                 rect_master_knobs,
@@ -1169,11 +1175,20 @@ pub fn draw_ui(
                 ),
             }
 
-            // ===== 4. AUDIO-REACTIVE 3-WAY BAYER 4x4 MORPH RIBBON =====
+            // ===== 4. 2D BAYER 4x4 MORPH TRIANGLE (INLINE RIGHT OF ENGINE CONTROLS) =====
+            let p_tri = ui.painter_at(rect_morph_tri);
+            state.dither_surface.paint_surface(
+                ctx,
+                &p_tri,
+                rect_morph_tri,
+                palette.surface_fill,
+                cell_px,
+            );
+            let tri_inner = rect_morph_tri.shrink(6.0 * s);
             let mut morph_ui = ui.new_child(
                 egui::UiBuilder::new()
-                    .max_rect(rect_morph)
-                    .layout(egui::Layout::left_to_right(egui::Align::Center)),
+                    .max_rect(tri_inner)
+                    .layout(egui::Layout::top_down(egui::Align::Center)),
             );
             state.morph_vis.draw(
                 &mut morph_ui,
@@ -1641,9 +1656,9 @@ fn draw_cloud_deck(
     let grains_txt = format!("{active_g}/{max_g}");
     let gap = ENGINE_KNOB_GAP * s;
     let knobs_w = 10.0 * KNOB_SLOT_W * s + 9.0 * gap;
-    let combo_w = 80.0 * s;
-    let env_w = 248.0 * s;
-    let col_gap = 18.0 * s;
+    let combo_w = 74.0 * s;
+    let env_w = 182.0 * s;
+    let col_gap = 12.0 * s;
     let total_w = knobs_w + col_gap + combo_w + col_gap + env_w;
     let start_x = eng_inner.center().x - total_w * 0.5;
     let cy = eng_inner.center().y;
@@ -1681,8 +1696,8 @@ fn draw_cloud_deck(
             .layout(egui::Layout::top_down(egui::Align::LEFT)),
     );
     cui.spacing_mut().item_spacing.y = 6.0 * s;
-    ofv_enum_combo(&mut cui, "cl_sync", "Sync", tr(lang, "Lock grain duration to host BPM note division", "Sincroniza la duración del grano al BPM"), &params.cloud_sync, setter, 78.0, accent, palette, s);
-    ofv_enum_combo(&mut cui, "cl_scale", tr(lang, "Scale", "Escala"), tr(lang, "Musical scale quantizer for Pitch Spray intervals", "Escala musical para la variación de tono"), &params.cloud_scale, setter, 78.0, accent, palette, s);
+    ofv_enum_combo(&mut cui, "cl_sync", "Sync", tr(lang, "Lock grain duration to host BPM note division", "Sincroniza la duración del grano al BPM"), &params.cloud_sync, setter, 72.0, accent, palette, s);
+    ofv_enum_combo(&mut cui, "cl_scale", tr(lang, "Scale", "Escala"), tr(lang, "Musical scale quantizer for Pitch Spray intervals", "Escala musical para la variación de tono"), &params.cloud_scale, setter, 72.0, accent, palette, s);
 
     let env_h = 74.0 * s;
     let env_rect = Rect::from_min_size(
@@ -1722,8 +1737,8 @@ fn draw_quantic_deck(
 ) {
     let gap = ENGINE_KNOB_GAP * s;
     let knobs_w = 10.0 * KNOB_SLOT_W * s + 9.0 * gap;
-    let env_w = 248.0 * s;
-    let col_gap = 18.0 * s;
+    let env_w = 182.0 * s;
+    let col_gap = 14.0 * s;
     let total_w = knobs_w + col_gap + env_w;
     let start_x = eng_inner.center().x - total_w * 0.5;
     let cy = eng_inner.center().y;
@@ -2305,7 +2320,7 @@ mod tests {
         let mut state = EditorState::default();
         state.initialized = true;
 
-        let mut measure = |mode: EngineMode, base_t: f64| -> Rect {
+        let mut measure = |mode: EngineMode, base_t: f64| -> (Rect, Rect) {
             let mut p = OfvGrainParams::default();
             p.engine = EnumParam::new("Engine", mode);
             let p = Arc::new(p);
@@ -2324,20 +2339,21 @@ mod tests {
                     base_t + step as f64 * 0.05,
                 );
             }
-            state.last_panel_rects[2]
+            (state.last_panel_rects[2], state.last_panel_rects[3])
         };
 
-        let r_cloud = measure(EngineMode::Cloud, 0.1);
-        let r_quantic = measure(EngineMode::Quantic, 2.0);
-        let r_stretch = measure(EngineMode::Stretch, 4.0);
+        let (r_cloud, t_cloud) = measure(EngineMode::Cloud, 0.1);
+        let (r_quantic, t_quantic) = measure(EngineMode::Quantic, 2.0);
+        let (r_stretch, t_stretch) = measure(EngineMode::Stretch, 4.0);
 
         assert!(r_cloud.width() > r_quantic.width() + 80.0);
         assert!(r_quantic.width() > r_stretch.width() + 250.0);
 
-        // Centered around stage horizontal midpoint (700.0)
-        assert!((r_cloud.center().x - 700.0).abs() < 2.0);
-        assert!((r_quantic.center().x - 700.0).abs() < 2.0);
-        assert!((r_stretch.center().x - 700.0).abs() < 2.0);
+        for (re, rt) in [(r_cloud, t_cloud), (r_quantic, t_quantic), (r_stretch, t_stretch)] {
+            assert!(rt.min.x > re.max.x, "Morph triangle must sit strictly right of engine panel");
+            let pair_cx = 0.5 * (re.min.x + rt.max.x);
+            assert!((pair_cx - 700.0).abs() < 2.0, "Engine+Morph row center drifted: {pair_cx}");
+        }
 
         // Preset browser open with saving_mode active in both dark & light
         state.preset_browser.open = true;
