@@ -445,16 +445,66 @@ fn signed_pct_formatter() -> Arc<dyn Fn(f32) -> String + Send + Sync> {
     Arc::new(|v| format!("{:+.0}%", v * 100.0))
 }
 
+fn signed_pct_parser() -> Arc<dyn Fn(&str) -> Option<f32> + Send + Sync> {
+    Arc::new(|s| {
+        s.trim()
+            .trim_end_matches('%')
+            .trim()
+            .parse::<f32>()
+            .ok()
+            .map(|v| (v / 100.0).clamp(-1.0, 1.0))
+    })
+}
+
 fn st_formatter() -> Arc<dyn Fn(f32) -> String + Send + Sync> {
     Arc::new(|v| format!("{:+.1} st", v))
+}
+
+fn st_parser() -> Arc<dyn Fn(&str) -> Option<f32> + Send + Sync> {
+    Arc::new(|s| {
+        let lower = s.trim().to_ascii_lowercase();
+        let cleaned = lower
+            .trim_end_matches("semitones")
+            .trim_end_matches("semi")
+            .trim_end_matches("st")
+            .trim();
+        cleaned.parse::<f32>().ok()
+    })
 }
 
 fn ms_formatter() -> Arc<dyn Fn(f32) -> String + Send + Sync> {
     Arc::new(|v| format!("{:.0} ms", v))
 }
 
+fn ms_parser() -> Arc<dyn Fn(&str) -> Option<f32> + Send + Sync> {
+    Arc::new(|s| {
+        let lower = s.trim().to_ascii_lowercase();
+        let cleaned = lower.trim_end_matches("ms").trim();
+        cleaned.parse::<f32>().ok()
+    })
+}
+
 fn db_formatter() -> Arc<dyn Fn(f32) -> String + Send + Sync> {
     Arc::new(|v| format!("{:+.1} dB", v))
+}
+
+fn db_parser() -> Arc<dyn Fn(&str) -> Option<f32> + Send + Sync> {
+    Arc::new(|s| {
+        let lower = s.trim().to_ascii_lowercase();
+        let cleaned = lower.trim_end_matches("db").trim();
+        cleaned.parse::<f32>().ok()
+    })
+}
+
+fn hz_parser() -> Arc<dyn Fn(&str) -> Option<f32> + Send + Sync> {
+    Arc::new(|s| {
+        let lower = s.trim().to_ascii_lowercase();
+        if let Some(num) = lower.strip_suffix("khz").or_else(|| lower.strip_suffix('k')) {
+            num.trim().parse::<f32>().ok().map(|v| v * 1000.0)
+        } else {
+            lower.trim_end_matches("hz").trim().parse::<f32>().ok()
+        }
+    })
 }
 
 fn speed_formatter() -> Arc<dyn Fn(f32) -> String + Send + Sync> {
@@ -467,6 +517,21 @@ fn speed_formatter() -> Arc<dyn Fn(f32) -> String + Send + Sync> {
     })
 }
 
+fn speed_parser() -> Arc<dyn Fn(&str) -> Option<f32> + Send + Sync> {
+    Arc::new(|s| {
+        let lower = s.trim().to_ascii_lowercase();
+        if lower == "hold" {
+            return Some(0.0);
+        }
+        lower
+            .trim_end_matches('×')
+            .trim_end_matches('x')
+            .trim()
+            .parse::<f32>()
+            .ok()
+    })
+}
+
 fn stretch_factor_formatter() -> Arc<dyn Fn(f32) -> String + Send + Sync> {
     Arc::new(|v| {
         if v >= 99.5 {
@@ -475,6 +540,74 @@ fn stretch_factor_formatter() -> Arc<dyn Fn(f32) -> String + Send + Sync> {
             format!("{:.1}×", v)
         }
     })
+}
+
+fn stretch_factor_parser() -> Arc<dyn Fn(&str) -> Option<f32> + Send + Sync> {
+    Arc::new(|s| {
+        let lower = s.trim().to_ascii_lowercase();
+        if lower.contains("max") || lower.contains('∞') {
+            return Some(100.0);
+        }
+        lower
+            .trim_end_matches('×')
+            .trim_end_matches('x')
+            .trim()
+            .parse::<f32>()
+            .ok()
+            .map(|v| v.clamp(1.0, 100.0))
+    })
+}
+
+#[derive(Enum, PartialEq, Eq, Clone, Copy, Debug, Default, Serialize, Deserialize)]
+pub enum StretchBufLen {
+    #[default]
+    #[id = "12s"]
+    #[name = "12s"]
+    S12,
+    #[id = "30s"]
+    #[name = "30s"]
+    S30,
+    #[id = "60s"]
+    #[name = "60s"]
+    S60,
+    #[id = "2m"]
+    #[name = "2m"]
+    M2,
+    #[id = "5m"]
+    #[name = "5m"]
+    M5,
+}
+
+impl StretchBufLen {
+    pub const ALL: [StretchBufLen; 5] = [
+        StretchBufLen::S12,
+        StretchBufLen::S30,
+        StretchBufLen::S60,
+        StretchBufLen::M2,
+        StretchBufLen::M5,
+    ];
+
+    #[inline]
+    pub fn seconds(self) -> usize {
+        match self {
+            StretchBufLen::S12 => 12,
+            StretchBufLen::S30 => 30,
+            StretchBufLen::S60 => 60,
+            StretchBufLen::M2 => 120,
+            StretchBufLen::M5 => 300,
+        }
+    }
+
+    #[inline]
+    pub fn label(self) -> &'static str {
+        match self {
+            StretchBufLen::S12 => "12s",
+            StretchBufLen::S30 => "30s",
+            StretchBufLen::S60 => "60s",
+            StretchBufLen::M2 => "2m",
+            StretchBufLen::M5 => "5m",
+        }
+    }
 }
 
 #[derive(Enum, PartialEq, Eq, Clone, Copy, Debug, Default, Serialize, Deserialize)]
@@ -524,7 +657,6 @@ impl FxSlotAutoParams {
                 0.5,
                 FloatRange::Linear { min: 0.0, max: 1.0 },
             )
-            .with_smoother(SmoothingStyle::Linear(10.0))
             .with_value_to_string(pct_formatter())
             .with_string_to_value(pct_parser())
         };
@@ -535,7 +667,6 @@ impl FxSlotAutoParams {
                 0.5,
                 FloatRange::Linear { min: 0.0, max: 1.0 },
             )
-            .with_smoother(SmoothingStyle::Linear(10.0))
             .with_value_to_string(pct_formatter())
             .with_string_to_value(pct_parser()),
             p0: mk(1),
@@ -751,6 +882,15 @@ pub struct OfvGrainParams {
     #[id = "stretch_capture"]
     pub stretch_capture: BoolParam,
 
+    #[id = "stretch_buf_len"]
+    pub stretch_buf_len: EnumParam<StretchBufLen>,
+
+    #[id = "stretch_start"]
+    pub stretch_start: FloatParam,
+
+    #[id = "stretch_end"]
+    pub stretch_end: FloatParam,
+
     #[id = "stretch_smear"]
     pub stretch_factor: FloatParam,
 
@@ -830,7 +970,8 @@ impl Default for OfvGrainParams {
                 .with_string_to_value(pct_parser()),
             output_db: FloatParam::new("Output", 0.0, FloatRange::Linear { min: -24.0, max: 12.0 })
                 .with_smoother(SmoothingStyle::Linear(10.0))
-                .with_value_to_string(db_formatter()),
+                .with_value_to_string(db_formatter())
+                .with_string_to_value(db_parser()),
 
             fx_s0: FxSlotAutoParams::new(1),
             fx_s1: FxSlotAutoParams::new(2),
@@ -844,11 +985,14 @@ impl Default for OfvGrainParams {
             // Shared graphical grain envelope
             grain_env_preset: EnumParam::new("Grain Env", GrainEnvPreset::Hann),
             grain_env_attack: FloatParam::new("Env Attack", 0.50, FloatRange::Linear { min: 0.02, max: 0.95 })
-                .with_value_to_string(pct_formatter()),
+                .with_value_to_string(pct_formatter())
+                .with_string_to_value(pct_parser()),
             grain_env_hold: FloatParam::new("Env Hold", 0.0, FloatRange::Linear { min: 0.0, max: 0.90 })
-                .with_value_to_string(pct_formatter()),
+                .with_value_to_string(pct_formatter())
+                .with_string_to_value(pct_parser()),
             grain_env_curve: FloatParam::new("Env Curve", 0.0, FloatRange::Linear { min: -1.0, max: 1.0 })
-                .with_value_to_string(signed_pct_formatter()),
+                .with_value_to_string(signed_pct_formatter())
+                .with_string_to_value(signed_pct_parser()),
 
             // Cloud — clean, musical Init defaults (P.Spray = 0%, Scale = Octaves)
             cloud_max_grains: IntParam::new("Grains", 16, IntRange::Linear { min: 1, max: 64 }),
@@ -862,7 +1006,8 @@ impl Default for OfvGrainParams {
                 },
             )
             .with_smoother(SmoothingStyle::Linear(20.0))
-            .with_value_to_string(ms_formatter()),
+            .with_value_to_string(ms_formatter())
+            .with_string_to_value(ms_parser()),
             cloud_sync: EnumParam::new("Grain Sync", SyncDiv::Free),
             cloud_density: FloatParam::new(
                 "Density",
@@ -873,7 +1018,8 @@ impl Default for OfvGrainParams {
                     factor: FloatRange::skew_factor(-1.2),
                 },
             )
-            .with_value_to_string(Arc::new(|v| format!("{:.1} Hz", v))),
+            .with_value_to_string(Arc::new(|v| format!("{:.1} Hz", v)))
+            .with_string_to_value(hz_parser()),
             cloud_position: FloatParam::new("Position", 0.15, FloatRange::Linear { min: 0.0, max: 1.0 })
                 .with_smoother(SmoothingStyle::Linear(18.0))
                 .with_value_to_string(pct_formatter())
@@ -882,7 +1028,8 @@ impl Default for OfvGrainParams {
                 .with_value_to_string(pct_formatter())
                 .with_string_to_value(pct_parser()),
             cloud_pitch: FloatParam::new("Pitch", 0.0, FloatRange::Linear { min: -24.0, max: 24.0 })
-                .with_value_to_string(st_formatter()),
+                .with_value_to_string(st_formatter())
+                .with_string_to_value(st_parser()),
             cloud_scale: EnumParam::new("Scale", PitchScale::Octaves),
             cloud_pitch_spray: FloatParam::new("Pitch Spray", 0.0, FloatRange::Linear { min: 0.0, max: 1.0 })
                 .with_value_to_string(pct_formatter())
@@ -895,9 +1042,11 @@ impl Default for OfvGrainParams {
                 .with_string_to_value(pct_parser()),
             cloud_feedback: FloatParam::new("Feedback", 0.15, FloatRange::Linear { min: 0.0, max: 0.92 })
                 .with_smoother(SmoothingStyle::Linear(18.0))
-                .with_value_to_string(pct_formatter()),
+                .with_value_to_string(pct_formatter())
+                .with_string_to_value(pct_parser()),
             cloud_tone: FloatParam::new("Tone", 0.0, FloatRange::Linear { min: -1.0, max: 1.0 })
-                .with_value_to_string(signed_pct_formatter()),
+                .with_value_to_string(signed_pct_formatter())
+                .with_string_to_value(signed_pct_parser()),
 
             // Quantic
             quantic_playhead: FloatParam::new("Playhead", 0.25, FloatRange::Linear { min: 0.0, max: 1.0 })
@@ -905,7 +1054,8 @@ impl Default for OfvGrainParams {
                 .with_value_to_string(pct_formatter())
                 .with_string_to_value(pct_parser()),
             quantic_speed: FloatParam::new("Head Speed", 0.0, FloatRange::Linear { min: -2.0, max: 2.0 })
-                .with_value_to_string(speed_formatter()),
+                .with_value_to_string(speed_formatter())
+                .with_string_to_value(speed_parser()),
             quantic_size_ms: FloatParam::new(
                 "Q Size",
                 95.0,
@@ -916,7 +1066,8 @@ impl Default for OfvGrainParams {
                 },
             )
             .with_smoother(SmoothingStyle::Linear(18.0))
-            .with_value_to_string(ms_formatter()),
+            .with_value_to_string(ms_formatter())
+            .with_string_to_value(ms_parser()),
             quantic_density: FloatParam::new(
                 "Q Density",
                 24.0,
@@ -926,48 +1077,69 @@ impl Default for OfvGrainParams {
                     factor: FloatRange::skew_factor(-1.2),
                 },
             )
-            .with_value_to_string(Arc::new(|v| format!("{:.1} Hz", v))),
+            .with_value_to_string(Arc::new(|v| format!("{:.1} Hz", v)))
+            .with_string_to_value(hz_parser()),
             quantic_jitter: FloatParam::new("Q Jitter", 0.08, FloatRange::Linear { min: 0.0, max: 1.0 })
-                .with_value_to_string(pct_formatter()),
+                .with_value_to_string(pct_formatter())
+                .with_string_to_value(pct_parser()),
             quantic_pitch: FloatParam::new("Q Pitch", 0.0, FloatRange::Linear { min: -24.0, max: 24.0 })
-                .with_value_to_string(st_formatter()),
+                .with_value_to_string(st_formatter())
+                .with_string_to_value(st_parser()),
             quantic_pitch_jitter: FloatParam::new("Q Pitch Jit", 0.0, FloatRange::Linear { min: 0.0, max: 1.0 })
-                .with_value_to_string(pct_formatter()),
+                .with_value_to_string(pct_formatter())
+                .with_string_to_value(pct_parser()),
             quantic_reverse: FloatParam::new("Q Reverse", 0.0, FloatRange::Linear { min: 0.0, max: 1.0 })
-                .with_value_to_string(pct_formatter()),
+                .with_value_to_string(pct_formatter())
+                .with_string_to_value(pct_parser()),
             quantic_spread: FloatParam::new("Q Spread", 0.55, FloatRange::Linear { min: 0.0, max: 1.0 })
-                .with_value_to_string(pct_formatter()),
+                .with_value_to_string(pct_formatter())
+                .with_string_to_value(pct_parser()),
             quantic_tone: FloatParam::new("Q Tone", 0.0, FloatRange::Linear { min: -1.0, max: 1.0 })
-                .with_value_to_string(signed_pct_formatter()),
+                .with_value_to_string(signed_pct_formatter())
+                .with_string_to_value(signed_pct_parser()),
 
-            // Spectral Stretch (Wide Capture ON by default)
+            // Spectral Stretch (Wide Capture ON by default; selectable 12s..5m buffer + loop region)
             stretch_capture: BoolParam::new("Wide Capture", true),
+            stretch_buf_len: EnumParam::new("Stretch Buffer", StretchBufLen::S12),
+            stretch_start: FloatParam::new("Stretch Start", 0.0, FloatRange::Linear { min: 0.0, max: 0.98 })
+                .with_value_to_string(pct_formatter())
+                .with_string_to_value(pct_parser()),
+            stretch_end: FloatParam::new("Stretch End", 1.0, FloatRange::Linear { min: 0.02, max: 1.0 })
+                .with_value_to_string(pct_formatter())
+                .with_string_to_value(pct_parser()),
             stretch_factor: FloatParam::new(
                 "Stretch Factor",
                 24.0,
                 FloatRange::Skewed {
-                    min: 2.0,
+                    min: 1.0,
                     max: 100.0,
-                    factor: FloatRange::skew_factor(-1.8),
+                    factor: FloatRange::skew_factor(-2.0),
                 },
             )
-            .with_value_to_string(stretch_factor_formatter()),
+            .with_value_to_string(stretch_factor_formatter())
+            .with_string_to_value(stretch_factor_parser()),
             stretch_position: FloatParam::new("Stretch Pos", 0.25, FloatRange::Linear { min: 0.0, max: 1.0 })
                 .with_smoother(SmoothingStyle::Linear(20.0))
                 .with_value_to_string(pct_formatter())
                 .with_string_to_value(pct_parser()),
             stretch_blur: FloatParam::new("Freq Blur", 0.38, FloatRange::Linear { min: 0.0, max: 1.0 })
-                .with_value_to_string(pct_formatter()),
+                .with_value_to_string(pct_formatter())
+                .with_string_to_value(pct_parser()),
             stretch_shift: FloatParam::new("Spec Shift", 0.0, FloatRange::Linear { min: -12.0, max: 12.0 })
-                .with_value_to_string(st_formatter()),
+                .with_value_to_string(st_formatter())
+                .with_string_to_value(st_parser()),
             stretch_shimmer: FloatParam::new("Shimmer", 0.25, FloatRange::Linear { min: -1.0, max: 1.0 })
-                .with_value_to_string(signed_pct_formatter()),
+                .with_value_to_string(signed_pct_formatter())
+                .with_string_to_value(signed_pct_parser()),
             stretch_gate: FloatParam::new("Spec Gate", 0.10, FloatRange::Linear { min: 0.0, max: 1.0 })
-                .with_value_to_string(pct_formatter()),
+                .with_value_to_string(pct_formatter())
+                .with_string_to_value(pct_parser()),
             stretch_tilt: FloatParam::new("Spec Tilt", 0.08, FloatRange::Linear { min: -1.0, max: 1.0 })
-                .with_value_to_string(signed_pct_formatter()),
+                .with_value_to_string(signed_pct_formatter())
+                .with_string_to_value(signed_pct_parser()),
             stretch_width: FloatParam::new("Stereo Width", 0.96, FloatRange::Linear { min: 0.0, max: 1.0 })
-                .with_value_to_string(pct_formatter()),
+                .with_value_to_string(pct_formatter())
+                .with_string_to_value(pct_parser()),
         }
     }
 }

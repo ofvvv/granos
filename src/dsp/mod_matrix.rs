@@ -135,7 +135,7 @@ impl ModSource {
         match self {
             ModSource::Macro(i) => format!("M{}", (i.min(3)) + 1),
             ModSource::EnvFollow => "ENV".to_string(),
-            ModSource::Param(_) => "↗".to_string(),
+            ModSource::Param(_) => "->".to_string(),
         }
     }
 

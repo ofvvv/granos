@@ -1333,6 +1333,9 @@ pub fn capture_full_snapshot(
         quantic_tone: params.quantic_tone.value(),
 
         stretch_capture: params.stretch_capture.value(),
+        stretch_buf_len: params.stretch_buf_len.value(),
+        stretch_start: params.stretch_start.value(),
+        stretch_end: params.stretch_end.value(),
         stretch_factor: params.stretch_factor.value(),
         stretch_position: params.stretch_position.value(),
         stretch_blur: params.stretch_blur.value(),
@@ -1402,6 +1405,9 @@ pub fn apply_full_snapshot(
     set_f(setter, &params.quantic_tone, snap.quantic_tone);
 
     set_b(setter, &params.stretch_capture, snap.stretch_capture);
+    set_e(setter, &params.stretch_buf_len, snap.stretch_buf_len);
+    set_f(setter, &params.stretch_start, snap.stretch_start);
+    set_f(setter, &params.stretch_end, snap.stretch_end);
     set_f(setter, &params.stretch_factor, snap.stretch_factor);
     set_f(setter, &params.stretch_position, snap.stretch_position);
     set_f(setter, &params.stretch_blur, snap.stretch_blur);

@@ -4,7 +4,7 @@
 use crate::dsp::eq5::Eq5Params;
 use crate::dsp::mod_matrix::ModRoute;
 use crate::dsp::rack::{FxKind, FxSlotConfig, FxSlotParams};
-use crate::params::{EngineMode, GrainEnvPreset, OversamplingMode, PitchScale, SyncDiv};
+use crate::params::{EngineMode, GrainEnvPreset, OversamplingMode, PitchScale, StretchBufLen, SyncDiv};
 use crate::presets::{PresetInstrument, PresetPurpose};
 use crate::ui::i18n::UiLang;
 use serde::{Deserialize, Serialize};
@@ -73,6 +73,10 @@ fn fx_kind_key(kind: FxKind) -> &'static str {
 
 fn default_ui_scale() -> f32 {
     DEFAULT_UI_SCALE
+}
+
+fn default_stretch_end() -> f32 {
+    1.0
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -307,6 +311,12 @@ pub struct FullPluginSnapshot {
     pub quantic_tone: f32,
 
     pub stretch_capture: bool,
+    #[serde(default)]
+    pub stretch_buf_len: StretchBufLen,
+    #[serde(default)]
+    pub stretch_start: f32,
+    #[serde(default = "default_stretch_end")]
+    pub stretch_end: f32,
     pub stretch_factor: f32,
     pub stretch_position: f32,
     pub stretch_blur: f32,

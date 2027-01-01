@@ -654,11 +654,12 @@ pub fn draw_fx_card_rack(
 ) -> RackFrameReport {
     rack_bridge.drain_garbage();
 
-    // Pull live DAW host automation updates into the UI mirror so automated FX knobs move in real time
+    // Pull live DAW host automation updates into the UI mirror when idle (never fight mouse drag!)
+    let pointer_down = ui.input(|i| i.pointer.any_down());
     let live_rev_key = egui::Id::new("ofv_fx_live_rev");
     let prev_live_rev: u32 = ui.data(|d| d.get_temp(live_rev_key).unwrap_or(0));
     let cur_live_rev = telemetry.fx_live_rev.load(Ordering::Acquire);
-    if cur_live_rev != prev_live_rev {
+    if !pointer_down && cur_live_rev != prev_live_rev {
         for s in 0..8 {
             let mut norms = [0.0_f32; 10];
             for j in 0..10 {
@@ -1580,7 +1581,34 @@ pub fn draw_fx_card_rack(
                                 let sw_h = ui.ctx().animate_bool_with_time(id_base.with("vsw_h"), sw_resp.hovered(), anim_time(ui.ctx(), 0.12));
                                 let sw_p = ui.ctx().animate_bool_with_time(id_base.with("vsw_p"), sw_resp.is_pointer_button_down_on(), anim_time(ui.ctx(), 0.06));
                                 ui.painter().rect_filled(sw_r.translate(egui::vec2(0.0, sw_p * 0.8 * scale)), 2.0 * scale, lerp_color(palette.well_fill, accent_color(live_accent, 210), sw_h));
-                                ui.painter().text(sw_r.center(), egui::Align2::CENTER_CENTER, "⇄", font_control(scale * 0.88), lerp_color(palette.text_secondary, Color32::WHITE, sw_h));
+                                let sw_fg = lerp_color(palette.text_secondary, Color32::WHITE, sw_h);
+                                let sc = sw_r.center();
+                                let sw_p = ui.painter();
+                                let st = egui::Stroke::new(1.25 * scale, sw_fg);
+                                // Upper arrow pointing right (->)
+                                let y1 = sc.y - 2.6 * scale;
+                                sw_p.line_segment([egui::pos2(sc.x - 5.2 * scale, y1), egui::pos2(sc.x + 3.4 * scale, y1)], st);
+                                sw_p.add(egui::Shape::convex_polygon(
+                                    vec![
+                                        egui::pos2(sc.x + 5.6 * scale, y1),
+                                        egui::pos2(sc.x + 2.4 * scale, y1 - 2.2 * scale),
+                                        egui::pos2(sc.x + 2.4 * scale, y1 + 2.2 * scale),
+                                    ],
+                                    sw_fg,
+                                    egui::Stroke::NONE,
+                                ));
+                                // Lower arrow pointing left (<-)
+                                let y2 = sc.y + 2.6 * scale;
+                                sw_p.line_segment([egui::pos2(sc.x + 5.2 * scale, y2), egui::pos2(sc.x - 3.4 * scale, y2)], st);
+                                sw_p.add(egui::Shape::convex_polygon(
+                                    vec![
+                                        egui::pos2(sc.x - 5.6 * scale, y2),
+                                        egui::pos2(sc.x - 2.4 * scale, y2 - 2.2 * scale),
+                                        egui::pos2(sc.x - 2.4 * scale, y2 + 2.2 * scale),
+                                    ],
+                                    sw_fg,
+                                    egui::Stroke::NONE,
+                                ));
                                 if sw_resp.clicked() {
                                     let prev_mod = p.mod_src;
                                     let prev_car = p.car_src;

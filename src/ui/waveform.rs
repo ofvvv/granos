@@ -42,8 +42,14 @@ pub struct WaveformVisual {
     last_c_pos: f32,
     last_q_pos: f32,
     last_s_pos: f32,
+    last_s_start: f32,
+    last_s_end: f32,
+    last_view_start: f32,
+    last_view_end: f32,
     last_hover_u: f32,
     last_dark: bool,
+    stretch_view_start: f32,
+    stretch_view_end: f32,
 }
 
 impl Default for WaveformVisual {
@@ -64,8 +70,14 @@ impl WaveformVisual {
             last_c_pos: -1.0,
             last_q_pos: -1.0,
             last_s_pos: -1.0,
+            last_s_start: -1.0,
+            last_s_end: -1.0,
+            last_view_start: -1.0,
+            last_view_end: -1.0,
             last_hover_u: -2.0,
             last_dark: false,
+            stretch_view_start: 0.0,
+            stretch_view_end: 1.0,
         }
     }
 
@@ -76,29 +88,58 @@ impl WaveformVisual {
     }
 
     #[inline]
-    fn sample_amp(telemetry: &UiTelemetry, tab: UiTab, u: f32) -> f32 {
-        if tab == UiTab::Stretch {
-            let f = u.clamp(0.0, 0.9999) * (SPECTRUM_BINS - 1) as f32;
-            let i0 = (f as usize).min(SPECTRUM_BINS - 1);
-            let i1 = (i0 + 1).min(SPECTRUM_BINS - 1);
-            let frac = f - i0 as f32;
-            let a0 = telemetry.spectrum_bins[i0].load(Ordering::Relaxed);
-            let a1 = telemetry.spectrum_bins[i1].load(Ordering::Relaxed);
-            (a0 + (a1 - a0) * frac).clamp(0.02, 1.0)
-        } else {
-            let peaks = if tab == UiTab::Quantic {
-                &telemetry.quantic_waveform_peaks
-            } else {
-                &telemetry.cloud_waveform_peaks
-            };
-            let f = u.clamp(0.0, 0.9999) * (WAVEFORM_BARS - 1) as f32;
-            let i0 = (f as usize).min(WAVEFORM_BARS - 1);
-            let i1 = (i0 + 1).min(WAVEFORM_BARS - 1);
-            let frac = f - i0 as f32;
-            let a0 = peaks[i0].load(Ordering::Relaxed);
-            let a1 = peaks[i1].load(Ordering::Relaxed);
-            (a0 + (a1 - a0) * frac).clamp(0.015, 1.0)
+    pub fn stretch_zoom_factor(&self) -> f32 {
+        (1.0 / (self.stretch_view_end - self.stretch_view_start).max(1.0 / 32.0)).clamp(1.0, 32.0)
+    }
+
+    pub fn stretch_zoom_by(&mut self, factor: f32, anchor_u: f32) {
+        let cur_span = (self.stretch_view_end - self.stretch_view_start).clamp(1.0 / 32.0, 1.0);
+        let new_span = (cur_span / factor.max(0.1)).clamp(1.0 / 32.0, 1.0);
+        let anchor_norm = self.stretch_view_start + anchor_u.clamp(0.0, 1.0) * cur_span;
+        let mut s = anchor_norm - anchor_u.clamp(0.0, 1.0) * new_span;
+        let mut e = s + new_span;
+        if s < 0.0 {
+            e -= s;
+            s = 0.0;
         }
+        if e > 1.0 {
+            s -= e - 1.0;
+            e = 1.0;
+        }
+        self.stretch_view_start = s.clamp(0.0, 1.0);
+        self.stretch_view_end = e.clamp((self.stretch_view_start + 1.0 / 32.0).min(1.0), 1.0);
+    }
+
+    pub fn stretch_zoom_reset(&mut self) {
+        self.stretch_view_start = 0.0;
+        self.stretch_view_end = 1.0;
+    }
+
+    #[inline]
+    fn sample_amp(telemetry: &UiTelemetry, tab: UiTab, u: f32) -> f32 {
+        let peaks = match tab {
+            UiTab::Quantic => &telemetry.quantic_waveform_peaks,
+            UiTab::Stretch => &telemetry.stretch_waveform_peaks,
+            UiTab::Cloud => &telemetry.cloud_waveform_peaks,
+        };
+        let f = u.clamp(0.0, 0.9999) * (WAVEFORM_BARS - 1) as f32;
+        let i0 = (f as usize).min(WAVEFORM_BARS - 1);
+        let i1 = (i0 + 1).min(WAVEFORM_BARS - 1);
+        let frac = f - i0 as f32;
+        let a0 = peaks[i0].load(Ordering::Relaxed);
+        let a1 = peaks[i1].load(Ordering::Relaxed);
+        (a0 + (a1 - a0) * frac).clamp(0.015, 1.0)
+    }
+
+    #[inline]
+    fn sample_spectrum(telemetry: &UiTelemetry, u: f32) -> f32 {
+        let f = u.clamp(0.0, 0.9999) * (SPECTRUM_BINS - 1) as f32;
+        let i0 = (f as usize).min(SPECTRUM_BINS - 1);
+        let i1 = (i0 + 1).min(SPECTRUM_BINS - 1);
+        let frac = f - i0 as f32;
+        let a0 = telemetry.spectrum_bins[i0].load(Ordering::Relaxed);
+        let a1 = telemetry.spectrum_bins[i1].load(Ordering::Relaxed);
+        (a0 + (a1 - a0) * frac).clamp(0.0, 1.0)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -117,6 +158,8 @@ impl WaveformVisual {
         cloud_position: &FloatParam,
         quantic_playhead: &FloatParam,
         stretch_position: &FloatParam,
+        stretch_start: &FloatParam,
+        stretch_end: &FloatParam,
         quantic_jitter: f32,
         setter: &ParamSetter,
         scale: f32,
@@ -148,27 +191,121 @@ impl WaveformVisual {
         let inner = rect.shrink2(egui::vec2(pad_x, pad_y));
         let mid_y = inner.center().y;
 
-        if resp.drag_started() || resp.clicked() {
-            setter.begin_set_parameter(target_param);
+        let is_stretch = tab == UiTab::Stretch;
+        let mut s_lo = stretch_start.value().clamp(0.0, 0.98);
+        let mut s_hi = stretch_end.value().clamp((s_lo + 0.02).min(1.0), 1.0);
+
+        // Stretch-only mouse-wheel zoom around cursor X & Shift/Middle-drag pan
+        if is_stretch && rect.contains(ui.input(|i| i.pointer.hover_pos().unwrap_or(egui::pos2(-999.0, -999.0)))) {
+            let scroll_y = ui.input(|i| i.smooth_scroll_delta.y);
+            if scroll_y.abs() > 0.2 {
+                let hp = ui.input(|i| i.pointer.hover_pos()).unwrap_or(inner.center());
+                let anchor_u = ((hp.x - inner.min.x) / inner.width().max(1.0)).clamp(0.0, 1.0);
+                let factor = (scroll_y * 0.012).exp().clamp(0.65, 1.55);
+                self.stretch_zoom_by(factor, anchor_u);
+            }
         }
-        if resp.dragged() || resp.clicked() {
+        let view_s = if is_stretch { self.stretch_view_start } else { 0.0 };
+        let view_e = if is_stretch { self.stretch_view_end } else { 1.0 };
+        let view_span = (view_e - view_s).max(1.0 / 32.0);
+        let norm_to_x = |n: f32| inner.min.x + ((n - view_s) / view_span) * inner.width();
+        let x_to_norm = |x: f32| (view_s + ((x - inner.min.x) / inner.width().max(1.0)) * view_span).clamp(0.0, 1.0);
+
+        let drag_mode_key = egui::Id::new("ofv_wf_drag_mode");
+        let pan_shift = ui.input(|i| i.modifiers.shift || i.pointer.middle_down());
+        if resp.drag_started() {
+            let mode: u8 = if is_stretch && pan_shift && view_span < 0.999 {
+                3 // Pan view
+            } else if is_stretch {
+                let px = resp.interact_pointer_pos().map(|p| p.x).unwrap_or(-999.0);
+                let sx = norm_to_x(s_lo);
+                let ex = norm_to_x(s_hi);
+                if (px - sx).abs() <= 11.0 * scale {
+                    setter.begin_set_parameter(stretch_start);
+                    1 // Start handle
+                } else if (px - ex).abs() <= 11.0 * scale {
+                    setter.begin_set_parameter(stretch_end);
+                    2 // End handle
+                } else {
+                    setter.begin_set_parameter(target_param);
+                    0 // Playhead scrub
+                }
+            } else {
+                setter.begin_set_parameter(target_param);
+                0
+            };
+            ui.ctx().data_mut(|d| d.insert_temp(drag_mode_key, mode));
+        } else if resp.clicked() {
             if let Some(pos) = resp.interact_pointer_pos() {
-                let norm =
-                    ((pos.x - inner.min.x) / inner.width().max(1.0)).clamp(0.0, 1.0);
-                setter.set_parameter_normalized(target_param, norm);
+                let norm = x_to_norm(pos.x);
+                let clamped = if is_stretch { norm.clamp(s_lo, s_hi) } else { norm };
+                setter.begin_set_parameter(target_param);
+                setter.set_parameter_normalized(target_param, clamped);
+                setter.end_set_parameter(target_param);
                 match tab {
-                    UiTab::Cloud => telemetry.cloud_playhead_norm.store(norm, Ordering::Relaxed),
-                    UiTab::Quantic => telemetry
-                        .quantic_playhead_norm
-                        .store(norm, Ordering::Relaxed),
-                    UiTab::Stretch => telemetry
-                        .stretch_playhead_norm
-                        .store(norm, Ordering::Relaxed),
+                    UiTab::Cloud => telemetry.cloud_playhead_norm.store(clamped, Ordering::Relaxed),
+                    UiTab::Quantic => telemetry.quantic_playhead_norm.store(clamped, Ordering::Relaxed),
+                    UiTab::Stretch => telemetry.stretch_playhead_norm.store(clamped, Ordering::Relaxed),
                 }
             }
         }
-        if resp.drag_stopped() || resp.clicked() {
-            setter.end_set_parameter(target_param);
+        if resp.dragged() {
+            let mode: u8 = ui.ctx().data(|d| d.get_temp(drag_mode_key).unwrap_or(0));
+            if mode == 3 {
+                let dx_norm = -resp.drag_delta().x / inner.width().max(1.0) * view_span;
+                let mut ns = self.stretch_view_start + dx_norm;
+                let mut ne = ns + view_span;
+                if ns < 0.0 {
+                    ne -= ns;
+                    ns = 0.0;
+                }
+                if ne > 1.0 {
+                    ns -= ne - 1.0;
+                    ne = 1.0;
+                }
+                self.stretch_view_start = ns.clamp(0.0, 1.0);
+                self.stretch_view_end = ne.clamp((self.stretch_view_start + 1.0 / 32.0).min(1.0), 1.0);
+            } else if let Some(pos) = resp.interact_pointer_pos() {
+                let norm = x_to_norm(pos.x);
+                if mode == 1 {
+                    s_lo = norm.clamp(0.0, (s_hi - 0.02).max(0.0));
+                    setter.set_parameter_normalized(stretch_start, s_lo / 0.98);
+                } else if mode == 2 {
+                    s_hi = norm.clamp((s_lo + 0.02).min(1.0), 1.0);
+                    setter.set_parameter_normalized(stretch_end, (s_hi - 0.02) / 0.98);
+                } else {
+                    let clamped = if is_stretch { norm.clamp(s_lo, s_hi) } else { norm };
+                    setter.set_parameter_normalized(target_param, clamped);
+                    match tab {
+                        UiTab::Cloud => telemetry.cloud_playhead_norm.store(clamped, Ordering::Relaxed),
+                        UiTab::Quantic => telemetry.quantic_playhead_norm.store(clamped, Ordering::Relaxed),
+                        UiTab::Stretch => telemetry.stretch_playhead_norm.store(clamped, Ordering::Relaxed),
+                    }
+                }
+            }
+        }
+        if resp.drag_stopped() {
+            let mode: u8 = ui.ctx().data(|d| d.get_temp(drag_mode_key).unwrap_or(0));
+            match mode {
+                1 => setter.end_set_parameter(stretch_start),
+                2 => setter.end_set_parameter(stretch_end),
+                3 => {}
+                _ => setter.end_set_parameter(target_param),
+            }
+            ui.ctx().data_mut(|d| d.insert_temp(drag_mode_key, 0u8));
+        }
+
+        // Cursor hint when hovering Start/End handles in Stretch mode
+        if is_stretch && !resp.dragged() {
+            if let Some(hp) = ui.input(|i| i.pointer.hover_pos()).filter(|p| inner.expand(8.0 * scale).contains(*p)) {
+                let sx = norm_to_x(s_lo);
+                let ex = norm_to_x(s_hi);
+                if (hp.x - sx).abs() <= 10.0 * scale || (hp.x - ex).abs() <= 10.0 * scale {
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+                } else if pan_shift && view_span < 0.999 {
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
+                }
+            }
         }
 
         let reduce = is_reduce_motion(ui.ctx());
@@ -191,16 +328,19 @@ impl WaveformVisual {
             .unwrap_or(-2.0);
         let is_hovering = hover_u >= 0.0;
 
-        let head_norm = if tab == UiTab::Quantic {
-            telemetry
+        let head_norm = match tab {
+            UiTab::Quantic => telemetry
                 .quantic_write_head_norm
                 .load(Ordering::Relaxed)
-                .clamp(0.0, 1.0)
-        } else {
-            telemetry
+                .clamp(0.0, 1.0),
+            UiTab::Stretch => telemetry
+                .stretch_write_head_norm
+                .load(Ordering::Relaxed)
+                .clamp(0.0, 1.0),
+            UiTab::Cloud => telemetry
                 .cloud_write_head_norm
                 .load(Ordering::Relaxed)
-                .clamp(0.0, 1.0)
+                .clamp(0.0, 1.0),
         };
         let q_pos = telemetry
             .quantic_playhead_norm
@@ -225,6 +365,10 @@ impl WaveformVisual {
             || (c_pos - self.last_c_pos).abs() > 0.002
             || (q_pos - self.last_q_pos).abs() > 0.002
             || (s_pos - self.last_s_pos).abs() > 0.002
+            || (s_lo - self.last_s_start).abs() > 0.002
+            || (s_hi - self.last_s_end).abs() > 0.002
+            || (view_s - self.last_view_start).abs() > 0.001
+            || (view_e - self.last_view_end).abs() > 0.001
             || (hover_u - self.last_hover_u).abs() > 0.008;
         let periodic_due = (!is_frozen || is_hovering)
             && (self.last_time < 0.0 || (time - self.last_time) >= 0.032);
@@ -236,6 +380,10 @@ impl WaveformVisual {
             self.last_c_pos = c_pos;
             self.last_q_pos = q_pos;
             self.last_s_pos = s_pos;
+            self.last_s_start = s_lo;
+            self.last_s_end = s_hi;
+            self.last_view_start = view_s;
+            self.last_view_end = view_e;
             self.last_hover_u = hover_u;
             self.last_dark = palette.is_dark;
 
@@ -275,12 +423,22 @@ impl WaveformVisual {
             let halo_span = (tex_h as f32 * 0.11).clamp(3.0, 7.0);
             let prox_r = 0.11_f32;
             for x in 0..tex_w {
-                let u = x as f32 / (tex_w - 1).max(1) as f32;
-                let amp = Self::sample_amp(telemetry, tab, u);
+                let u_vis = x as f32 / (tex_w - 1).max(1) as f32;
+                let u = if tab == UiTab::Stretch {
+                    (view_s + u_vis * view_span).clamp(0.0, 1.0)
+                } else {
+                    u_vis
+                };
+                let amp = if tab == UiTab::Stretch {
+                    // Real captured waveform with subtle spectral glow mix
+                    Self::sample_amp(telemetry, tab, u).max(Self::sample_spectrum(telemetry, u_vis) * 0.22)
+                } else {
+                    Self::sample_amp(telemetry, tab, u)
+                };
                 let half_h = (amp * max_half).max(1.1);
 
                 let highlight = if tab == UiTab::Stretch {
-                    amp > 0.24
+                    u >= s_lo && u <= s_hi
                 } else if tab == UiTab::Quantic {
                     let d = (u - q_pos).abs().min(1.0 - (u - q_pos).abs());
                     d < (quantic_jitter * 0.16 + 0.045)
@@ -289,7 +447,7 @@ impl WaveformVisual {
                     d < 0.085 || (head_norm - u).rem_euclid(1.0) < 0.20
                 };
                 let prox = if is_hovering {
-                    let du = (u - hover_u).abs();
+                    let du = (u_vis - hover_u).abs();
                     if du < prox_r {
                         smoothstep(1.0 - du / prox_r)
                     } else {
@@ -527,45 +685,86 @@ impl WaveformVisual {
             }
         }
 
-        // Smoothly animated active playhead & glowing diamond handle
+        // Smoothly animated active playhead & glowing diamond handle (mapped through Stretch zoom window)
+        if is_stretch {
+            let sx = norm_to_x(s_lo).clamp(inner.min.x, inner.max.x);
+            let ex = norm_to_x(s_hi).clamp(inner.min.x, inner.max.x);
+            let dim_col = if palette.is_dark {
+                Color32::from_rgba_unmultiplied(10, 12, 18, 120)
+            } else {
+                Color32::from_rgba_unmultiplied(210, 214, 224, 130)
+            };
+            if sx > inner.min.x {
+                painter.rect_filled(Rect::from_min_max(inner.min, egui::pos2(sx, inner.max.y)), 0.0, dim_col);
+            }
+            if ex < inner.max.x {
+                painter.rect_filled(Rect::from_min_max(egui::pos2(ex, inner.min.y), inner.max), 0.0, dim_col);
+            }
+            // Crisp Start (`S`) and End (`E`) loop-region bracket handles
+            for (hx, is_start) in [(sx, true), (ex, false)] {
+                let col = accent_color(accent, 255);
+                painter.rect_filled(
+                    Rect::from_min_max(
+                        egui::pos2(hx - 1.1 * scale, inner.min.y),
+                        egui::pos2(hx + 1.1 * scale, inner.max.y),
+                    ),
+                    0.0,
+                    col,
+                );
+                let flag_w = 13.0 * scale;
+                let flag_h = 13.0 * scale;
+                let fx0 = if is_start { hx } else { hx - flag_w };
+                let fr = Rect::from_min_size(egui::pos2(fx0, inner.min.y), egui::vec2(flag_w, flag_h));
+                painter.rect_filled(fr, 1.5 * scale, col);
+                painter.text(
+                    fr.center(),
+                    egui::Align2::CENTER_CENTER,
+                    if is_start { "S" } else { "E" },
+                    egui::FontId::monospace(8.5 * scale),
+                    Color32::WHITE,
+                );
+            }
+        }
         let vis_norm = ui.ctx().animate_value_with_time(
             egui::Id::new("wf_ph_anim"),
             active_norm,
             if resp.dragged() { 0.0 } else { anim_time(ui.ctx(), 0.07) },
         );
-        let qx = inner.min.x + vis_norm * inner.width();
-        let mut py = inner.min.y;
-        while py < inner.max.y {
-            painter.rect_filled(
-                Rect::from_min_size(
-                    egui::pos2(qx - 1.2 * scale, py),
-                    egui::vec2(2.4 * scale, 2.8 * scale),
-                ),
-                0.0,
-                palette.text_primary,
-            );
-            py += 4.5 * scale;
+        let qx = norm_to_x(vis_norm);
+        if qx >= inner.min.x - 2.0 && qx <= inner.max.x + 2.0 {
+            let mut py = inner.min.y;
+            while py < inner.max.y {
+                painter.rect_filled(
+                    Rect::from_min_size(
+                        egui::pos2(qx - 1.2 * scale, py),
+                        egui::vec2(2.4 * scale, 2.8 * scale),
+                    ),
+                    0.0,
+                    palette.text_primary,
+                );
+                py += 4.5 * scale;
+            }
+            let d = (5.0 + hover_t * 1.8) * scale;
+            let top = egui::pos2(qx, inner.min.y + 4.0 * scale);
+            if hover_t > 0.02 {
+                paint_square_radial_dither(
+                    &painter,
+                    top,
+                    (10.0 + hover_t * 5.0) * scale,
+                    accent_color(accent, (hover_t * 125.0) as u8),
+                    scale,
+                );
+            }
+            painter.add(egui::Shape::convex_polygon(
+                vec![
+                    egui::pos2(top.x, top.y - d),
+                    egui::pos2(top.x + d, top.y),
+                    egui::pos2(top.x, top.y + d),
+                    egui::pos2(top.x - d, top.y),
+                ],
+                accent_color(accent, 255),
+                Stroke::new(scale, palette.text_primary),
+            ));
         }
-        let d = (5.0 + hover_t * 1.8) * scale;
-        let top = egui::pos2(qx, inner.min.y + 4.0 * scale);
-        if hover_t > 0.02 {
-            paint_square_radial_dither(
-                &painter,
-                top,
-                (10.0 + hover_t * 5.0) * scale,
-                accent_color(accent, (hover_t * 125.0) as u8),
-                scale,
-            );
-        }
-        painter.add(egui::Shape::convex_polygon(
-            vec![
-                egui::pos2(top.x, top.y - d),
-                egui::pos2(top.x + d, top.y),
-                egui::pos2(top.x, top.y + d),
-                egui::pos2(top.x - d, top.y),
-            ],
-            accent_color(accent, 255),
-            Stroke::new(scale, palette.text_primary),
-        ));
     }
 }

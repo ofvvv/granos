@@ -721,9 +721,11 @@ impl RackBridge {
     }
 
     #[inline]
-    fn drain_into(&self, engine: &mut RackEngine) {
+    fn drain_into(&self, engine: &mut RackEngine) -> bool {
+        let mut drained = false;
         if let Ok(mut q) = self.cmd_queue.try_lock() {
             while let Some(cmd) = q.pop_front() {
+                drained = true;
                 match cmd {
                     RackCommand::Add { config, dsp } => {
                         let eq = Eq5Fx::new(self.sample_rate());
@@ -782,6 +784,7 @@ impl RackBridge {
                 }
             }
         }
+        drained
     }
 }
 
@@ -824,8 +827,8 @@ impl RackEngine {
     }
 
     #[inline]
-    pub fn sync_commands(&mut self, bridge: &RackBridge) {
-        bridge.drain_into(self);
+    pub fn sync_commands(&mut self, bridge: &RackBridge) -> bool {
+        bridge.drain_into(self)
     }
 
     #[inline]
@@ -848,12 +851,12 @@ impl RackEngine {
                 continue;
             };
             let cur_en = if ap.enabled.value() { 1.0 } else { 0.0 };
-            let cur_mix = ap.mix.smoothed.next().clamp(0.0, 1.0);
+            let cur_mix = ap.mix.value().clamp(0.0, 1.0);
             let mut cur = [0.0_f32; 10];
             cur[0] = cur_en;
             cur[1] = cur_mix;
             for k in 0..8 {
-                cur[2 + k] = ap.param_by_idx(k).map(|p| p.smoothed.next().clamp(0.0, 1.0)).unwrap_or(0.5);
+                cur[2 + k] = ap.param_by_idx(k).map(|p| p.value().clamp(0.0, 1.0)).unwrap_or(0.5);
             }
             if sync_baseline {
                 last_host[s] = cur;

@@ -1359,3 +1359,179 @@ fn undo_redo_history_and_favorites_persistence() {
     assert_eq!(n_redo, "With Delay");
     assert_eq!(s_redo.fx_slots.len(), 1);
 }
+
+#[test]
+fn fx_auto_instant_response_no_smoother_lag() {
+    use crate::params::OfvGrainParams;
+
+    let sr = 48000.0;
+    let params = OfvGrainParams::default();
+    let bridge = RackBridge::new(sr);
+    let mut engine = RackEngine::new(sr);
+    let tel = UiTelemetry::new();
+    let mut last_host = [[0.5_f32; 10]; 8];
+
+    bridge.add_slot(FxKind::Furnace, true);
+    let did = engine.sync_commands(&bridge);
+    assert!(did, "sync_commands should report true when commands were drained");
+    engine.apply_host_automation(&params, &mut last_host, true, &tel);
+    let rev0 = tel.fx_live_rev.load(Ordering::Relaxed);
+
+    // Simulate instant DAW automation jump on FX 1 Mix from 0.20 -> 0.50 (must settle in ONE call, zero smoother lag!)
+    last_host[0][1] = 0.20;
+    engine.apply_host_automation(&params, &mut last_host, false, &tel);
+    let rev1 = tel.fx_live_rev.load(Ordering::Relaxed);
+    assert!(rev1 > rev0, "Expected fx_live_rev bump on host automation");
+    let got_mix = tel.fx_live_norm[0][1].load(Ordering::Relaxed);
+    assert!(
+        (got_mix - 0.50).abs() < 1e-3,
+        "Expected instant FX mix 0.50 in 1 block with zero smoother lag, got {got_mix}"
+    );
+    // Also confirm baseline synced immediately so repeated blocks never echo
+    assert!((last_host[0][1] - 0.50).abs() < 1e-6);
+
+    // Next block with unchanged value must NOT re-bump fx_live_rev (no drag-fight echo!)
+    engine.apply_host_automation(&params, &mut last_host, false, &tel);
+    assert_eq!(tel.fx_live_rev.load(Ordering::Relaxed), rev1);
+}
+
+#[test]
+fn cloud_reaches_64_grains_at_8ms_and_size_affects_sync() {
+    use crate::params::{PitchScale, SyncDiv};
+
+    let sr = 44100.0;
+    let mut buf = StereoRingBuffer::new(sr);
+    for i in 0..44100 {
+        let s = (TAU * 220.0 * i as f32 / sr).sin() * 0.55;
+        buf.push(s, s);
+    }
+
+    // 1. Grains = 64, Size = 8ms must hit >= 60 active grains (previously capped at ~14!)
+    let mut cloud = CloudEngine::new(sr);
+    let tel = UiTelemetry::new();
+    let p64 = CloudParamsSnapshot {
+        max_grains: 64,
+        size_ms: 8.0,
+        sync: SyncDiv::Free,
+        density: 14.0,
+        position: 0.25,
+        spray: 0.03,
+        pitch: 0.0,
+        scale: PitchScale::Octaves,
+        pitch_spray: 0.0,
+        reverse: 0.0,
+        env_attack: 0.5,
+        env_hold: 0.2,
+        env_curve: 0.0,
+        spread: 0.5,
+        feedback: 0.0,
+        tone: 0.0,
+        bpm: 120.0,
+    };
+    for _ in 0..4096 {
+        let (l, r) = cloud.process_sample(&mut buf, &p64, &tel);
+        assert!(l.is_finite() && r.is_finite());
+    }
+    let active = tel.cloud_active_grains.load(Ordering::Relaxed);
+    assert!(
+        active >= 60,
+        "Expected Cloud to sustain >=60/64 active grains at Size=8ms, got {active}"
+    );
+
+    // 2. Sync = 1/8: Size=12ms vs Size=400ms must produce clearly different audio energy!
+    let mut run_sync = |size_ms: f32| -> f32 {
+        let mut c = CloudEngine::new(sr);
+        let t = UiTelemetry::new();
+        let p = CloudParamsSnapshot {
+            size_ms,
+            sync: SyncDiv::D1_8,
+            max_grains: 12,
+            spray: 0.0,
+            ..p64
+        };
+        let mut energy = 0.0_f32;
+        for i in 0..22050 {
+            let (l, r) = c.process_sample(&mut buf, &p, &t);
+            if i > 4000 {
+                energy += l * l + r * r;
+            }
+        }
+        (energy / 18050.0).sqrt()
+    };
+    let rms_short = run_sync(12.0);
+    let rms_long = run_sync(400.0);
+    assert!(
+        (rms_long - rms_short).abs() > 0.02,
+        "Expected Size to shape audio in Sync mode: short={rms_short:.4}, long={rms_long:.4}"
+    );
+}
+
+#[test]
+fn stretch_1x_min_loop_region_and_5min_buffer_resize() {
+    use crate::dsp::buffer::StretchBufferBridge;
+    use crate::dsp::stretch::{StretchEngine, StretchParamsSnapshot};
+    use crate::params::StretchBufLen;
+
+    let sr = 44100.0;
+    assert_eq!(StretchBufLen::M5.seconds(), 300);
+
+    // Non-blocking bridge grows cleanly across 12s -> 60s -> 300s (5m)
+    let bridge = StretchBufferBridge::new(sr, 12);
+    let mut buf = StereoRingBuffer::new_with_seconds(sr, 12);
+    bridge.ensure_length(60);
+    assert!(bridge.try_swap_into(&mut buf));
+    assert!((buf.duration_seconds(sr) - 60.0).abs() < 0.05);
+    assert!(!bridge.try_swap_into(&mut buf));
+
+    // Stretch at 1.0x min inside strict [0.25, 0.50] loop region
+    let mut test_buf = StereoRingBuffer::new_with_seconds(sr, 4);
+    for i in 0..(4 * 44100) {
+        let s = (TAU * 330.0 * i as f32 / sr).sin() * 0.45;
+        test_buf.push(s, s);
+    }
+    let mut st = StretchEngine::new();
+    let tel = UiTelemetry::new();
+    let p = StretchParamsSnapshot {
+        factor: 1.0,
+        position: 0.30,
+        start: 0.25,
+        end: 0.50,
+        blur: 0.2,
+        shift: 0.0,
+        shimmer: 0.0,
+        gate: 0.0,
+        tilt: 0.0,
+        width: 0.8,
+        freeze: false,
+        capture: true,
+    };
+    for _ in 0..40000 {
+        let (l, r) = st.process_sample(&test_buf, &p, &tel);
+        assert!(l.is_finite() && r.is_finite());
+        let h = st.current_head_norm();
+        assert!(
+            (0.249..=0.501).contains(&h),
+            "Stretch read head escaped [0.25, 0.50] loop region: {h}"
+        );
+    }
+}
+
+#[test]
+fn pitch_magnetic_snap_and_knob_text_parse() {
+    use crate::ui::widgets::{apply_magnetic_int_snap, parse_knob_numeric_input};
+
+    assert_eq!(apply_magnetic_int_snap(0.15, 0.22), 0.0);
+    assert_eq!(apply_magnetic_int_snap(-0.18, 0.22), 0.0);
+    assert_eq!(apply_magnetic_int_snap(3.12, 0.22), 3.0);
+    assert_eq!(apply_magnetic_int_snap(-7.19, 0.22), -7.0);
+    let mid = apply_magnetic_int_snap(3.45, 0.22);
+    assert!(mid > 3.2 && mid < 3.5, "Expected smooth decimal outside magnet, got {mid}");
+
+    assert_eq!(parse_knob_numeric_input("-3.5 st"), Some(-3.5));
+    assert_eq!(parse_knob_numeric_input("1.2k"), Some(1200.0));
+    assert_eq!(parse_knob_numeric_input("50%"), Some(50.0));
+    assert_eq!(parse_knob_numeric_input("+2.5 dB"), Some(2.5));
+    assert_eq!(parse_knob_numeric_input("120 ms"), Some(120.0));
+    assert_eq!(parse_knob_numeric_input("HOLD"), Some(0.0));
+    assert_eq!(parse_knob_numeric_input("abc"), None);
+}

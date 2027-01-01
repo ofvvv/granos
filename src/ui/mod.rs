@@ -13,12 +13,13 @@ pub mod user_store;
 pub mod waveform;
 pub mod widgets;
 
+use crate::dsp::buffer::StretchBufferBridge;
 use crate::dsp::mod_matrix::{
     GlobalModParam, ModMatrixBridge, ModSource, ModTarget, GLOBAL_MOD_COUNT,
 };
 use crate::dsp::rack::{fx_param_get_norm, RackBridge};
 use crate::dsp::recorder::{CaptureRecorder, CaptureState};
-use crate::params::{EngineMode, OfvGrainParams, OversamplingMode};
+use crate::params::{EngineMode, OfvGrainParams, StretchBufLen};
 use crate::presets::{
     apply_full_preset, apply_full_snapshot, capture_full_snapshot, ALL_PRESETS,
 };
@@ -42,7 +43,8 @@ use crate::ui::waveform::WaveformVisual;
 use crate::ui::widgets::{
     ofv_aspect_resize_handles, ofv_capture_bar, ofv_enum_combo, ofv_freeze_button,
     ofv_grain_envelope_editor, ofv_knob, ofv_knob_mod, ofv_knob_readout_mod, ofv_pill_button,
-    ofv_theme_toggle_button, set_ui_mod_ctx, set_ui_mod_hovered_source, take_ui_mod_actions,
+    ofv_theme_toggle_button, ofv_undo_redo_button, set_ui_mod_ctx, set_ui_mod_hovered_source,
+    take_ui_mod_actions,
     MeterVisual, MorphVisual, UiModAction, UiModContext,
 };
 use nih_plug::prelude::*;
@@ -169,12 +171,16 @@ pub fn draw_ui(
     recorder: &Arc<CaptureRecorder>,
     rack_bridge: &Arc<RackBridge>,
     mod_bridge: &Arc<ModMatrixBridge>,
+    stretch_buf_bridge: &Arc<StretchBufferBridge>,
     window_state: &Arc<AspectWindowState>,
     state: &mut EditorState,
 ) {
     if drag_drop::is_drag_in_progress() {
         return;
     }
+
+    // Ensure Stretch ring buffer matches the user-selected 12s..5m length (allocates off audio thread!)
+    stretch_buf_bridge.ensure_length(params.stretch_buf_len.value().seconds());
 
     clear_hover_hint(ctx);
     let lang = state.ui_lang;
@@ -211,7 +217,7 @@ pub fn draw_ui(
     g_norms[GlobalModParam::QuanticReverse.index()] = params.quantic_reverse.value();
     g_norms[GlobalModParam::QuanticSpread.index()] = params.quantic_spread.value();
     g_norms[GlobalModParam::QuanticTone.index()] = (params.quantic_tone.value() * 0.5 + 0.5).clamp(0.0, 1.0);
-    g_norms[GlobalModParam::StretchFactor.index()] = ((params.stretch_factor.value() - 2.0) / 98.0).clamp(0.0, 1.0);
+    g_norms[GlobalModParam::StretchFactor.index()] = ((params.stretch_factor.value() - 1.0) / 99.0).clamp(0.0, 1.0);
     g_norms[GlobalModParam::StretchPosition.index()] = params.stretch_position.value();
     g_norms[GlobalModParam::StretchBlur.index()] = params.stretch_blur.value();
     g_norms[GlobalModParam::StretchShift.index()] = ((params.stretch_shift.value() + 12.0) / 24.0).clamp(0.0, 1.0);
@@ -752,10 +758,10 @@ pub fn draw_ui(
                 apply_full_preset(next, params, rack_bridge, setter);
             }
 
-            // Compact Undo / Redo buttons (Ctrl+Z / Ctrl+Shift+Z)
+            // Compact vector Undo / Redo buttons (Ctrl+Z / Ctrl+Shift+Z)
             let can_u = state.undo_history.can_undo();
             let can_r = state.undo_history.can_redo();
-            let ub = ofv_pill_button(&mut hdr_ui, &mut state.dither_surface, "↶", can_u, accent, &palette, 24.0, s, false);
+            let ub = ofv_undo_redo_button(&mut hdr_ui, &mut state.dither_surface, false, can_u, accent, &palette, 24.0, s);
             if ub.hovered() {
                 set_hover_hint(
                     ctx,
@@ -766,7 +772,7 @@ pub fn draw_ui(
             if ub.clicked() && can_u {
                 trigger_undo = true;
             }
-            let rb = ofv_pill_button(&mut hdr_ui, &mut state.dither_surface, "↷", can_r, accent, &palette, 24.0, s, false);
+            let rb = ofv_undo_redo_button(&mut hdr_ui, &mut state.dither_surface, true, can_r, accent, &palette, 24.0, s);
             if rb.hovered() {
                 set_hover_hint(
                     ctx,
@@ -779,7 +785,7 @@ pub fn draw_ui(
             }
 
             // Contextual Hover Info Strip filling the space right of Presets + Undo/Redo
-            let right_cluster_w = 248.0 * s;
+            let right_cluster_w = 188.0 * s;
             let info_w = (rect_header.max.x - hdr_ui.cursor().left() - right_cluster_w - 8.0 * s)
                 .max(40.0 * s);
             if info_w > 70.0 * s {
@@ -928,36 +934,6 @@ pub fn draw_ui(
                     font_control(s),
                     lat_col,
                 );
-
-                // Optional zero-latency Oversampling selector (1x / 2x / 4x)
-                let os_mode = params.oversampling.value();
-                let (os_lbl, os_active) = match os_mode {
-                    OversamplingMode::Off1x => ("OS 1x", false),
-                    OversamplingMode::X2 => ("OS 2x", true),
-                    OversamplingMode::X4 => ("OS 4x", true),
-                };
-                let osb = ofv_pill_button(ui, &mut state.dither_surface, os_lbl, os_active, accent, &palette, 24.0, s, false);
-                if osb.hovered() {
-                    set_hover_hint(
-                        ctx,
-                        tr(lang, "OVERSAMPLING", "OVERSAMPLING"),
-                        tr(
-                            lang,
-                            "Zero-latency 1x / 2x / 4x halfband oversampling for Furnace, Voice/Freq & Soft Clip",
-                            "Oversampling 1x / 2x / 4x sin latencia para Furnace, Voice/Freq y Soft Clip",
-                        ),
-                    );
-                }
-                if osb.clicked() {
-                    let next_os = match os_mode {
-                        OversamplingMode::Off1x => OversamplingMode::X2,
-                        OversamplingMode::X2 => OversamplingMode::X4,
-                        OversamplingMode::X4 => OversamplingMode::Off1x,
-                    };
-                    setter.begin_set_parameter(&params.oversampling);
-                    setter.set_parameter(&params.oversampling, next_os);
-                    setter.end_set_parameter(&params.oversampling);
-                }
             });
 
             // ===== 2. TIMELINE ONLY =====
@@ -1003,19 +979,25 @@ pub fn draw_ui(
                             "Arrastre independiente · 0 ms de latencia",
                         ),
                     ),
-                    EngineMode::Stretch => (
-                        tr(
-                            lang,
-                            "STRETCH · N=16384 · 12s BUFFER",
-                            "STRETCH · N=16384 · BUFFER 12s",
+                    EngineMode::Stretch => {
+                        let buf_secs = params.stretch_buf_len.value().seconds() as f32;
+                        let s_lo = params.stretch_start.value();
+                        let s_hi = params.stretch_end.value().max((s_lo + 0.02).min(1.0));
+                        let len_lbl = params.stretch_buf_len.value().label();
+                        (
+                            format!(
+                                "STRETCH · {len_lbl} {} · {:.1}s–{:.1}s",
+                                tr(lang, "BUFFER", "BUFFER"),
+                                s_lo * buf_secs,
+                                s_hi * buf_secs
+                            ),
+                            tr(
+                                lang,
+                                "Drag S/E handles · Wheel zooms",
+                                "Arrastra S/E · Rueda hace zoom",
+                            ),
                         )
-                        .to_string(),
-                        tr(
-                            lang,
-                            "Spectral freeze & wash · Drag to scrub",
-                            "Congelado espectral · Arrastra para explorar",
-                        ),
-                    ),
+                    }
                 };
                 ui.label(
                     egui::RichText::new(tag)
@@ -1033,26 +1015,69 @@ pub fn draw_ui(
                         toggle_bool(setter, freeze_param);
                     }
                     if active_engine == EngineMode::Stretch {
-                        let cap_on = params.stretch_capture.value();
-                        let cap_lbl = if cap_on {
-                            tr(lang, "WIDE CAPTURE ON", "CAPTURA AMPLIA SÍ")
-                        } else {
-                            tr(lang, "WIDE CAPTURE OFF", "CAPTURA AMPLIA NO")
-                        };
-                        let cb = ofv_pill_button(ui, &mut state.dither_surface, cap_lbl, cap_on, accent, &palette, 20.0, s, false);
-                        if cb.hovered() {
+                        let zf = state.waveform_vis.stretch_zoom_factor();
+                        let z_plus = ofv_pill_button(ui, &mut state.dither_surface, "+", false, accent, &palette, 20.0, s, false);
+                        if z_plus.hovered() {
                             set_hover_hint(
                                 ctx,
-                                tr(lang, "WIDE CAPTURE", "CAPTURA AMPLIA"),
-                                tr(
-                                    lang,
-                                    "Accumulate wide 12s spectral snapshots into Stretch buffer",
-                                    "Acumula capturas amplias de 12s en el buffer de Stretch",
-                                ),
+                                tr(lang, "ZOOM IN", "ACERCAR"),
+                                tr(lang, "Zoom into Stretch buffer timeline (or scroll wheel)", "Acerca la vista del buffer Stretch (o usa la rueda)"),
                             );
                         }
-                        if cb.clicked() {
-                            toggle_bool(setter, &params.stretch_capture);
+                        if z_plus.clicked() {
+                            state.waveform_vis.stretch_zoom_by(1.6, 0.5);
+                        }
+                        let z_lbl = if zf < 1.05 {
+                            "1x".to_string()
+                        } else {
+                            format!("{zf:.1}x")
+                        };
+                        let z_rst = ofv_pill_button(ui, &mut state.dither_surface, &z_lbl, zf >= 1.05, accent, &palette, 20.0, s, false);
+                        if z_rst.hovered() {
+                            set_hover_hint(
+                                ctx,
+                                tr(lang, "RESET ZOOM", "QUITAR ZOOM"),
+                                tr(lang, "Reset Stretch timeline view to full buffer (1x)", "Restablece la vista del buffer completo (1x)"),
+                            );
+                        }
+                        if z_rst.clicked() {
+                            state.waveform_vis.stretch_zoom_reset();
+                        }
+                        let z_minus = ofv_pill_button(ui, &mut state.dither_surface, "-", false, accent, &palette, 20.0, s, false);
+                        if z_minus.hovered() {
+                            set_hover_hint(
+                                ctx,
+                                tr(lang, "ZOOM OUT", "ALEJAR"),
+                                tr(lang, "Zoom out Stretch buffer timeline", "Aleja la vista del buffer Stretch"),
+                            );
+                        }
+                        if z_minus.clicked() {
+                            state.waveform_vis.stretch_zoom_by(1.0 / 1.6, 0.5);
+                        }
+                        ui.add_space(4.0 * s);
+
+                        // Selectable Stretch Buffer Length: 12s / 30s / 60s / 2m / 5m (right-to-left order!)
+                        let cur_bl = params.stretch_buf_len.value();
+                        for &bl in StretchBufLen::ALL.iter().rev() {
+                            let active = cur_bl == bl;
+                            let bb = ofv_pill_button(ui, &mut state.dither_surface, bl.label(), active, accent, &palette, 20.0, s, false);
+                            if bb.hovered() {
+                                set_hover_hint(
+                                    ctx,
+                                    tr(lang, "BUFFER LENGTH", "TAMAÑO BUFFER"),
+                                    tr(
+                                        lang,
+                                        "Set Stretch capture buffer duration (up to 5 minutes)",
+                                        "Define la duración del buffer de Stretch (hasta 5 minutos)",
+                                    ),
+                                );
+                            }
+                            if bb.clicked() && !active {
+                                setter.begin_set_parameter(&params.stretch_buf_len);
+                                setter.set_parameter(&params.stretch_buf_len, bl);
+                                setter.end_set_parameter(&params.stretch_buf_len);
+                                state.waveform_vis.stretch_zoom_reset();
+                            }
                         }
                     }
                 });
@@ -1079,6 +1104,8 @@ pub fn draw_ui(
                 &params.cloud_position,
                 &params.quantic_playhead,
                 &params.stretch_position,
+                &params.stretch_start,
+                &params.stretch_end,
                 params.quantic_jitter.value(),
                 setter,
                 s,
@@ -1253,7 +1280,7 @@ pub fn draw_ui(
                 ep.text(
                     erect.center(),
                     egui::Align2::CENTER_CENTER,
-                    "ENV ↗",
+                    "ENV ->",
                     font_micro(s * 0.78),
                     if env_learn {
                         Color32::WHITE
@@ -1466,6 +1493,8 @@ pub fn draw_ui(
                 &mut cap_ui,
                 &mut state.dither_surface,
                 recorder,
+                &params.oversampling,
+                setter,
                 &mut state.cached_wav_path,
                 &mut state.cached_capture_gen,
                 &mut state.drag_status,
@@ -1519,7 +1548,7 @@ pub fn draw_ui(
             p_fg.text(
                 badge.center(),
                 egui::Align2::CENTER_CENTER,
-                format!("{} ↗", drag_src.short_tag()),
+                format!("{} ->", drag_src.short_tag()),
                 font_micro(s * 0.80),
                 Color32::WHITE,
             );
@@ -1627,7 +1656,7 @@ fn draw_cloud_deck(
     let lang = crate::ui::i18n::ui_lang(ui.ctx());
     kui.spacing_mut().item_spacing.x = gap;
     ofv_knob_readout_mod(&mut kui, dither_surface, &params.cloud_max_grains, setter, tr(lang, "Grains", "Granos"), &grains_txt, tr(lang, "Simultaneous overlapping grains (active/target readout)", "Granos simultáneos superpuestos (activos/objetivo)"), Some(ModTarget::Global(GlobalModParam::CloudGrains)), accent, palette, s);
-    ofv_knob_mod(&mut kui, dither_surface, &params.cloud_size_ms, setter, tr(lang, "Size", "Tamaño"), tr(lang, "Length of each grain in ms (when Sync is Free)", "Duración de cada grano en ms (si Sync es Free)"), ModTarget::Global(GlobalModParam::CloudSize), accent, palette, s);
+    ofv_knob_mod(&mut kui, dither_surface, &params.cloud_size_ms, setter, tr(lang, "Size", "Tamaño"), tr(lang, "Length of each grain in ms (scales duration in Sync mode too)", "Duración de cada grano en ms (escala la duración también en Sync)"), ModTarget::Global(GlobalModParam::CloudSize), accent, palette, s);
     ofv_knob_mod(&mut kui, dither_surface, &params.cloud_position, setter, tr(lang, "Position", "Posición"), tr(lang, "Cloud read position inside the 12s buffer", "Posición de lectura en el buffer de 12s"), ModTarget::Global(GlobalModParam::CloudPosition), accent, palette, s);
     ofv_knob_mod(&mut kui, dither_surface, &params.cloud_spray, setter, tr(lang, "Spray", "Dispers."), tr(lang, "Randomize grain start positions around Playhead", "Dispersa el inicio de los granos alrededor del cabezal"), ModTarget::Global(GlobalModParam::CloudSpray), accent, palette, s);
     ofv_knob_mod(&mut kui, dither_surface, &params.cloud_pitch, setter, "Pitch", tr(lang, "Transpose Cloud grains in semitones", "Transpone los granos de Cloud en semitonos"), ModTarget::Global(GlobalModParam::CloudPitch), accent, palette, s);
@@ -1837,6 +1866,7 @@ mod tests {
             ..Default::default()
         };
         let mod_bridge = Arc::new(ModMatrixBridge::new());
+        let stretch_buf_bridge = Arc::new(StretchBufferBridge::new(44100.0, 12));
         ctx.run(input, |egui_ctx| {
             draw_ui(
                 egui_ctx,
@@ -1846,6 +1876,7 @@ mod tests {
                 recorder,
                 rack_bridge,
                 &mod_bridge,
+                &stretch_buf_bridge,
                 window_state,
                 state,
             );
@@ -2183,6 +2214,7 @@ mod tests {
                 events,
                 ..Default::default()
             };
+            let stretch_buf_bridge = Arc::new(StretchBufferBridge::new(44100.0, 12));
             let _ = ctx.run(input, |egui_ctx| {
                 draw_ui(
                     egui_ctx,
@@ -2192,6 +2224,7 @@ mod tests {
                     &recorder,
                     &rack_bridge,
                     &mod_bridge,
+                    &stretch_buf_bridge,
                     &window_state,
                     state,
                 );

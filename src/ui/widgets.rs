@@ -8,7 +8,7 @@ use crate::dsp::mod_matrix::{
 use crate::dsp::post::eval_furnace_curve;
 use crate::dsp::recorder::{captures_dir, CaptureRecorder, CaptureState, CAPTURE_PEAKS};
 use crate::dsp::{eval_grain_envelope, grain_env_preset_values};
-use crate::params::{EngineMode, FurnaceMode, GrainEnvPreset};
+use crate::params::{EngineMode, FurnaceMode, GrainEnvPreset, OversamplingMode};
 use crate::presets::{
     SHAPER_CHOP, SHAPER_DUCK, SHAPER_GATE, SHAPER_HALF, SHAPER_SAW, SHAPER_SWELL,
 };
@@ -98,6 +98,250 @@ pub fn db_to_meter_norm(db: f32) -> f32 {
     } else {
         ((d + 60.0) / 36.0) * 0.40
     }
+}
+
+/// Parse user-typed numeric knob text (supports `+`, `-`, decimals, `%`, `st`, `dB`, `ms`, `Hz`, `kHz`/`k`, `x`/`×`).
+pub fn parse_knob_numeric_input(text: &str) -> Option<f32> {
+    let mut s = text.trim().to_ascii_lowercase();
+    if s.is_empty() {
+        return None;
+    }
+    if s == "hold" {
+        return Some(0.0);
+    }
+    let mut mult = 1.0_f32;
+    for suffix in ["semitones", "semi", "st", "db", "ms", "%", "×", "x"] {
+        if let Some(stripped) = s.strip_suffix(suffix) {
+            s = stripped.trim().to_string();
+            break;
+        }
+    }
+    if let Some(stripped) = s.strip_suffix("khz").or_else(|| s.strip_suffix('k')) {
+        s = stripped.trim().to_string();
+        mult = 1000.0;
+    } else if let Some(stripped) = s.strip_suffix("hz") {
+        s = stripped.trim().to_string();
+    }
+    s.replace(',', ".").parse::<f32>().ok().map(|v| v * mult)
+}
+
+/// Tactile magnetic detent pulling semitone Pitch/Formant knobs cleanly to integer values
+/// within `±snap_zone`, while smoothly allowing fractional/decimal values outside the zone.
+#[inline]
+pub fn apply_magnetic_int_snap(raw_val: f32, snap_zone: f32) -> f32 {
+    let z = snap_zone.clamp(0.0, 0.45);
+    if z <= 0.0001 {
+        return raw_val;
+    }
+    let nearest = raw_val.round();
+    let d = raw_val - nearest;
+    let ad = d.abs();
+    if ad <= z {
+        nearest
+    } else {
+        let t = ((ad - z) / (0.5 - z).max(1e-4)).clamp(0.0, 1.0);
+        nearest + d.signum() * t * 0.5
+    }
+}
+
+#[inline]
+fn is_pitch_knob_label(label: &str) -> bool {
+    matches!(
+        label.trim().to_ascii_lowercase().as_str(),
+        "pitch" | "formant" | "formante" | "tono"
+    )
+}
+
+const KNOB_EDIT_ID_KEY: &str = "ofv_knob_edit_id";
+const KNOB_EDIT_TXT_KEY: &str = "ofv_knob_edit_txt";
+const KNOB_EDIT_FOCUS_KEY: &str = "ofv_knob_edit_focus";
+
+fn open_knob_editor(ctx: &egui::Context, id: egui::Id, initial_text: String) {
+    ctx.data_mut(|d| {
+        d.insert_temp(egui::Id::new(KNOB_EDIT_ID_KEY), Some(id));
+        d.insert_temp(egui::Id::new(KNOB_EDIT_TXT_KEY), initial_text);
+        d.insert_temp(egui::Id::new(KNOB_EDIT_FOCUS_KEY), true);
+    });
+}
+
+fn close_knob_editor(ctx: &egui::Context) {
+    ctx.data_mut(|d| {
+        d.insert_temp::<Option<egui::Id>>(egui::Id::new(KNOB_EDIT_ID_KEY), None);
+        d.insert_temp(egui::Id::new(KNOB_EDIT_FOCUS_KEY), false);
+    });
+}
+
+/// Inline keyboard numeric entry popup rendered directly over a double-clicked knob.
+/// Returns `Some(Ok(text))` on Enter commit, `Some(Err(()))` on cancel, `None` while editing.
+fn draw_inline_knob_editor(
+    ui: &mut egui::Ui,
+    id: egui::Id,
+    rect: Rect,
+    accent: [f32; 3],
+    palette: &ThemePalette,
+    scale: f32,
+) -> Option<Result<String, ()>> {
+    let active_id: Option<egui::Id> =
+        ui.ctx().data(|d| d.get_temp(egui::Id::new(KNOB_EDIT_ID_KEY)).flatten());
+    if active_id != Some(id) {
+        return None;
+    }
+
+    let mut text: String = ui
+        .ctx()
+        .data(|d| d.get_temp(egui::Id::new(KNOB_EDIT_TXT_KEY)).unwrap_or_default());
+    let need_focus: bool = ui
+        .ctx()
+        .data(|d| d.get_temp(egui::Id::new(KNOB_EDIT_FOCUS_KEY)).unwrap_or(false));
+
+    let edit_w = (rect.width().max(52.0 * scale)).min(74.0 * scale);
+    let edit_h = 18.0 * scale;
+    let edit_rect = Rect::from_center_size(
+        egui::pos2(rect.center().x, rect.min.y + 49.0 * scale),
+        egui::vec2(edit_w, edit_h),
+    );
+    let te_id = id.with("inline_te");
+    let mut result: Option<Result<String, ()>> = None;
+
+    egui::Area::new(id.with("inline_edit_area"))
+        .order(egui::Order::Foreground)
+        .fixed_pos(edit_rect.min)
+        .interactable(true)
+        .show(ui.ctx(), |ui| {
+            let te_resp = ui.add_sized(
+                edit_rect.size(),
+                egui::TextEdit::singleline(&mut text)
+                    .id(te_id)
+                    .font(font_knob_value(scale))
+                    .horizontal_align(egui::Align::Center)
+                    .margin(egui::Margin::symmetric(2, 1))
+                    .text_color(palette.text_primary)
+                    .frame(true),
+            );
+            ui.painter().rect_stroke(
+                te_resp.rect,
+                2.0 * scale,
+                Stroke::new(1.2 * scale, accent_color(accent, 255)),
+                egui::StrokeKind::Inside,
+            );
+            if need_focus {
+                te_resp.request_focus();
+                if let Some(mut state) = egui::TextEdit::load_state(ui.ctx(), te_id) {
+                    let end = egui::text::CCursor::new(text.chars().count());
+                    state
+                        .cursor
+                        .set_char_range(Some(egui::text::CCursorRange::two(
+                            egui::text::CCursor::new(0),
+                            end,
+                        )));
+                    state.store(ui.ctx(), te_id);
+                }
+                ui.ctx()
+                    .data_mut(|d| d.insert_temp(egui::Id::new(KNOB_EDIT_FOCUS_KEY), false));
+            }
+            let enter = ui.input(|i| i.key_pressed(egui::Key::Enter));
+            let esc = ui.input(|i| i.key_pressed(egui::Key::Escape));
+            if enter {
+                result = Some(Ok(text.clone()));
+            } else if esc {
+                result = Some(Err(()));
+            } else if te_resp.lost_focus() && !need_focus {
+                result = Some(Ok(text.clone()));
+            }
+        });
+
+    if result.is_some() {
+        close_knob_editor(ui.ctx());
+    } else {
+        ui.ctx()
+            .data_mut(|d| d.insert_temp(egui::Id::new(KNOB_EDIT_TXT_KEY), text));
+    }
+    result
+}
+
+/// Draw a vector curved undo/redo arrow icon inside a Bayer-feathered pill button (never uses missing Unicode glyphs).
+#[allow(clippy::too_many_arguments)]
+pub fn ofv_undo_redo_button(
+    ui: &mut egui::Ui,
+    dither_surface: &mut DitherSurfacePainter,
+    is_redo: bool,
+    enabled: bool,
+    accent: [f32; 3],
+    palette: &ThemePalette,
+    height: f32,
+    scale: f32,
+) -> egui::Response {
+    let h = height * scale;
+    let w = 26.0 * scale;
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(w, h), Sense::click());
+    if resp.hovered() && enabled {
+        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+    }
+    let hover_t = ui.ctx().animate_bool_with_time(
+        resp.id.with("h"),
+        resp.hovered() && enabled,
+        anim_time(ui.ctx(), 0.12),
+    );
+    let press_t = ui.ctx().animate_bool_with_time(
+        resp.id.with("p"),
+        resp.is_pointer_button_down_on() && enabled,
+        anim_time(ui.ctx(), 0.06),
+    );
+    let base_fill = if enabled {
+        lerp_color(palette.well_fill, palette.bg_elevated, hover_t)
+    } else {
+        palette.well_fill
+    };
+    let fg = if enabled {
+        lerp_color(palette.text_primary, accent_color(accent, 255), hover_t * 0.85)
+    } else {
+        Color32::from_rgba_unmultiplied(
+            palette.text_muted.r(),
+            palette.text_muted.g(),
+            palette.text_muted.b(),
+            120,
+        )
+    };
+    let dr = rect.translate(egui::vec2(0.0, press_t * 0.8 * scale));
+    let cell = (1.25 * scale).round().max(1.0);
+    let p = ui.painter();
+    dither_surface.paint_pill_surface(ui.ctx(), p, dr, base_fill, cell);
+
+    // Crisp vector U-hook curved arrow
+    let c = dr.center();
+    let dir = if is_redo { 1.0_f32 } else { -1.0_f32 };
+    let r = 4.6 * scale;
+    let ac = egui::pos2(c.x - dir * 0.6 * scale, c.y + 1.0 * scale);
+    let stroke = Stroke::new(1.55 * scale, fg);
+    let pts: Vec<egui::Pos2> = (0..=10)
+        .map(|i| {
+            let t = i as f32 / 10.0;
+            // Arc from top side down around bottom opposite side
+            let ang = if is_redo {
+                -0.55 * PI + t * 1.15 * PI
+            } else {
+                -0.45 * PI - t * 1.15 * PI
+            };
+            egui::pos2(ac.x + ang.cos() * r, ac.y + ang.sin() * r)
+        })
+        .collect();
+    // Tail line to tip
+    let tip = egui::pos2(c.x + dir * 5.2 * scale, c.y - 3.2 * scale);
+    let tail_start = egui::pos2(c.x - dir * 4.4 * scale, c.y - 3.2 * scale);
+    p.line_segment([tail_start, egui::pos2(tip.x - dir * 2.2 * scale, tip.y)], stroke);
+    p.add(egui::Shape::line(pts, stroke));
+    // Crisp triangular arrowhead pointing `dir`
+    let ah = 3.2 * scale;
+    p.add(egui::Shape::convex_polygon(
+        vec![
+            tip,
+            egui::pos2(tip.x - dir * ah * 1.25, tip.y - ah * 0.9),
+            egui::pos2(tip.x - dir * ah * 1.25, tip.y + ah * 0.9),
+        ],
+        fg,
+        Stroke::NONE,
+    ));
+    resp
 }
 
 const MOD_CTX_KEY: &str = "ofv_ui_mod_ctx";
@@ -399,10 +643,10 @@ fn handle_knob_modulation_overlay(
         ui.label(
             egui::RichText::new(tr_ctx(
                 ui.ctx(),
-                "Tip: Alt+Drag any knob to another!",
-                "Tip: ¡Alt+Arrastrar entre perillas!",
+                "Dbl-click: type · Ctrl+Click: reset · Alt+Drag: mod",
+                "Doble clic: escribir · Ctrl+Clic: reset · Alt+Arr.: mod",
             ))
-            .font(font_micro(scale * 0.84))
+            .font(font_micro(scale * 0.80))
             .color(palette.text_muted),
         );
     });
@@ -608,18 +852,38 @@ pub fn ofv_knob_readout_mod<P: Param>(
     let norm = param.modulated_normalized_value();
     let default_norm = param.default_normalized_value();
     let alt_down = ui.input(|i| i.modifiers.alt);
+    let ctrl_down = ui.input(|i| i.modifiers.command || i.modifiers.ctrl);
     let mctx_drag = get_ui_mod_ctx(ui.ctx()).dragging_source.is_some();
+    let pitch_snap = is_pitch_knob_label(label);
+    let raw_drag_key = response.id.with("raw_drag_n");
 
     if !alt_down && !mctx_drag {
         if response.drag_started() {
             setter.begin_set_parameter(param);
+            ui.ctx().data_mut(|d| d.insert_temp(raw_drag_key, norm));
         }
         if response.dragged() {
             let delta_y = response.drag_delta().y;
             if delta_y.abs() > 0.0 {
                 let fine = ui.input(|i| i.modifiers.shift);
                 let sens = if fine { 0.0016 } else { 0.0055 };
-                let next = (norm - delta_y * sens).clamp(0.0, 1.0);
+                let prev_raw: f32 = ui
+                    .ctx()
+                    .data(|d| d.get_temp(raw_drag_key).unwrap_or(norm));
+                let next_raw = (prev_raw - delta_y * sens).clamp(0.0, 1.0);
+                ui.ctx().data_mut(|d| d.insert_temp(raw_drag_key, next_raw));
+                let next = if pitch_snap && !fine {
+                    let hi_st = parse_knob_numeric_input(&param.normalized_value_to_string(1.0, false))
+                        .unwrap_or(24.0)
+                        .abs();
+                    let span_st = if hi_st > 18.0 { 48.0 } else { 24.0 };
+                    let min_st = -0.5 * span_st;
+                    let raw_st = min_st + next_raw * span_st;
+                    let snapped = apply_magnetic_int_snap(raw_st, 0.22);
+                    ((snapped - min_st) / span_st).clamp(0.0, 1.0)
+                } else {
+                    next_raw
+                };
                 setter.set_parameter_normalized(param, next);
             }
         }
@@ -627,10 +891,12 @@ pub fn ofv_knob_readout_mod<P: Param>(
             setter.end_set_parameter(param);
         }
     }
-    if response.double_clicked() {
+    if response.clicked() && ctrl_down {
         setter.begin_set_parameter(param);
         setter.set_parameter_normalized(param, default_norm);
         setter.end_set_parameter(param);
+    } else if response.double_clicked() {
+        open_knob_editor(ui.ctx(), response.id, readout.trim().to_string());
     }
     if response.hovered() {
         let scroll = ui.input(|i| i.smooth_scroll_delta.y);
@@ -642,10 +908,58 @@ pub fn ofv_knob_readout_mod<P: Param>(
         }
     }
 
+    if let Some(Ok(txt)) = draw_inline_knob_editor(ui, response.id, rect, accent, palette, scale) {
+        let next_norm = param.string_to_normalized_value(&txt).or_else(|| {
+            parse_knob_numeric_input(&txt).and_then(|v| {
+                param
+                    .string_to_normalized_value(&format!("{v}"))
+                    .or_else(|| {
+                        let min_s = param.normalized_value_to_string(0.0, false);
+                        let max_s = param.normalized_value_to_string(1.0, false);
+                        let min_v = parse_knob_numeric_input(&min_s)?;
+                        let max_v = parse_knob_numeric_input(&max_s)?;
+                        if (max_v - min_v).abs() > 1e-5 {
+                            Some(((v - min_v) / (max_v - min_v)).clamp(0.0, 1.0))
+                        } else {
+                            None
+                        }
+                    })
+            })
+        });
+        if let Some(nn) = next_norm {
+            setter.begin_set_parameter(param);
+            setter.set_parameter_normalized(param, nn.clamp(0.0, 1.0));
+            setter.end_set_parameter(param);
+        }
+    }
+
     let hovered = response.hovered();
     let dragging = response.dragged() && !alt_down;
     if (hovered || dragging) && !hint.is_empty() {
         set_hover_hint(ui.ctx(), label, hint);
+    }
+    // Right-click Reset to Default works on every knob even without a mod_target
+    if mod_target.is_none() {
+        response.context_menu(|ui| {
+            if ui
+                .button(tr_ctx(ui.ctx(), "Reset to default", "Restablecer valor"))
+                .clicked()
+            {
+                setter.begin_set_parameter(param);
+                setter.set_parameter_normalized(param, default_norm);
+                setter.end_set_parameter(param);
+                ui.close_menu();
+            }
+            ui.label(
+                egui::RichText::new(tr_ctx(
+                    ui.ctx(),
+                    "Double-click to type · Ctrl+Click resets",
+                    "Doble clic: escribir · Ctrl+Clic: reiniciar",
+                ))
+                .font(font_micro(scale * 0.84))
+                .color(palette.text_muted),
+            );
+        });
     }
 
     let (center, radius) = paint_animated_knob_visual(
@@ -739,21 +1053,42 @@ pub fn ofv_float_knob_mod(
     let norm = ((*value - min) / span).clamp(0.0, 1.0);
     let mut changed = false;
     let alt_down = ui.input(|i| i.modifiers.alt);
+    let ctrl_down = ui.input(|i| i.modifiers.command || i.modifiers.ctrl);
     let mctx_drag = get_ui_mod_ctx(ui.ctx()).dragging_source.is_some();
+    let pitch_snap = is_pitch_knob_label(label) && span >= 12.0 && span <= 48.0;
+    let raw_drag_key = id.with("raw_drag_f");
 
-    if !alt_down && !mctx_drag && response.dragged() {
-        let dy = response.drag_delta().y;
-        if dy.abs() > 0.0 {
-            let fine = ui.input(|i| i.modifiers.shift);
-            let sens = if fine { 0.0016 } else { 0.006 };
-            let next_n = (norm - dy * sens).clamp(0.0, 1.0);
-            *value = min + next_n * span;
-            changed = true;
+    if !alt_down && !mctx_drag {
+        if response.drag_started() {
+            ui.ctx().data_mut(|d| d.insert_temp(raw_drag_key, *value));
+        }
+        if response.dragged() {
+            let dy = response.drag_delta().y;
+            if dy.abs() > 0.0 {
+                let fine = ui.input(|i| i.modifiers.shift);
+                let sens = if fine { 0.0016 } else { 0.006 };
+                let prev_raw: f32 = ui
+                    .ctx()
+                    .data(|d| d.get_temp(raw_drag_key).unwrap_or(*value));
+                let next_raw = (prev_raw - dy * sens * span).clamp(min, max);
+                ui.ctx().data_mut(|d| d.insert_temp(raw_drag_key, next_raw));
+                let next_v = if pitch_snap && !fine {
+                    apply_magnetic_int_snap(next_raw, 0.22).clamp(min, max)
+                } else {
+                    next_raw
+                };
+                if (next_v - *value).abs() > 1e-6 {
+                    *value = next_v;
+                    changed = true;
+                }
+            }
         }
     }
-    if response.double_clicked() {
+    if response.clicked() && ctrl_down {
         *value = default.clamp(min, max);
         changed = true;
+    } else if response.double_clicked() {
+        open_knob_editor(ui.ctx(), id, fmt(*value).trim().to_string());
     }
     if response.hovered() {
         let scroll = ui.input(|i| i.smooth_scroll_delta.y);
@@ -764,10 +1099,37 @@ pub fn ofv_float_knob_mod(
         }
     }
 
+    if let Some(Ok(txt)) = draw_inline_knob_editor(ui, id, rect, accent, palette, scale) {
+        if let Some(mut v) = parse_knob_numeric_input(&txt) {
+            let is_pct = fmt(0.5).contains('%') && max <= 2.5;
+            if is_pct && (txt.contains('%') || v.abs() > max + 1e-3 || v.abs() <= 100.0 && max <= 1.01) {
+                // Convert human percentage input (e.g. "50" or "50%") into 0..1 when knob range is percentage
+                if txt.contains('%') || v > 1.0001 || (min < 0.0 && v < -1.0001) {
+                    v /= 100.0;
+                }
+            }
+            *value = v.clamp(min, max);
+            changed = true;
+        }
+    }
+
     let hovered = response.hovered();
     let dragging = response.dragged() && !alt_down;
     if (hovered || dragging) && !hint.is_empty() {
         set_hover_hint(ui.ctx(), label, hint);
+    }
+
+    if mod_target.is_none() {
+        response.context_menu(|ui| {
+            if ui
+                .button(tr_ctx(ui.ctx(), "Reset to default", "Restablecer valor"))
+                .clicked()
+            {
+                *value = default.clamp(min, max);
+                changed = true;
+                ui.close_menu();
+            }
+        });
     }
 
     let final_val = *value;
@@ -2473,6 +2835,8 @@ pub fn ofv_capture_bar(
     ui: &mut egui::Ui,
     dither_surface: &mut DitherSurfacePainter,
     recorder: &CaptureRecorder,
+    oversampling: &EnumParam<OversamplingMode>,
+    setter: &ParamSetter,
     cached_wav_path: &mut Option<PathBuf>,
     cached_capture_gen: &mut u64,
     drag_status: &mut String,
@@ -2800,22 +3164,43 @@ pub fn ofv_capture_bar(
         if dir_b.clicked() {
             drag_drop::open_folder(&captures_dir());
         }
-        let clr_b = ofv_pill_button(ui, dither_surface, "x", false, accent, palette, 26.0, scale, true);
-        if clr_b.hovered() {
+        let os_mode = oversampling.value();
+        let (os_lbl, os_active) = match os_mode {
+            OversamplingMode::Off1x => ("1x", false),
+            OversamplingMode::X2 => ("2x", true),
+            OversamplingMode::X4 => ("4x", true),
+        };
+        let os_b = ofv_pill_button(
+            ui,
+            dither_surface,
+            os_lbl,
+            os_active,
+            accent,
+            palette,
+            26.0,
+            scale,
+            true,
+        );
+        if os_b.hovered() {
             set_hover_hint(
                 ui.ctx(),
-                tr_ctx(ui.ctx(), "CLEAR", "LIMPIAR"),
+                "OVERSAMPLING",
                 tr_ctx(
                     ui.ctx(),
-                    "Discard the current captured audio clip",
-                    "Descarta el clip de audio capturado actual",
+                    "Zero-latency 1x / 2x / 4x halfband oversampling for Furnace, Voice/Freq & Soft Clip",
+                    "Oversampling 1x / 2x / 4x sin latencia para Furnace, Voice/Freq y Soft Clip",
                 ),
             );
         }
-        if clr_b.clicked() {
-            recorder.clear();
-            *cached_wav_path = None;
-            drag_status.clear();
+        if os_b.clicked() {
+            let next_os = match os_mode {
+                OversamplingMode::Off1x => OversamplingMode::X2,
+                OversamplingMode::X2 => OversamplingMode::X4,
+                OversamplingMode::X4 => OversamplingMode::Off1x,
+            };
+            setter.begin_set_parameter(oversampling);
+            setter.set_parameter(oversampling, next_os);
+            setter.end_set_parameter(oversampling);
         }
     });
 }

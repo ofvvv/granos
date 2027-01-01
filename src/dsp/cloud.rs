@@ -152,7 +152,27 @@ impl CloudEngine {
         self.last_head_norm = norm.rem_euclid(1.0);
     }
 
-    fn spawn_grain(&mut self, buffer: &StereoRingBuffer, p: &CloudParamsSnapshot) {
+    fn compute_timing(&self, p: &CloudParamsSnapshot, buffer_len: usize) -> (f32, f32) {
+        let target_grains = p.max_grains.clamp(1, MAX_CLOUD_GRAINS) as f32;
+        if p.sync == SyncDiv::Free {
+            let grain_sec = (p.size_ms * 0.001).clamp(0.008, 0.500);
+            let size_samples = (grain_sec * self.sample_rate).clamp(32.0, (buffer_len / 2).max(64) as f32);
+            let samples_per_grain = (size_samples / target_grains).max(1.0);
+            (size_samples, samples_per_grain)
+        } else {
+            // In Sync mode, Sync sets the BPM-locked rhythmic trigger interval while
+            // Size directly shapes each grain's duration (staccato <-> overlapping cloud!).
+            let sync_sec = sync_div_to_seconds(p.sync, p.bpm, 0.125);
+            let size_ratio = (p.size_ms / 100.0).clamp(0.08, 5.0);
+            let grain_sec = (sync_sec * size_ratio).clamp(0.008, 2.0);
+            let max_buf_s = (buffer_len / 2).max(64) as f32;
+            let size_samples = (grain_sec * self.sample_rate).clamp(32.0, (self.sample_rate * 2.0).min(max_buf_s));
+            let samples_per_grain = ((sync_sec * self.sample_rate) / target_grains).max(1.0);
+            (size_samples, samples_per_grain)
+        }
+    }
+
+    fn spawn_grain(&mut self, buffer: &StereoRingBuffer, p: &CloudParamsSnapshot, size_samples: f32) {
         let cur_active = self.grains.iter().filter(|g| g.active).count();
         if cur_active >= p.max_grains.clamp(1, MAX_CLOUD_GRAINS) {
             return;
@@ -160,9 +180,6 @@ impl CloudEngine {
         let Some(slot) = self.grains.iter_mut().find(|g| !g.active) else {
             return;
         };
-
-        let grain_sec = sync_div_to_seconds(p.sync, p.bpm, (p.size_ms * 0.001).clamp(0.008, 0.5));
-        let size_samples = (grain_sec * self.sample_rate).clamp(256.0, (buffer.len() / 2) as f32);
 
         let pitch_off = random_pitch_offset(&mut self.rng, p.scale, p.pitch_spray.clamp(0.0, 1.0));
         let total_st = (p.pitch + pitch_off).clamp(-36.0, 36.0);
@@ -232,19 +249,24 @@ impl CloudEngine {
             buffer.add_feedback(sl, sr, 0.85);
         }
 
-        let grain_sec = sync_div_to_seconds(p.sync, p.bpm, (p.size_ms * 0.001).clamp(0.008, 0.5));
-        let target_grains = p.max_grains.clamp(1, MAX_CLOUD_GRAINS) as f32;
-        // Direct polyphony coupling: `Grains` = active overlapping voices, `Size` = grain duration.
-        // Slight 1.08x headroom offsets spawn jitter so active voices stay steadily at `Grains`.
-        let eff_hz = ((target_grains / grain_sec.max(0.010)) * 1.08).clamp(1.0, 1800.0);
-        let samples_per_grain = (self.sample_rate / eff_hz).max(16.0);
+        let (size_samples, samples_per_grain) = self.compute_timing(p, buffer.len());
+        let max_g = p.max_grains.clamp(1, MAX_CLOUD_GRAINS);
+        let spacing = (samples_per_grain * 0.996).max(1.0);
         self.spawn_counter -= 1.0;
         let mut spawned_now = 0usize;
-        while self.spawn_counter <= 0.0 && spawned_now < 4 {
-            self.spawn_grain(buffer, p);
-            let jitter = 0.80 + self.rng.next_f32() * 0.40;
-            self.spawn_counter += (samples_per_grain * jitter).max(16.0);
+        while self.spawn_counter <= 0.0 && spawned_now < 16 {
+            self.spawn_grain(buffer, p, size_samples);
+            let jitter = if p.spray <= 0.01 {
+                1.0
+            } else {
+                0.97 + self.rng.next_f32() * 0.06
+            };
+            self.spawn_counter += (spacing * jitter).max(1.0);
             spawned_now += 1;
+        }
+        // Keep spawn accumulator tightly bounded when polyphony is saturated so voice count never drops
+        if self.spawn_counter < -spacing {
+            self.spawn_counter = 0.0;
         }
 
         let len_f = buffer.len() as f64;
@@ -288,12 +310,13 @@ impl CloudEngine {
         self.fb_l = out_l;
         self.fb_r = out_r;
 
+        let active_reported = active_count.min(max_g);
         self.vis_tick += 1;
         if self.vis_tick >= 256 {
             self.vis_tick = 0;
             telemetry
                 .cloud_active_grains
-                .store(active_count as u32, Ordering::Relaxed);
+                .store(active_reported as u32, Ordering::Relaxed);
             telemetry
                 .cloud_playhead_norm
                 .store(self.last_head_norm as f32, Ordering::Relaxed);

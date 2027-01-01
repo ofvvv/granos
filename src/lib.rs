@@ -5,7 +5,7 @@ pub mod presets;
 pub mod telemetry;
 pub mod ui;
 
-use crate::dsp::buffer::{BufferMode, StereoRingBuffer};
+use crate::dsp::buffer::{BufferMode, StereoRingBuffer, StretchBufferBridge};
 use crate::dsp::cloud::{CloudEngine, CloudParamsSnapshot};
 use crate::dsp::midi::MidiState;
 use crate::dsp::mod_matrix::{
@@ -32,6 +32,7 @@ pub struct OfvGrain {
     recorder: Arc<CaptureRecorder>,
     rack_bridge: Arc<RackBridge>,
     mod_bridge: Arc<ModMatrixBridge>,
+    stretch_buf_bridge: Arc<StretchBufferBridge>,
 
     cloud_buffer: StereoRingBuffer,
     quantic_buffer: StereoRingBuffer,
@@ -48,6 +49,7 @@ pub struct OfvGrain {
     mod_len: usize,
     last_mod_rev: u64,
     last_rack_rev: u64,
+    fx_host_synced: bool,
     last_host_fx: [[f32; 10]; 8],
 
     sample_rate: f32,
@@ -75,6 +77,8 @@ impl Default for OfvGrain {
         let rack_bridge = Arc::new(RackBridge::new(sr));
         let mod_bridge = Arc::new(ModMatrixBridge::new());
         let params = Arc::new(OfvGrainParams::default());
+        let init_stretch_secs = params.stretch_buf_len.value().seconds();
+        let stretch_buf_bridge = Arc::new(StretchBufferBridge::new(sr, init_stretch_secs));
         if let Ok(mut j) = params.fx_rack_json.lock() {
             *j = rack_bridge.serialize_json();
         }
@@ -84,9 +88,10 @@ impl Default for OfvGrain {
             recorder: Arc::new(CaptureRecorder::new(sr)),
             rack_bridge,
             mod_bridge,
+            stretch_buf_bridge,
             cloud_buffer: StereoRingBuffer::new(sr),
             quantic_buffer: StereoRingBuffer::new(sr),
-            stretch_buffer: StereoRingBuffer::new(sr),
+            stretch_buffer: StereoRingBuffer::new_with_seconds(sr, init_stretch_secs),
             cloud: CloudEngine::new(sr),
             quantic: QuanticEngine::new(sr),
             stretch: StretchEngine::new(),
@@ -98,6 +103,7 @@ impl Default for OfvGrain {
             mod_len: 0,
             last_mod_rev: 0,
             last_rack_rev: 0,
+            fx_host_synced: false,
             last_host_fx: [[0.5; 10]; 8],
             sample_rate: sr,
             active_engine: EngineMode::Cloud,
@@ -180,6 +186,7 @@ impl Plugin for OfvGrain {
         let recorder = self.recorder.clone();
         let rack_bridge = self.rack_bridge.clone();
         let mod_bridge = self.mod_bridge.clone();
+        let stretch_buf_bridge = self.stretch_buf_bridge.clone();
         let window_state = self.params.editor_state.clone();
         create_aspect_locked_editor(
             self.params.editor_state.clone(),
@@ -203,6 +210,7 @@ impl Plugin for OfvGrain {
                         &recorder,
                         &rack_bridge,
                         &mod_bridge,
+                        &stretch_buf_bridge,
                         &window_state,
                         state,
                     );
@@ -218,10 +226,13 @@ impl Plugin for OfvGrain {
         context: &mut impl InitContext<Self>,
     ) -> bool {
         let sr = buffer_config.sample_rate.max(8000.0);
+        let stretch_secs = self.params.stretch_buf_len.value().seconds();
         self.sample_rate = sr;
         self.cloud_buffer.resize(sr);
         self.quantic_buffer.resize(sr);
-        self.stretch_buffer.resize(sr);
+        self.stretch_buffer.resize_seconds(sr, stretch_secs);
+        self.stretch_buf_bridge
+            .set_sample_rate_and_secs(sr, stretch_secs);
         self.cloud.set_sample_rate(sr);
         self.quantic.set_sample_rate(sr);
         self.stretch.reset();
@@ -234,6 +245,7 @@ impl Plugin for OfvGrain {
         self.last_rack_rev = self.rack_bridge.revision();
         self.rack
             .apply_host_automation(&self.params, &mut self.last_host_fx, true, &self.telemetry);
+        self.fx_host_synced = true;
         if let Ok(mjson) = self.params.mod_matrix_json.lock() {
             let _ = self.mod_bridge.load_from_json(&mjson);
         }
@@ -287,19 +299,30 @@ impl Plugin for OfvGrain {
             return ProcessStatus::Normal;
         }
 
-        // Apply any queued dynamic FX card changes & mod routes (non-blocking try_lock, zero alloc/free!)
+        // Apply any queued dynamic FX card changes, Stretch buffer swap & mod routes (non-blocking, zero alloc!)
+        if self.stretch_buf_bridge.try_swap_into(&mut self.stretch_buffer) {
+            self.stretch.reset();
+            for pk in &self.telemetry.stretch_waveform_peaks {
+                pk.store(0.0, Ordering::Relaxed);
+            }
+            self.telemetry
+                .stretch_write_head_norm
+                .store(0.0, Ordering::Relaxed);
+        }
         let rack_rev = self.rack_bridge.revision();
-        let rack_changed = rack_rev != self.last_rack_rev;
-        self.rack.sync_commands(&self.rack_bridge);
+        let did_rack_cmd = self.rack.sync_commands(&self.rack_bridge);
+        let rack_changed = did_rack_cmd || rack_rev != self.last_rack_rev;
         self.last_rack_rev = rack_rev;
         self.mod_bridge
             .sync_into(&mut self.mod_routes, &mut self.mod_len, &mut self.last_mod_rev);
+        let sync_baseline = rack_changed || !self.fx_host_synced;
         self.rack.apply_host_automation(
             &self.params,
             &mut self.last_host_fx,
-            rack_changed,
+            sync_baseline,
             &self.telemetry,
         );
+        self.fx_host_synced = true;
 
         let c_freeze = self.params.freeze.value();
         let q_freeze = self.params.quantic_freeze.value();
@@ -484,7 +507,7 @@ impl Plugin for OfvGrain {
                 global_norms[GlobalModParam::QuanticReverse.index()] = quantic_base.reverse;
                 global_norms[GlobalModParam::QuanticSpread.index()] = quantic_base.spread;
                 global_norms[GlobalModParam::QuanticTone.index()] = (quantic_base.tone * 0.5 + 0.5).clamp(0.0, 1.0);
-                global_norms[GlobalModParam::StretchFactor.index()] = ((stretch_base.factor - 2.0) / 98.0).clamp(0.0, 1.0);
+                global_norms[GlobalModParam::StretchFactor.index()] = ((stretch_base.factor - 1.0) / 99.0).clamp(0.0, 1.0);
                 global_norms[GlobalModParam::StretchPosition.index()] = stretch_base.position;
                 global_norms[GlobalModParam::StretchBlur.index()] = stretch_base.blur;
                 global_norms[GlobalModParam::StretchShift.index()] = ((stretch_base.shift + 12.0) / 24.0).clamp(0.0, 1.0);
@@ -526,7 +549,7 @@ impl Plugin for OfvGrain {
                 quantic_p.spread = (quantic_base.spread + mo(GlobalModParam::QuanticSpread)).clamp(0.0, 1.0);
                 quantic_p.tone = (quantic_base.tone + mo(GlobalModParam::QuanticTone) * 2.0).clamp(-1.0, 1.0);
 
-                stretch_p.factor = (stretch_base.factor + mo(GlobalModParam::StretchFactor) * 98.0).clamp(2.0, 100.0);
+                stretch_p.factor = (stretch_base.factor + mo(GlobalModParam::StretchFactor) * 99.0).clamp(1.0, 100.0);
                 stretch_p.position = (stretch_base.position + mo(GlobalModParam::StretchPosition)).clamp(0.0, 1.0);
                 stretch_p.blur = (stretch_base.blur + mo(GlobalModParam::StretchBlur)).clamp(0.0, 1.0);
                 stretch_p.shift = (stretch_base.shift + mo(GlobalModParam::StretchShift) * 24.0).clamp(-12.0, 12.0);
@@ -549,9 +572,11 @@ impl Plugin for OfvGrain {
                 &self.telemetry.quantic_write_head_norm,
                 &self.telemetry.quantic_frozen,
             );
-            self.telemetry
-                .stretch_frozen
-                .store(s_freeze, Ordering::Relaxed);
+            self.stretch_buffer.update_telemetry_target(
+                &self.telemetry.stretch_waveform_peaks,
+                &self.telemetry.stretch_write_head_norm,
+                &self.telemetry.stretch_frozen,
+            );
             // Keep legacy fields mirrored to the currently active engine
             let active_frozen = match self.active_engine {
                 EngineMode::Cloud => c_freeze,

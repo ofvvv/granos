@@ -18,8 +18,10 @@ pub struct UiTelemetry {
     /// Strictly independent per-engine waveform peak buffers & write heads.
     pub cloud_waveform_peaks: [AtomicF32; WAVEFORM_BARS],
     pub quantic_waveform_peaks: [AtomicF32; WAVEFORM_BARS],
+    pub stretch_waveform_peaks: [AtomicF32; WAVEFORM_BARS],
     pub cloud_write_head_norm: AtomicF32,
     pub quantic_write_head_norm: AtomicF32,
+    pub stretch_write_head_norm: AtomicF32,
     pub cloud_frozen: AtomicBool,
     pub quantic_frozen: AtomicBool,
     pub stretch_frozen: AtomicBool,
@@ -94,8 +96,10 @@ impl UiTelemetry {
 
             cloud_waveform_peaks: std::array::from_fn(|_| AtomicF32::new(0.0)),
             quantic_waveform_peaks: std::array::from_fn(|_| AtomicF32::new(0.0)),
+            stretch_waveform_peaks: std::array::from_fn(|_| AtomicF32::new(0.0)),
             cloud_write_head_norm: AtomicF32::new(0.0),
             quantic_write_head_norm: AtomicF32::new(0.0),
+            stretch_write_head_norm: AtomicF32::new(0.0),
             cloud_frozen: AtomicBool::new(false),
             quantic_frozen: AtomicBool::new(false),
             stretch_frozen: AtomicBool::new(false),

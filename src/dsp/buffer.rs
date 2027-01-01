@@ -1,8 +1,10 @@
 use crate::dsp::hermite;
 use crate::telemetry::{UiTelemetry, WAVEFORM_BARS};
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+use std::sync::Mutex;
 
 pub const BUFFER_SECONDS: usize = 12;
+pub const MAX_STRETCH_BUFFER_SECONDS: usize = 300;
 
 /// Buffer source mode — structured cleanly so v2 can add `LoadedSample(Arc<...>)`
 /// for WAV drag-and-drop without rewriting the granular engines.
@@ -27,7 +29,12 @@ pub struct StereoRingBuffer {
 
 impl StereoRingBuffer {
     pub fn new(sample_rate: f32) -> Self {
-        let len = ((sample_rate.max(8000.0) as usize) * BUFFER_SECONDS).max(16384);
+        Self::new_with_seconds(sample_rate, BUFFER_SECONDS)
+    }
+
+    pub fn new_with_seconds(sample_rate: f32, seconds: usize) -> Self {
+        let secs = seconds.clamp(1, MAX_STRETCH_BUFFER_SECONDS);
+        let len = ((sample_rate.max(8000.0) as usize) * secs).max(16384);
         Self {
             buf_l: vec![0.0; len],
             buf_r: vec![0.0; len],
@@ -42,13 +49,23 @@ impl StereoRingBuffer {
     }
 
     pub fn resize(&mut self, sample_rate: f32) {
-        let new_len = ((sample_rate.max(8000.0) as usize) * BUFFER_SECONDS).max(16384);
+        self.resize_seconds(sample_rate, BUFFER_SECONDS);
+    }
+
+    pub fn resize_seconds(&mut self, sample_rate: f32, seconds: usize) {
+        let secs = seconds.clamp(1, MAX_STRETCH_BUFFER_SECONDS);
+        let new_len = ((sample_rate.max(8000.0) as usize) * secs).max(16384);
         if new_len != self.len {
             self.buf_l.resize(new_len, 0.0);
             self.buf_r.resize(new_len, 0.0);
             self.len = new_len;
         }
         self.clear();
+    }
+
+    #[inline]
+    pub fn duration_seconds(&self, sr: f32) -> f32 {
+        self.len as f32 / sr.max(8000.0)
     }
 
     pub fn clear(&mut self) {
@@ -190,5 +207,77 @@ impl StereoRingBuffer {
         };
         let abs_pos = self.write_idx as f64 - d.clamp(1.0, (self.len - 4) as f64);
         self.read_abs_hermite(abs_pos)
+    }
+}
+
+/// Non-blocking bridge allowing the Stretch ring buffer to grow/shrink between 12s and 5m
+/// on the UI/init thread without EVER allocating or freeing memory on the real-time audio thread.
+pub struct StretchBufferBridge {
+    pending: Mutex<Option<StereoRingBuffer>>,
+    garbage: Mutex<Vec<StereoRingBuffer>>,
+    active_secs: AtomicUsize,
+    sample_rate_bits: AtomicU32,
+}
+
+impl StretchBufferBridge {
+    pub fn new(sample_rate: f32, initial_secs: usize) -> Self {
+        Self {
+            pending: Mutex::new(None),
+            garbage: Mutex::new(Vec::new()),
+            active_secs: AtomicUsize::new(initial_secs.clamp(1, MAX_STRETCH_BUFFER_SECONDS)),
+            sample_rate_bits: AtomicU32::new(sample_rate.max(8000.0).to_bits()),
+        }
+    }
+
+    #[inline]
+    pub fn active_seconds(&self) -> usize {
+        self.active_secs.load(Ordering::Relaxed)
+    }
+
+    pub fn set_sample_rate_and_secs(&self, sample_rate: f32, secs: usize) {
+        let sr = sample_rate.max(8000.0);
+        self.sample_rate_bits.store(sr.to_bits(), Ordering::Relaxed);
+        self.active_secs
+            .store(secs.clamp(1, MAX_STRETCH_BUFFER_SECONDS), Ordering::Relaxed);
+        if let Ok(mut p) = self.pending.lock() {
+            *p = None;
+        }
+        if let Ok(mut g) = self.garbage.lock() {
+            g.clear();
+        }
+    }
+
+    /// Called on UI thread: drops old buffers off-thread and queues a newly sized buffer when `secs` changes.
+    pub fn ensure_length(&self, secs: usize) {
+        let secs = secs.clamp(1, MAX_STRETCH_BUFFER_SECONDS);
+        if let Ok(mut g) = self.garbage.try_lock() {
+            g.clear();
+        }
+        if self.active_secs.load(Ordering::Relaxed) == secs {
+            return;
+        }
+        let sr = f32::from_bits(self.sample_rate_bits.load(Ordering::Relaxed)).max(8000.0);
+        let new_buf = StereoRingBuffer::new_with_seconds(sr, secs);
+        if let Ok(mut p) = self.pending.lock() {
+            *p = Some(new_buf);
+            self.active_secs.store(secs, Ordering::Release);
+        }
+    }
+
+    /// Called on audio thread: non-blocking swap (zero allocations/deallocations).
+    #[inline]
+    pub fn try_swap_into(&self, current: &mut StereoRingBuffer) -> bool {
+        let Ok(mut p) = self.pending.try_lock() else {
+            return false;
+        };
+        let Some(mut next) = p.take() else {
+            return false;
+        };
+        next.set_mode(current.mode());
+        let old = std::mem::replace(current, next);
+        if let Ok(mut g) = self.garbage.try_lock() {
+            g.push(old);
+        }
+        true
     }
 }

@@ -18,6 +18,8 @@ pub const STRETCH_BINS: usize = STRETCH_FFT_SIZE / 2 + 1;
 pub struct StretchParamsSnapshot {
     pub factor: f32,
     pub position: f32,
+    pub start: f32,
+    pub end: f32,
     pub blur: f32,
     pub shift: f32,
     pub shimmer: f32,
@@ -33,6 +35,8 @@ impl StretchParamsSnapshot {
         Self {
             factor: p.stretch_factor.value(),
             position: p.stretch_position.smoothed.next(),
+            start: p.stretch_start.value(),
+            end: p.stretch_end.value(),
             blur: p.stretch_blur.value(),
             shift: p.stretch_shift.value(),
             shimmer: p.stretch_shimmer.value(),
@@ -170,16 +174,22 @@ impl StretchEngine {
         let hop = STRETCH_HOP_SIZE;
         let len_f = buffer.len() as f64;
 
-        // Track user waveform scrub
+        let lo = p.start.clamp(0.0, 0.98) as f64;
+        let hi = p.end.clamp((lo + 0.02).min(1.0) as f32, 1.0) as f64;
+        let span = (hi - lo).max(0.01);
+
+        // Track user waveform scrub (clamped inside active [start, end] loop slice)
         if (p.position - self.last_param_pos).abs() > 0.002 {
-            self.read_norm = p.position.clamp(0.0, 1.0) as f64;
+            self.read_norm = (p.position.clamp(0.0, 1.0) as f64).clamp(lo, hi);
             self.last_param_pos = p.position;
+        } else if self.read_norm < lo || self.read_norm > hi {
+            self.read_norm = self.read_norm.clamp(lo, hi);
         }
 
-        // Advance read pointer according to stretch hop ratio
-        let stretch = p.factor.clamp(2.0, 100.0) as f64;
+        // Advance read pointer according to stretch hop ratio (down to 1.0x real-time speed!)
+        let stretch = p.factor.clamp(1.0, 100.0) as f64;
         let effective_start_abs = if p.freeze {
-            // Parked on exact frozen position!
+            // Parked on exact frozen position inside [lo, hi]!
             self.read_norm * len_f
         } else {
             let filled = buffer.filled_samples() as f64;
@@ -189,21 +199,21 @@ impl StretchEngine {
                 self.read_norm = pos / len_f;
                 pos
             } else {
-                // Genuinely advance read head slowly at HOP / stretch!
+                // Genuinely advance read head slowly at HOP / stretch strictly inside [lo, hi]!
                 if stretch < 99.5 {
                     let displace = (hop as f64 / stretch) / len_f;
-                    self.read_norm = (self.read_norm + displace).rem_euclid(1.0);
+                    self.read_norm = lo + (self.read_norm + displace - lo).rem_euclid(span);
                 }
                 let filled_norm = (filled / len_f).clamp(0.0, 1.0);
-                if filled_norm < 0.999 {
+                if filled_norm < 0.999 && lo < 0.001 && hi > 0.999 {
                     let max_start = ((filled - n as f64).max(0.0)) / len_f;
                     if max_start > 0.001 && self.read_norm > max_start {
                         self.read_norm = self.read_norm.rem_euclid(max_start);
                     }
                 }
                 let read_abs = self.read_norm * len_f;
-                // Keep window slightly behind write head if live audio is still coming in
-                if p.capture && buffer.filled_samples() >= buffer.len() {
+                // Keep window slightly behind write head if live audio is still coming in across full buffer
+                if p.capture && buffer.filled_samples() >= buffer.len() && lo < 0.001 && hi > 0.999 {
                     let behind = (buffer.write_idx() as f64 - read_abs).rem_euclid(len_f);
                     if behind < n as f64 {
                         let safe = (buffer.write_idx() as f64 - n as f64 * 1.15).rem_euclid(len_f);
