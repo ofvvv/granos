@@ -132,6 +132,22 @@ echo "==> Building non-relocatable macOS .pkg installer"
 WORK_DIR="$(mktemp -d)"
 trap 'rm -rf "$WORK_DIR"' EXIT
 
+disable_relocation() {
+  local plist="$1"
+  python3 - "$plist" <<'PY'
+import plistlib, sys
+path = sys.argv[1]
+with open(path, "rb") as f:
+    data = plistlib.load(f)
+for item in data:
+    if isinstance(item, dict):
+        item["BundleIsRelocatable"] = False
+with open(path, "wb") as f:
+    plistlib.dump(data, f)
+print(f"    component plist ({path}): {len(data)} component(s)")
+PY
+}
+
 DIST_DIR="$REPO_ROOT/dist"
 mkdir -p "$DIST_DIR"
 
@@ -155,7 +171,7 @@ chmod +x "$VST3_SCRIPTS/postinstall"
 
 VST3_PLIST="$WORK_DIR/vst3_components.plist"
 pkgbuild --analyze --root "$VST3_ROOT" "$VST3_PLIST"
-/usr/libexec/PlistBuddy -c "Set :0:BundleIsRelocatable false" "$VST3_PLIST"
+disable_relocation "$VST3_PLIST"
 
 pkgbuild \
   --root "$VST3_ROOT" \
@@ -186,7 +202,7 @@ chmod +x "$CLAP_SCRIPTS/postinstall"
 
 CLAP_PLIST="$WORK_DIR/clap_components.plist"
 pkgbuild --analyze --root "$CLAP_ROOT" "$CLAP_PLIST"
-/usr/libexec/PlistBuddy -c "Set :0:BundleIsRelocatable false" "$CLAP_PLIST"
+disable_relocation "$CLAP_PLIST"
 
 pkgbuild \
   --root "$CLAP_ROOT" \
