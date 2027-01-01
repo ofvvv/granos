@@ -1671,3 +1671,22 @@ fn morph_triangle_barycentric_projection_and_corners() {
     let (wc, wq, ws) = project_point_to_triangle_barycentric(50.0, 120.0, vc, vq, vs);
     assert!(wc < 1e-4 && (wq - 0.5).abs() < 1e-3 && (ws - 0.5).abs() < 1e-3);
 }
+
+#[test]
+fn smooth_morph_gain_and_independent_envelopes_and_volumes() {
+    use crate::params::{smooth_morph_gain, OfvGrainParams};
+
+    assert!(smooth_morph_gain(0.0) == 0.0);
+    assert!(smooth_morph_gain(0.005) < 0.01, "Expected gentle fade-in near 0%, got {}", smooth_morph_gain(0.005));
+    assert!((smooth_morph_gain(0.5) - std::f32::consts::FRAC_1_SQRT_2).abs() < 1e-4);
+    assert!((smooth_morph_gain(1.0) - 1.0).abs() < 1e-5);
+
+    let p = OfvGrainParams::default();
+    assert!((p.cloud_gain_db.value()).abs() < 1e-5);
+    assert!((p.quantic_gain_db.value()).abs() < 1e-5);
+    assert!((p.stretch_gain_db.value()).abs() < 1e-5);
+    assert_ne!(
+        &p.grain_env_attack as *const _,
+        &p.quantic_env_attack as *const _
+    );
+}

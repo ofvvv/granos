@@ -17,7 +17,7 @@ use crate::dsp::rack::{RackBridge, RackEngine};
 use crate::dsp::recorder::CaptureRecorder;
 use crate::dsp::stretch::{StretchEngine, StretchParamsSnapshot};
 use crate::dsp::DcBlocker;
-use crate::params::{compute_3way_morph_weights, EngineMode, OfvGrainParams};
+use crate::params::{compute_3way_morph_weights, smooth_morph_gain, EngineMode, OfvGrainParams};
 use crate::telemetry::UiTelemetry;
 use crate::ui::editor::create_aspect_locked_editor;
 use crate::ui::{draw_ui, EditorState};
@@ -67,6 +67,9 @@ pub struct OfvGrain {
     env_follow: f32,
     master_bypass_env: f32,
     rack_bypass_env: f32,
+    smooth_g_c: f32,
+    smooth_g_q: f32,
+    smooth_g_s: f32,
 }
 
 impl Default for OfvGrain {
@@ -119,6 +122,9 @@ impl Default for OfvGrain {
             env_follow: 0.0,
             master_bypass_env: 0.0,
             rack_bypass_env: 0.0,
+            smooth_g_c: 1.0,
+            smooth_g_q: 0.0,
+            smooth_g_s: 0.0,
         }
     }
 }
@@ -282,6 +288,13 @@ impl Plugin for OfvGrain {
         self.env_follow = 0.0;
         self.telemetry.clear_vis_grains();
         self.xfade_pos = 1.0;
+        let (wc, wq, ws, _, _) = compute_3way_morph_weights(
+            self.params.engine_morph.value(),
+            self.params.engine_morph_b.value(),
+        );
+        self.smooth_g_c = smooth_morph_gain(wc) * util::db_to_gain_fast(self.params.cloud_gain_db.value());
+        self.smooth_g_q = smooth_morph_gain(wq) * util::db_to_gain_fast(self.params.quantic_gain_db.value());
+        self.smooth_g_s = smooth_morph_gain(ws) * util::db_to_gain_fast(self.params.stretch_gain_db.value());
     }
 
     fn process(
@@ -358,6 +371,7 @@ impl Plugin for OfvGrain {
         let master_byp_tgt = if self.params.master_bypass.value() { 1.0_f32 } else { 0.0_f32 };
         let rack_byp_tgt = if self.params.fx_rack_bypass.value() { 1.0_f32 } else { 0.0_f32 };
         let bypass_c = 1.0 - (-1.0 / (0.005 * self.sample_rate)).exp();
+        let morph_c = 1.0 - (-1.0 / (0.015 * self.sample_rate)).exp();
         let env_att_c = 1.0 - (-1.0 / (0.003 * self.sample_rate)).exp();
         let env_rel_c = 1.0 - (-1.0 / (0.090 * self.sample_rate)).exp();
 
@@ -446,6 +460,9 @@ impl Plugin for OfvGrain {
             let base_post_mix = self.params.post_mix.smoothed.next().clamp(0.0, 1.0);
             let base_soft_clip = self.params.soft_clip.smoothed.next().clamp(0.0, 1.0);
             let base_out_db = self.params.output_db.smoothed.next();
+            let base_c_gain_db = self.params.cloud_gain_db.smoothed.next();
+            let base_q_gain_db = self.params.quantic_gain_db.smoothed.next();
+            let base_s_gain_db = self.params.stretch_gain_db.smoothed.next();
             let macros = [
                 self.params.macro_1.smoothed.next().clamp(0.0, 1.0),
                 self.params.macro_2.smoothed.next().clamp(0.0, 1.0),
@@ -464,6 +481,9 @@ impl Plugin for OfvGrain {
             let mut post_mix = base_post_mix;
             let mut soft_clip = base_soft_clip;
             let mut out_db = base_out_db;
+            let mut c_gain_db = base_c_gain_db;
+            let mut q_gain_db = base_q_gain_db;
+            let mut s_gain_db = base_s_gain_db;
             let mut cloud_p = CloudParamsSnapshot { ..cloud_base };
             let mut quantic_p = QuanticParamsSnapshot { ..quantic_base };
             let mut stretch_p = StretchParamsSnapshot { ..stretch_base };
@@ -471,6 +491,9 @@ impl Plugin for OfvGrain {
             if self.mod_len > 0 {
                 global_norms[GlobalModParam::EngineMorph.index()] = base_morph;
                 global_norms[GlobalModParam::EngineMorphB.index()] = base_morph_b;
+                global_norms[GlobalModParam::CloudGain.index()] = ((base_c_gain_db + 24.0) / 36.0).clamp(0.0, 1.0);
+                global_norms[GlobalModParam::QuanticGain.index()] = ((base_q_gain_db + 24.0) / 36.0).clamp(0.0, 1.0);
+                global_norms[GlobalModParam::StretchGain.index()] = ((base_s_gain_db + 24.0) / 36.0).clamp(0.0, 1.0);
                 global_norms[GlobalModParam::GrainMix.index()] = base_grain_mix;
                 global_norms[GlobalModParam::PostMix.index()] = base_post_mix;
                 global_norms[GlobalModParam::SoftClip.index()] = base_soft_clip;
@@ -515,6 +538,9 @@ impl Plugin for OfvGrain {
                 post_mix = (base_post_mix + mo(GlobalModParam::PostMix)).clamp(0.0, 1.0);
                 soft_clip = (base_soft_clip + mo(GlobalModParam::SoftClip)).clamp(0.0, 1.0);
                 out_db = (base_out_db + mo(GlobalModParam::OutputDb) * 36.0).clamp(-24.0, 12.0);
+                c_gain_db = (base_c_gain_db + mo(GlobalModParam::CloudGain) * 36.0).clamp(-24.0, 12.0);
+                q_gain_db = (base_q_gain_db + mo(GlobalModParam::QuanticGain) * 36.0).clamp(-24.0, 12.0);
+                s_gain_db = (base_s_gain_db + mo(GlobalModParam::StretchGain) * 36.0).clamp(-24.0, 12.0);
 
                 cloud_p.max_grains = ((cloud_base.max_grains as f32 + mo(GlobalModParam::CloudGrains) * 63.0).round() as i32).clamp(1, 64) as usize;
                 cloud_p.size_ms = (cloud_base.size_ms + mo(GlobalModParam::CloudSize) * 492.0).clamp(8.0, 500.0);
@@ -580,39 +606,51 @@ impl Plugin for OfvGrain {
             };
             self.telemetry.write_head_norm.store(active_head, Ordering::Relaxed);
 
-            // Stage 1: True 0-ms PDC parallel 3-engine equal-power mix (CLOUD | QUANTIC | STRETCH)
-            let (eng_l, eng_r) = if grain_mix <= 0.001 {
-                self.telemetry.cloud_active_grains.store(0, Ordering::Relaxed);
-                (0.0, 0.0)
+            // Stage 1: Ultra-smooth 0-ms PDC parallel 3-engine mix (sin curve + 15 ms per-engine ramp)
+            let (w_c, w_q, w_s, _, _) = compute_3way_morph_weights(morph, morph_b);
+            let (tgt_gc, tgt_gq, tgt_gs) = if grain_mix <= 0.001 {
+                (0.0, 0.0, 0.0)
             } else {
-                let (w_c, w_q, w_s, _, _) = compute_3way_morph_weights(morph, morph_b);
+                (
+                    smooth_morph_gain(w_c) * util::db_to_gain_fast(c_gain_db),
+                    smooth_morph_gain(w_q) * util::db_to_gain_fast(q_gain_db),
+                    smooth_morph_gain(w_s) * util::db_to_gain_fast(s_gain_db),
+                )
+            };
+            self.smooth_g_c += morph_c * (tgt_gc - self.smooth_g_c);
+            self.smooth_g_q += morph_c * (tgt_gq - self.smooth_g_q);
+            self.smooth_g_s += morph_c * (tgt_gs - self.smooth_g_s);
+
+            let (eng_l, eng_r) = {
                 let mut wl = 0.0_f32;
                 let mut wr = 0.0_f32;
-                if w_c > 0.002 {
-                    let gc = w_c.sqrt();
+                if self.smooth_g_c > 1e-4 {
                     let (cl, cr) = self
                         .cloud
                         .process_sample(&mut self.cloud_buffer, &cloud_p, &self.telemetry);
-                    wl += cl * gc;
-                    wr += cr * gc;
+                    wl += cl * self.smooth_g_c;
+                    wr += cr * self.smooth_g_c;
                 } else {
+                    self.smooth_g_c = 0.0;
                     self.telemetry.cloud_active_grains.store(0, Ordering::Relaxed);
                 }
-                if w_q > 0.002 {
-                    let gq = w_q.sqrt();
+                if self.smooth_g_q > 1e-4 {
                     let (ql, qr) = self
                         .quantic
                         .process_sample(&self.quantic_buffer, &quantic_p, &self.telemetry);
-                    wl += ql * gq;
-                    wr += qr * gq;
+                    wl += ql * self.smooth_g_q;
+                    wr += qr * self.smooth_g_q;
+                } else {
+                    self.smooth_g_q = 0.0;
                 }
-                if w_s > 0.002 {
-                    let gs = w_s.sqrt();
+                if self.smooth_g_s > 1e-4 {
                     let (sl, sr) = self
                         .stretch
                         .process_sample(&self.stretch_buffer, &stretch_p, &self.telemetry);
-                    wl += sl * gs;
-                    wr += sr * gs;
+                    wl += sl * self.smooth_g_s;
+                    wr += sr * self.smooth_g_s;
+                } else {
+                    self.smooth_g_s = 0.0;
                 }
                 (wl, wr)
             };

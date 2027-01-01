@@ -74,9 +74,9 @@ impl QuanticParamsSnapshot {
             reverse: p.quantic_reverse.value(),
             spread: p.quantic_spread.value(),
             tone: p.quantic_tone.value(),
-            env_attack: p.grain_env_attack.value(),
-            env_hold: p.grain_env_hold.value(),
-            env_curve: p.grain_env_curve.value(),
+            env_attack: p.quantic_env_attack.value(),
+            env_hold: p.quantic_env_hold.value(),
+            env_curve: p.quantic_env_curve.value(),
         }
     }
 }

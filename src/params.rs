@@ -19,8 +19,9 @@ pub enum EngineMode {
     Stretch,
 }
 
-#[derive(Enum, PartialEq, Eq, Clone, Copy, Debug, Serialize, Deserialize)]
+#[derive(Enum, PartialEq, Eq, Clone, Copy, Debug, Default, Serialize, Deserialize)]
 pub enum GrainEnvPreset {
+    #[default]
     #[id = "hann"]
     #[name = "Hann"]
     Hann,
@@ -624,6 +625,14 @@ pub fn compute_3way_morph_weights(engine_morph: f32, engine_morph_b: f32) -> (f3
     (s1, (s2 - s1).max(0.0), (1.0 - s2).max(0.0), s1, s2)
 }
 
+/// Smooth zero-slope equal-power morph gain curve (`sin(w * PI/2)`).
+/// Eliminates the harsh infinite-slope `sqrt(w)` jump near `0%` while preserving
+/// exact equal-power balance (`0.7071` at `50%`, `1.0` at `100%`).
+#[inline]
+pub fn smooth_morph_gain(w: f32) -> f32 {
+    (w.clamp(0.0, 1.0) * std::f32::consts::FRAC_PI_2).sin()
+}
+
 #[derive(Enum, PartialEq, Eq, Clone, Copy, Debug, Default, Serialize, Deserialize)]
 pub enum OversamplingMode {
     #[default]
@@ -812,7 +821,7 @@ pub struct OfvGrainParams {
     #[nested(id_prefix = "fx8", group = "FX 8")]
     pub fx_s7: FxSlotAutoParams,
 
-    // ===== SHARED GRAPHICAL GRAIN ENVELOPE (CLOUD & QUANTIC) =====
+    // ===== CLOUD GRAIN ENVELOPE (independent from Quantic) =====
     #[id = "grain_env_preset"]
     pub grain_env_preset: EnumParam<GrainEnvPreset>,
 
@@ -824,6 +833,29 @@ pub struct OfvGrainParams {
 
     #[id = "grain_env_curve"]
     pub grain_env_curve: FloatParam,
+
+    // ===== QUANTIC GRAIN ENVELOPE (independent from Cloud) =====
+    #[id = "quantic_env_preset"]
+    pub quantic_env_preset: EnumParam<GrainEnvPreset>,
+
+    #[id = "quantic_env_attack"]
+    pub quantic_env_attack: FloatParam,
+
+    #[id = "quantic_env_hold"]
+    pub quantic_env_hold: FloatParam,
+
+    #[id = "quantic_env_curve"]
+    pub quantic_env_curve: FloatParam,
+
+    // ===== INDEPENDENT PER-ENGINE OUTPUT VOLUMES =====
+    #[id = "cloud_gain_db"]
+    pub cloud_gain_db: FloatParam,
+
+    #[id = "quantic_gain_db"]
+    pub quantic_gain_db: FloatParam,
+
+    #[id = "stretch_gain_db"]
+    pub stretch_gain_db: FloatParam,
 
     // ===== CLOUD ENGINE (0 latency, independent playhead) =====
     #[id = "cloud_max_grains"]
@@ -1004,7 +1036,7 @@ impl Default for OfvGrainParams {
             fx_s6: FxSlotAutoParams::new(7),
             fx_s7: FxSlotAutoParams::new(8),
 
-            // Shared graphical grain envelope
+            // Cloud grain envelope (independent)
             grain_env_preset: EnumParam::new("Grain Env", GrainEnvPreset::Hann),
             grain_env_attack: FloatParam::new("Env Attack", 0.50, FloatRange::Linear { min: 0.02, max: 0.95 })
                 .with_value_to_string(pct_formatter())
@@ -1015,6 +1047,32 @@ impl Default for OfvGrainParams {
             grain_env_curve: FloatParam::new("Env Curve", 0.0, FloatRange::Linear { min: -1.0, max: 1.0 })
                 .with_value_to_string(signed_pct_formatter())
                 .with_string_to_value(signed_pct_parser()),
+
+            // Quantic grain envelope (independent)
+            quantic_env_preset: EnumParam::new("Q Grain Env", GrainEnvPreset::Hann),
+            quantic_env_attack: FloatParam::new("Q Env Attack", 0.50, FloatRange::Linear { min: 0.02, max: 0.95 })
+                .with_value_to_string(pct_formatter())
+                .with_string_to_value(pct_parser()),
+            quantic_env_hold: FloatParam::new("Q Env Hold", 0.0, FloatRange::Linear { min: 0.0, max: 0.90 })
+                .with_value_to_string(pct_formatter())
+                .with_string_to_value(pct_parser()),
+            quantic_env_curve: FloatParam::new("Q Env Curve", 0.0, FloatRange::Linear { min: -1.0, max: 1.0 })
+                .with_value_to_string(signed_pct_formatter())
+                .with_string_to_value(signed_pct_parser()),
+
+            // Independent per-engine volume trims
+            cloud_gain_db: FloatParam::new("Cloud Vol", 0.0, FloatRange::Linear { min: -24.0, max: 12.0 })
+                .with_smoother(SmoothingStyle::Linear(12.0))
+                .with_value_to_string(db_formatter())
+                .with_string_to_value(db_parser()),
+            quantic_gain_db: FloatParam::new("Quantic Vol", 0.0, FloatRange::Linear { min: -24.0, max: 12.0 })
+                .with_smoother(SmoothingStyle::Linear(12.0))
+                .with_value_to_string(db_formatter())
+                .with_string_to_value(db_parser()),
+            stretch_gain_db: FloatParam::new("Stretch Vol", 0.0, FloatRange::Linear { min: -24.0, max: 12.0 })
+                .with_smoother(SmoothingStyle::Linear(12.0))
+                .with_value_to_string(db_formatter())
+                .with_string_to_value(db_parser()),
 
             // Cloud — clean, musical Init defaults (P.Spray = 0%, Scale = Octaves)
             cloud_max_grains: IntParam::new("Grains", 16, IntRange::Linear { min: 1, max: 64 }),

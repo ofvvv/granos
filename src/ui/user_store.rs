@@ -83,6 +83,10 @@ fn default_morph_b() -> f32 {
     1.0
 }
 
+fn default_env_attack() -> f32 {
+    0.50
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct UserPrefs {
     #[serde(default = "default_ui_scale")]
@@ -290,6 +294,22 @@ pub struct FullPluginSnapshot {
     pub grain_env_attack: f32,
     pub grain_env_hold: f32,
     pub grain_env_curve: f32,
+
+    #[serde(default)]
+    pub quantic_env_preset: GrainEnvPreset,
+    #[serde(default = "default_env_attack")]
+    pub quantic_env_attack: f32,
+    #[serde(default)]
+    pub quantic_env_hold: f32,
+    #[serde(default)]
+    pub quantic_env_curve: f32,
+
+    #[serde(default)]
+    pub cloud_gain_db: f32,
+    #[serde(default)]
+    pub quantic_gain_db: f32,
+    #[serde(default)]
+    pub stretch_gain_db: f32,
 
     pub cloud_max_grains: i32,
     pub cloud_size_ms: f32,

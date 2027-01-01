@@ -42,9 +42,9 @@ use crate::ui::theme::{
 use crate::ui::waveform::WaveformVisual;
 use crate::ui::widgets::{
     ofv_aspect_resize_handles, ofv_capture_bar, ofv_enum_combo, ofv_freeze_button,
-    ofv_grain_envelope_editor, ofv_knob, ofv_knob_mod, ofv_knob_readout_mod, ofv_pill_button,
-    ofv_theme_toggle_button, ofv_undo_redo_button, set_ui_mod_ctx, set_ui_mod_hovered_source,
-    take_ui_mod_actions,
+    ofv_grain_envelope_editor, ofv_knob_mod, ofv_knob_readout_mod, ofv_macro_knob,
+    ofv_pill_button, ofv_theme_toggle_button, ofv_undo_redo_button, set_ui_mod_ctx,
+    set_ui_mod_hovered_source, take_ui_mod_actions,
     MeterVisual, MorphVisual, UiModAction, UiModContext,
 };
 use nih_plug::prelude::*;
@@ -194,6 +194,9 @@ pub fn draw_ui(
     let mut g_norms = vec![0.0_f32; GLOBAL_MOD_COUNT];
     g_norms[GlobalModParam::EngineMorph.index()] = params.engine_morph.value();
     g_norms[GlobalModParam::EngineMorphB.index()] = params.engine_morph_b.value();
+    g_norms[GlobalModParam::CloudGain.index()] = ((params.cloud_gain_db.value() + 24.0) / 36.0).clamp(0.0, 1.0);
+    g_norms[GlobalModParam::QuanticGain.index()] = ((params.quantic_gain_db.value() + 24.0) / 36.0).clamp(0.0, 1.0);
+    g_norms[GlobalModParam::StretchGain.index()] = ((params.stretch_gain_db.value() + 24.0) / 36.0).clamp(0.0, 1.0);
     g_norms[GlobalModParam::GrainMix.index()] = params.grain_mix.value();
     g_norms[GlobalModParam::PostMix.index()] = params.post_mix.value();
     g_norms[GlobalModParam::SoftClip.index()] = params.soft_clip.value();
@@ -482,8 +485,8 @@ pub fn draw_ui(
             let max_eng_w = (cw - tri_w - tri_gap).max(480.0 * s);
             let target_eng_w = match active_engine {
                 EngineMode::Cloud => (936.0 * s).min(max_eng_w),
-                EngineMode::Quantic => (846.0 * s).min(max_eng_w),
-                EngineMode::Stretch => (523.0 * s).min(max_eng_w),
+                EngineMode::Quantic => (856.0 * s).min(max_eng_w),
+                EngineMode::Stretch => (586.0 * s).min(max_eng_w),
             };
             let anim_eng_w = ctx
                 .animate_value_with_time(
@@ -1375,7 +1378,7 @@ pub fn draw_ui(
                         2 => "M3",
                         _ => "M4",
                     };
-                    ofv_knob(
+                    ofv_macro_knob(
                         ui,
                         &mut state.dither_surface,
                         params.macro_param(mi),
@@ -1383,9 +1386,10 @@ pub fn draw_ui(
                         lbl,
                         tr(
                             lang,
-                            "DAW-automatable Macro knob (drag M pill above to assign targets)",
-                            "Perilla Macro automatizable (arrastra el botón M de arriba a cualquier perilla)",
+                            "Macro knob (Alt+Click/Drag or drag M pill onto any knob)",
+                            "Perilla Macro (Alt+Clic/Arrastrar o arrastra M a cualquier perilla)",
                         ),
+                        msrc,
                         mcol,
                         &palette,
                         s,
@@ -1654,11 +1658,11 @@ fn draw_cloud_deck(
     let active_g = telemetry.cloud_active_grains.load(Ordering::Relaxed);
     let max_g = params.cloud_max_grains.value();
     let grains_txt = format!("{active_g}/{max_g}");
-    let gap = ENGINE_KNOB_GAP * s;
-    let knobs_w = 10.0 * KNOB_SLOT_W * s + 9.0 * gap;
-    let combo_w = 74.0 * s;
-    let env_w = 182.0 * s;
-    let col_gap = 12.0 * s;
+    let gap = 5.0 * s;
+    let knobs_w = 11.0 * KNOB_SLOT_W * s + 10.0 * gap;
+    let combo_w = 70.0 * s;
+    let env_w = 174.0 * s;
+    let col_gap = 10.0 * s;
     let total_w = knobs_w + col_gap + combo_w + col_gap + env_w;
     let start_x = eng_inner.center().x - total_w * 0.5;
     let cy = eng_inner.center().y;
@@ -1684,6 +1688,7 @@ fn draw_cloud_deck(
     ofv_knob_mod(&mut kui, dither_surface, &params.cloud_spread, setter, tr(lang, "Spread", "Amplitud"), tr(lang, "Stereo panning width across active grains", "Apertura estéreo de los granos activos"), ModTarget::Global(GlobalModParam::CloudSpread), accent, palette, s);
     ofv_knob_mod(&mut kui, dither_surface, &params.cloud_feedback, setter, "Fdbk", tr(lang, "Recycle Cloud output back into the live ring buffer", "Realimenta la salida al buffer circular"), ModTarget::Global(GlobalModParam::CloudFeedback), accent, palette, s);
     ofv_knob_mod(&mut kui, dither_surface, &params.cloud_tone, setter, tr(lang, "Tone", "Brillo"), tr(lang, "Tilt EQ darkening or brightening the grain cloud", "EQ tilt que oscurece o aclara la nube granular"), ModTarget::Global(GlobalModParam::CloudTone), accent, palette, s);
+    ofv_knob_mod(&mut kui, dither_surface, &params.cloud_gain_db, setter, "Vol", tr(lang, "Independent Cloud engine output volume in dB", "Volumen independiente del motor Cloud en dB"), ModTarget::Global(GlobalModParam::CloudGain), accent, palette, s);
 
     let combo_h = 74.0 * s;
     let combo_rect = Rect::from_min_size(
@@ -1696,8 +1701,8 @@ fn draw_cloud_deck(
             .layout(egui::Layout::top_down(egui::Align::LEFT)),
     );
     cui.spacing_mut().item_spacing.y = 6.0 * s;
-    ofv_enum_combo(&mut cui, "cl_sync", "Sync", tr(lang, "Lock grain duration to host BPM note division", "Sincroniza la duración del grano al BPM"), &params.cloud_sync, setter, 72.0, accent, palette, s);
-    ofv_enum_combo(&mut cui, "cl_scale", tr(lang, "Scale", "Escala"), tr(lang, "Musical scale quantizer for Pitch Spray intervals", "Escala musical para la variación de tono"), &params.cloud_scale, setter, 72.0, accent, palette, s);
+    ofv_enum_combo(&mut cui, "cl_sync", "Sync", tr(lang, "Lock grain duration to host BPM note division", "Sincroniza la duración del grano al BPM"), &params.cloud_sync, setter, 68.0, accent, palette, s);
+    ofv_enum_combo(&mut cui, "cl_scale", tr(lang, "Scale", "Escala"), tr(lang, "Musical scale quantizer for Pitch Spray intervals", "Escala musical para la variación de tono"), &params.cloud_scale, setter, 68.0, accent, palette, s);
 
     let env_h = 74.0 * s;
     let env_rect = Rect::from_min_size(
@@ -1712,6 +1717,7 @@ fn draw_cloud_deck(
     ofv_grain_envelope_editor(
         &mut eui,
         dither_surface,
+        "cl_env_cb",
         &params.grain_env_preset,
         &params.grain_env_attack,
         &params.grain_env_hold,
@@ -1735,10 +1741,10 @@ fn draw_quantic_deck(
     palette: &ThemePalette,
     s: f32,
 ) {
-    let gap = ENGINE_KNOB_GAP * s;
-    let knobs_w = 10.0 * KNOB_SLOT_W * s + 9.0 * gap;
-    let env_w = 182.0 * s;
-    let col_gap = 14.0 * s;
+    let gap = 5.0 * s;
+    let knobs_w = 11.0 * KNOB_SLOT_W * s + 10.0 * gap;
+    let env_w = 174.0 * s;
+    let col_gap = 12.0 * s;
     let total_w = knobs_w + col_gap + env_w;
     let start_x = eng_inner.center().x - total_w * 0.5;
     let cy = eng_inner.center().y;
@@ -1764,6 +1770,7 @@ fn draw_quantic_deck(
     ofv_knob_mod(&mut kui, dither_surface, &params.quantic_reverse, setter, tr(lang, "Reverse", "Reversa"), tr(lang, "Probability of reversed Quantic grains", "Probabilidad de granos invertidos"), ModTarget::Global(GlobalModParam::QuanticReverse), accent, palette, s);
     ofv_knob_mod(&mut kui, dither_surface, &params.quantic_spread, setter, tr(lang, "Spread", "Amplitud"), tr(lang, "Stereo panning dispersion", "Dispersión panorámica estéreo"), ModTarget::Global(GlobalModParam::QuanticSpread), accent, palette, s);
     ofv_knob_mod(&mut kui, dither_surface, &params.quantic_tone, setter, tr(lang, "Tone", "Brillo"), tr(lang, "Tilt EQ shaping Quantic brightness", "EQ tilt que moldea el brillo"), ModTarget::Global(GlobalModParam::QuanticTone), accent, palette, s);
+    ofv_knob_mod(&mut kui, dither_surface, &params.quantic_gain_db, setter, "Vol", tr(lang, "Independent Quantic engine output volume in dB", "Volumen independiente del motor Quantic en dB"), ModTarget::Global(GlobalModParam::QuanticGain), accent, palette, s);
 
     let env_h = 74.0 * s;
     let env_rect = Rect::from_min_size(
@@ -1778,10 +1785,11 @@ fn draw_quantic_deck(
     ofv_grain_envelope_editor(
         &mut eui,
         dither_surface,
-        &params.grain_env_preset,
-        &params.grain_env_attack,
-        &params.grain_env_hold,
-        &params.grain_env_curve,
+        "qn_env_cb",
+        &params.quantic_env_preset,
+        &params.quantic_env_attack,
+        &params.quantic_env_hold,
+        &params.quantic_env_curve,
         setter,
         accent,
         palette,
@@ -1802,7 +1810,7 @@ fn draw_stretch_deck(
     s: f32,
 ) {
     let gap = ENGINE_KNOB_GAP * s;
-    let knobs_w = 8.0 * KNOB_SLOT_W * s + 7.0 * gap;
+    let knobs_w = 9.0 * KNOB_SLOT_W * s + 8.0 * gap;
     let start_x = eng_inner.center().x - knobs_w * 0.5;
     let cy = eng_inner.center().y;
 
@@ -1818,13 +1826,14 @@ fn draw_stretch_deck(
     let lang = crate::ui::i18n::ui_lang(ui.ctx());
     kui.spacing_mut().item_spacing.x = gap;
     ofv_knob_mod(&mut kui, dither_surface, &params.stretch_factor, setter, tr(lang, "Stretch", "Estirar"), tr(lang, "Spectral time-stretch factor (MAX = infinite freeze)", "Factor de estiramiento (MÁX = congelado infinito)"), ModTarget::Global(GlobalModParam::StretchFactor), accent, palette, s);
-    ofv_knob_mod(&mut kui, dither_surface, &params.stretch_position, setter, tr(lang, "Position", "Posición"), tr(lang, "Independent scrub position across 12s buffer", "Posición independiente en el buffer de 12s"), ModTarget::Global(GlobalModParam::StretchPosition), accent, palette, s);
+    ofv_knob_mod(&mut kui, dither_surface, &params.stretch_position, setter, tr(lang, "Position", "Posición"), tr(lang, "Independent scrub position inside active buffer", "Posición independiente en el buffer activo"), ModTarget::Global(GlobalModParam::StretchPosition), accent, palette, s);
     ofv_knob_mod(&mut kui, dither_surface, &params.stretch_blur, setter, tr(lang, "Freq Blur", "Difumin."), tr(lang, "Smooth neighboring FFT bins for silky wash", "Suaviza los bins FFT vecinos para textura sedosa"), ModTarget::Global(GlobalModParam::StretchBlur), accent, palette, s);
     ofv_knob_mod(&mut kui, dither_surface, &params.stretch_shift, setter, "Pitch", tr(lang, "Spectral bin pitch shift in semitones", "Cambio de tono espectral en semitonos"), ModTarget::Global(GlobalModParam::StretchShift), accent, palette, s);
     ofv_knob_mod(&mut kui, dither_surface, &params.stretch_shimmer, setter, tr(lang, "Sub/Shim", "Sub/Bril"), tr(lang, "Blend octave-down sub (-) or octave-up shimmer (+)", "Mezcla sub-octava (-) u octava brillante (+)"), ModTarget::Global(GlobalModParam::StretchShimmer), accent, palette, s);
     ofv_knob_mod(&mut kui, dither_surface, &params.stretch_gate, setter, "Gate", tr(lang, "Spectral noise gate silencing quiet FFT bins", "Puerta espectral que silencia bins bajos"), ModTarget::Global(GlobalModParam::StretchGate), accent, palette, s);
     ofv_knob_mod(&mut kui, dither_surface, &params.stretch_tilt, setter, tr(lang, "Tilt", "Balance"), tr(lang, "Spectral brightness balance across frequency bins", "Balance de brillo en el espectro"), ModTarget::Global(GlobalModParam::StretchTilt), accent, palette, s);
     ofv_knob_mod(&mut kui, dither_surface, &params.stretch_width, setter, tr(lang, "Width", "Anchura"), tr(lang, "Stereo phase decorrelation width", "Apertura estéreo por decorrelación de fase"), ModTarget::Global(GlobalModParam::StretchWidth), accent, palette, s);
+    ofv_knob_mod(&mut kui, dither_surface, &params.stretch_gain_db, setter, "Vol", tr(lang, "Independent Stretch engine output volume in dB", "Volumen independiente del motor Stretch en dB"), ModTarget::Global(GlobalModParam::StretchGain), accent, palette, s);
 }
 
 #[cfg(test)]
@@ -1942,7 +1951,7 @@ mod tests {
 
     #[test]
     fn preset_library_has_125_full_presets_and_305_fx_presets() {
-        assert_eq!(ALL_PRESETS.len(), 125, "Expected 125 full presets, got {}", ALL_PRESETS.len());
+        assert_eq!(ALL_PRESETS.len(), 140, "Expected 140 full presets, got {}", ALL_PRESETS.len());
         for inst in PresetInstrument::ALL {
             assert!(ALL_PRESETS.iter().any(|p| p.instrument == inst));
         }
@@ -2346,8 +2355,8 @@ mod tests {
         let (r_quantic, t_quantic) = measure(EngineMode::Quantic, 2.0);
         let (r_stretch, t_stretch) = measure(EngineMode::Stretch, 4.0);
 
-        assert!(r_cloud.width() > r_quantic.width() + 80.0);
-        assert!(r_quantic.width() > r_stretch.width() + 250.0);
+        assert!(r_cloud.width() > r_quantic.width() + 70.0);
+        assert!(r_quantic.width() > r_stretch.width() + 240.0);
 
         for (re, rt) in [(r_cloud, t_cloud), (r_quantic, t_quantic), (r_stretch, t_stretch)] {
             assert!(rt.min.x > re.max.x, "Morph triangle must sit strictly right of engine panel");

@@ -173,6 +173,25 @@ fn set_env(p: &OfvGrainParams, s: &ParamSetter, preset: GrainEnvPreset) {
     set_f(s, &p.grain_env_curve, curve);
 }
 
+fn set_q_env(p: &OfvGrainParams, s: &ParamSetter, preset: GrainEnvPreset) {
+    let (atk, hold, curve) = grain_env_preset_values(preset);
+    set_e(s, &p.quantic_env_preset, preset);
+    set_f(s, &p.quantic_env_attack, atk);
+    set_f(s, &p.quantic_env_hold, hold);
+    set_f(s, &p.quantic_env_curve, curve);
+}
+
+fn set_morph3(p: &OfvGrainParams, s: &ParamSetter, wc: f32, ws: f32) {
+    set_f(s, &p.engine_morph, (1.0 - wc.clamp(0.0, 1.0)).clamp(0.0, 1.0));
+    set_f(s, &p.engine_morph_b, (1.0 - ws.clamp(0.0, 1.0)).clamp(0.0, 1.0));
+}
+
+fn set_engine_gains(p: &OfvGrainParams, s: &ParamSetter, c_db: f32, q_db: f32, s_db: f32) {
+    set_f(s, &p.cloud_gain_db, c_db.clamp(-24.0, 12.0));
+    set_f(s, &p.quantic_gain_db, q_db.clamp(-24.0, 12.0));
+    set_f(s, &p.stretch_gain_db, s_db.clamp(-24.0, 12.0));
+}
+
 fn no_fx(_b: &RackBridge) -> Vec<FxSlotConfig> {
     Vec::new()
 }
@@ -417,7 +436,7 @@ fn apply_quantic(
     spread: f32,
     tone: f32,
 ) {
-    set_env(p, s, env);
+    set_q_env(p, s, env);
     set_f(s, &p.quantic_playhead, head);
     set_f(s, &p.quantic_speed, speed);
     set_f(s, &p.quantic_size_ms, size);
@@ -1242,6 +1261,22 @@ pub const ALL_PRESETS: &[FullPreset] = &[
     FullPreset { name: "Sub Punch Disperser", engine: EngineMode::Cloud, purpose: PresetPurpose::DistortionLoFi, instrument: PresetInstrument::Bass808, description: "Low-end phase rounding + upward detail lift for thick 808s.", fx_summary: "RESONATOR > DYNAMICS", grain_mix: 0.0, post_mix: 1.0, output_db: -0.5, morph: 0.0, freeze: false, apply: |p, s| apply_cloud(p, s, GrainEnvPreset::Hann, 8, 80.0, 12.0, SyncDiv::Free, 0.08, 0.04, 0.0, PitchScale::Octaves, 0.0, 0.0, 0.20, 0.0, 0.0), build_rack: |b| vec![fx_resonator(b, 0.48, ResonatorParams { mode: ResonatorMode::DisperseOnly, disp_freq: 110.0, disp_amt: 0.64, disp_pinch: 0.48, ..Default::default() }), fx_dynamics(b, 0.54, DynamicsParams { mode: DynamicsMode::OverTop, depth: 0.72, low_gain: 3.5, mid_gain: 0.5, high_gain: 1.2, punch: 0.45, ..Default::default() })] },
     FullPreset { name: "Detuned Oct Shimmer", engine: EngineMode::Cloud, purpose: PresetPurpose::PitchShimmer, instrument: PresetInstrument::MelodicLeads, description: "+12st airy pitch voice softened by wide spectral unison.", fx_summary: "VOICE/FREQ > REVERB", grain_mix: 0.42, post_mix: 1.0, output_db: -1.0, morph: 0.15, freeze: false, apply: |p, s| apply_cloud(p, s, GrainEnvPreset::Hann, 14, 130.0, 14.0, SyncDiv::Free, 0.20, 0.16, 0.0, PitchScale::Octaves, 0.20, 0.18, 0.84, 0.26, 0.10), build_rack: |b| vec![fx_pitch_freq(b, 0.52, PitchFreqParams { mode: PitchFreqMode::Hybrid, pitch_st: 12.0, formant_st: 4.5, freq_hz: 5.5, stereo_shift: 0.90, drive: 0.16, ..Default::default() }), fx_reverb(b, 0.54, 0.92, 0.90, 0.22, 0.54)] },
     FullPreset { name: "Hyper Air Lift", engine: EngineMode::Cloud, purpose: PresetPurpose::AmbientPads, instrument: PresetInstrument::HiHats, description: "Brings out delicate cymbal shimmer with gated upward dynamics.", fx_summary: "DYNAMICS > MOD/SPACE", grain_mix: 0.22, post_mix: 1.0, output_db: -1.0, morph: 0.0, freeze: false, apply: |p, s| apply_cloud(p, s, GrainEnvPreset::Perc, 12, 42.0, 20.0, SyncDiv::Free, 0.10, 0.10, 0.0, PitchScale::Octaves, 0.0, 0.0, 0.82, 0.10, 0.28), build_rack: |b| vec![fx_dynamics(b, 0.58, DynamicsParams { mode: DynamicsMode::OverTop, depth: 0.76, time: 0.60, upward: 0.94, downward: 0.52, low_gain: -2.0, mid_gain: 0.0, high_gain: 4.5, punch: 0.18 }), fx_mod(b, 0.36, ModMode::Ensemble, 0.68, 0.44, 0.14, 1.88)] },
+    // --- 126-140: 3-WAY MORPH & INDEPENDENT DUAL-ENVELOPE HYBRIDS ---
+    FullPreset { name: "Trinity Ambient Wash", engine: EngineMode::Cloud, purpose: PresetPurpose::AmbientPads, instrument: PresetInstrument::ChordsKeys, description: "Equal 33/34/33 Cloud + Quantic + Stretch blend with independent envelopes.", fx_summary: "REVERB > MOD/SPACE", grain_mix: 0.78, post_mix: 1.0, output_db: -1.0, morph: 0.67, freeze: false, apply: |p, s| { apply_cloud(p, s, GrainEnvPreset::Swell, 24, 18.0, 210.0, SyncDiv::Free, 0.22, 0.24, 0.0, PitchScale::Fifths, 0.12, 0.18, 0.88, 0.22, 0.08); apply_quantic(p, s, GrainEnvPreset::Triangle, 0.30, 0.05, 130.0, 22.0, 0.12, 0.0, 0.02, 0.15, 0.78, 0.12); apply_stretch(p, s, true, 32.0, 0.28, 0.62, 0.0, 0.30, 0.08, 0.14, 0.96); set_morph3(p, s, 0.33, 0.33); set_engine_gains(p, s, 0.0, -1.5, -2.0); }, build_rack: |b| vec![fx_reverb(b, 0.52, 0.92, 0.88, 0.28, 0.44), fx_mod(b, 0.30, ModMode::Ensemble, 0.52, 0.40, 0.12, 1.82)] },
+    FullPreset { name: "Cloud + Stretch Halo", engine: EngineMode::Cloud, purpose: PresetPurpose::PitchShimmer, instrument: PresetInstrument::ChordsKeys, description: "50/0/50 Pluck cloud over a silky spectral shimmer bed (Quantic off).", fx_summary: "REVERB", grain_mix: 0.72, post_mix: 1.0, output_db: -1.0, morph: 0.5, freeze: false, apply: |p, s| { apply_cloud(p, s, GrainEnvPreset::Pluck, 18, 16.0, 95.0, SyncDiv::Free, 0.14, 0.16, 12.0, PitchScale::Octaves, 0.0, 0.10, 0.86, 0.20, 0.22); apply_stretch(p, s, true, 48.0, 0.32, 0.70, 0.0, 0.45, 0.10, 0.16, 0.96); set_morph3(p, s, 0.50, 0.50); set_engine_gains(p, s, -1.5, 0.0, -1.0); }, build_rack: |b| vec![fx_reverb(b, 0.48, 0.90, 0.86, 0.22, 0.48)] },
+    FullPreset { name: "Quantic + Stretch Ghost", engine: EngineMode::Quantic, purpose: PresetPurpose::SpectralFreeze, instrument: PresetInstrument::VocalsFx, description: "0/55/45 parked vocal grains fused with spectral formant wash.", fx_summary: "VOCODER > REVERB", grain_mix: 0.76, post_mix: 1.0, output_db: -1.0, morph: 1.0, freeze: false, apply: |p, s| { apply_quantic(p, s, GrainEnvPreset::Perc, 0.26, 0.0, 88.0, 24.0, 0.08, 0.0, 0.0, 0.20, 0.76, 0.18); apply_stretch(p, s, true, 64.0, 0.26, 0.78, 0.0, 0.28, 0.12, 0.10, 0.94); set_morph3(p, s, 0.0, 0.45); set_engine_gains(p, s, 0.0, 0.0, -1.5); }, build_rack: |b| vec![fx_vocoder(b, 0.34, VocoderParams { carrier: VocoderCarrier::Whisper, bands: 28.0, stereo_width: 0.94, ..Default::default() }), fx_reverb(b, 0.44, 0.88, 0.84, 0.28, 0.40)] },
+    FullPreset { name: "Dual Env Pluck Cloud", engine: EngineMode::Cloud, purpose: PresetPurpose::RhythmicGlitch, instrument: PresetInstrument::MelodicLeads, description: "Crisp Perc Cloud grains paired with soft Hann Quantic tail (60/40/0).", fx_summary: "DELAY", grain_mix: 0.56, post_mix: 1.0, output_db: -0.5, morph: 0.4, freeze: false, apply: |p, s| { apply_cloud(p, s, GrainEnvPreset::Perc, 16, 18.0, 48.0, SyncDiv::D1_16, 0.08, 0.10, 0.0, PitchScale::Octaves, 0.0, 0.0, 0.70, 0.12, 0.16); apply_quantic(p, s, GrainEnvPreset::Hann, 0.18, 0.08, 165.0, 14.0, 0.14, 12.0, 0.0, 0.25, 0.84, 0.20); set_morph3(p, s, 0.60, 0.0); set_engine_gains(p, s, 0.0, -2.5, 0.0); }, build_rack: |b| vec![fx_delay(b, 0.38, SyncDiv::D1_8, 0.48, 0.85, 0.36, 0.18, 0.42)] },
+    FullPreset { name: "Sub Stretch 808 Bed", engine: EngineMode::Cloud, purpose: PresetPurpose::DistortionLoFi, instrument: PresetInstrument::Bass808, description: "Tight Cloud sub layer fused with dark -12st Stretch room weight.", fx_summary: "DYNAMICS > FURNACE", grain_mix: 0.46, post_mix: 1.0, output_db: -0.5, morph: 0.3, freeze: false, apply: |p, s| { apply_cloud(p, s, GrainEnvPreset::Tukey, 8, 12.0, 82.0, SyncDiv::Free, 0.06, 0.04, 0.0, PitchScale::Octaves, 0.0, 0.0, 0.20, 0.0, -0.30); apply_stretch(p, s, true, 16.0, 0.20, 0.38, -12.0, -0.45, 0.14, -0.42, 0.45); set_morph3(p, s, 0.70, 0.30); set_engine_gains(p, s, 0.0, 0.0, -3.5); }, build_rack: |b| vec![fx_dynamics(b, 0.56, DynamicsParams { mode: DynamicsMode::OverTop, depth: 0.72, low_gain: 3.0, mid_gain: -0.5, high_gain: 1.0, ..Default::default() }), fx_furnace(b, 0.28, FurnaceMode::WarmTube, FurnaceBand::Lows, 0.40, 0.04, 0.0)] },
+    FullPreset { name: "Liquid Tri-Morph Keys", engine: EngineMode::Cloud, purpose: PresetPurpose::AmbientPads, instrument: PresetInstrument::ChordsKeys, description: "Lush 45/25/30 hybrid blending glassy keys into wide spectral air.", fx_summary: "MOD/SPACE > REVERB", grain_mix: 0.68, post_mix: 1.0, output_db: -1.0, morph: 0.55, freeze: false, apply: |p, s| { apply_cloud(p, s, GrainEnvPreset::Hann, 20, 14.0, 140.0, SyncDiv::Free, 0.18, 0.16, 0.0, PitchScale::Major, 0.14, 0.12, 0.80, 0.18, 0.10); apply_quantic(p, s, GrainEnvPreset::Swell, 0.24, 0.04, 180.0, 16.0, 0.10, 0.0, 0.0, 0.10, 0.84, 0.08); apply_stretch(p, s, true, 24.0, 0.30, 0.55, 0.0, 0.22, 0.08, 0.12, 0.92); set_morph3(p, s, 0.45, 0.30); set_engine_gains(p, s, 0.0, -1.0, -2.0); }, build_rack: |b| vec![fx_mod(b, 0.34, ModMode::Chorus, 0.44, 0.38, 0.10, 1.72), fx_reverb(b, 0.46, 0.88, 0.84, 0.28, 0.40)] },
+    FullPreset { name: "Cyber Grain Percussion", engine: EngineMode::Quantic, purpose: PresetPurpose::RhythmicGlitch, instrument: PresetInstrument::Percussion, description: "Staccato Perc Cloud hits + jittered Quantic metallic echoes.", fx_summary: "MORPH FILT > GRAIN DLY", grain_mix: 0.52, post_mix: 1.0, output_db: -0.5, morph: 0.5, freeze: false, apply: |p, s| { apply_cloud(p, s, GrainEnvPreset::Perc, 12, 22.0, 34.0, SyncDiv::D1_16, 0.06, 0.12, 0.0, PitchScale::Octaves, 0.0, 0.24, 0.72, 0.14, 0.22); apply_quantic(p, s, GrainEnvPreset::Pluck, 0.14, 0.20, 56.0, 26.0, 0.16, 7.0, 0.06, 0.55, 0.82, 0.18); apply_stretch(p, s, true, 8.0, 0.22, 0.42, 0.0, 0.12, 0.20, 0.26, 0.90); set_morph3(p, s, 0.35, 0.20); set_engine_gains(p, s, 0.0, -1.0, -4.0); }, build_rack: |b| vec![fx_morph(b, 0.42, MorphFilterParams { mode: MorphFilterType::CombNotch, cutoff: 1400.0, morph: 0.66, resonance: 0.74, lfo_rate: SyncDiv::D1_8, lfo_depth: 0.52, ..Default::default() }), fx_gdly(b, 0.36, SyncDiv::D1_8T, 52.0, 0.0, 0.42, 0.48, 0.32)] },
+    FullPreset { name: "Velvet Snare Tail", engine: EngineMode::Stretch, purpose: PresetPurpose::TextureGrain, instrument: PresetInstrument::Snares, description: "40/0/60 crisp snare transient bloom dissolving into wide red haze.", fx_summary: "DYNAMICS > REVERB", grain_mix: 0.44, post_mix: 1.0, output_db: -0.5, morph: 0.6, freeze: false, apply: |p, s| { apply_cloud(p, s, GrainEnvPreset::Perc, 10, 16.0, 42.0, SyncDiv::Free, 0.06, 0.08, 0.0, PitchScale::Octaves, 0.0, 0.0, 0.58, 0.08, 0.14); apply_stretch(p, s, true, 28.0, 0.18, 0.66, 0.0, 0.18, 0.16, 0.24, 0.96); set_morph3(p, s, 0.40, 0.60); set_engine_gains(p, s, 0.0, 0.0, -2.5); }, build_rack: |b| vec![fx_dynamics(b, 0.44, DynamicsParams { mode: DynamicsMode::Transient, depth: 0.70, punch: 0.62, high_gain: 1.8, ..Default::default() }), fx_reverb(b, 0.42, 0.86, 0.78, 0.32, 0.46)] },
+    FullPreset { name: "Chrome Hat Shimmer", engine: EngineMode::Cloud, purpose: PresetPurpose::TextureGrain, instrument: PresetInstrument::HiHats, description: "25/45/30 high-frequency sparkle across all 3 engines.", fx_summary: "GRAIN DLY", grain_mix: 0.48, post_mix: 1.0, output_db: -1.0, morph: 0.75, freeze: false, apply: |p, s| { apply_cloud(p, s, GrainEnvPreset::Perc, 16, 28.0, 22.0, SyncDiv::D1_32, 0.06, 0.14, 12.0, PitchScale::Octaves, 0.0, 0.20, 0.88, 0.16, 0.38); apply_quantic(p, s, GrainEnvPreset::Pluck, 0.12, 0.12, 36.0, 32.0, 0.12, 0.0, 0.04, 0.32, 0.92, 0.32); apply_stretch(p, s, true, 14.0, 0.20, 0.50, 12.0, 0.35, 0.24, 0.44, 0.98); set_morph3(p, s, 0.25, 0.30); set_engine_gains(p, s, -1.5, -1.0, -4.5); }, build_rack: |b| vec![fx_gdly(b, 0.40, SyncDiv::D1_16, 40.0, 12.0, 0.44, 0.52, 0.28)] },
+    FullPreset { name: "Eternal Drone Organ", engine: EngineMode::Stretch, purpose: PresetPurpose::SpectralFreeze, instrument: PresetInstrument::ChordsKeys, description: "20/20/60 cathedral stretch wash anchored by subtle tonal grains.", fx_summary: "RESONATOR > REVERB", grain_mix: 0.88, post_mix: 1.0, output_db: -1.5, morph: 0.8, freeze: false, apply: |p, s| { apply_cloud(p, s, GrainEnvPreset::Swell, 20, 12.0, 260.0, SyncDiv::Free, 0.28, 0.18, 0.0, PitchScale::Octaves, 0.0, 0.25, 0.82, 0.28, 0.0); apply_quantic(p, s, GrainEnvPreset::Tukey, 0.28, 0.0, 220.0, 12.0, 0.06, -12.0, 0.0, 0.0, 0.60, -0.22); apply_stretch(p, s, true, 88.0, 0.28, 0.82, 0.0, 0.50, 0.06, 0.10, 0.98); set_morph3(p, s, 0.20, 0.60); set_engine_gains(p, s, -1.5, -2.0, -1.0); }, build_rack: |b| vec![fx_resonator(b, 0.38, ResonatorParams { mode: ResonatorMode::CombChord, chord: ResonatorChord::Sus4, note: 48.0, decay: 0.84, damp: 0.40, spread: 0.90, ..Default::default() }), fx_reverb(b, 0.56, 0.96, 0.94, 0.20, 0.48)] },
+    FullPreset { name: "Glass Choir Morph", engine: EngineMode::Cloud, purpose: PresetPurpose::PitchShimmer, instrument: PresetInstrument::VocalsFx, description: "40/30/30 angelic vocal prism with Reverse Quantic micro-swells.", fx_summary: "VOICE/FREQ > REVERB", grain_mix: 0.64, post_mix: 1.0, output_db: -1.0, morph: 0.6, freeze: false, apply: |p, s| { apply_cloud(p, s, GrainEnvPreset::Hann, 18, 16.0, 150.0, SyncDiv::Free, 0.20, 0.18, 0.0, PitchScale::Fifths, 0.18, 0.10, 0.86, 0.22, 0.18); apply_quantic(p, s, GrainEnvPreset::Swell, 0.24, 0.04, 140.0, 16.0, 0.10, 12.0, 0.0, 0.85, 0.90, 0.24); apply_stretch(p, s, true, 36.0, 0.26, 0.64, 0.0, 0.44, 0.10, 0.22, 0.96); set_morph3(p, s, 0.40, 0.30); set_engine_gains(p, s, 0.0, -2.0, -2.0); }, build_rack: |b| vec![fx_pitch_freq(b, 0.40, PitchFreqParams { mode: PitchFreqMode::Transpose, pitch_st: 0.0, formant_st: 2.5, drive: 0.14, ..Default::default() }), fx_reverb(b, 0.50, 0.92, 0.90, 0.24, 0.46)] },
+    FullPreset { name: "Tape Glitch Collage", engine: EngineMode::Quantic, purpose: PresetPurpose::DistortionLoFi, instrument: PresetInstrument::Utility, description: "Warm lo-fi 30/50/20 splice blending crushed grains with soft wash.", fx_summary: "DATABEND > FURNACE", grain_mix: 0.58, post_mix: 1.0, output_db: -0.5, morph: 0.7, freeze: false, apply: |p, s| { apply_cloud(p, s, GrainEnvPreset::Tukey, 14, 16.0, 92.0, SyncDiv::Free, 0.16, 0.24, 0.0, PitchScale::Octaves, 0.0, 0.32, 0.72, 0.18, -0.18); apply_quantic(p, s, GrainEnvPreset::Perc, 0.32, -0.14, 72.0, 20.0, 0.22, 0.0, 0.04, 0.42, 0.78, -0.12); apply_stretch(p, s, true, 18.0, 0.30, 0.52, 0.0, -0.18, 0.12, -0.16, 0.80); set_morph3(p, s, 0.30, 0.20); set_engine_gains(p, s, -1.0, 0.0, -3.0); }, build_rack: |b| vec![fx_databend(b, 0.44, DatabendParams::default().paint_grid, 0.36, 0.42, 0.16, 0.22, 0.18, 0.16, 0.12, 0.0), fx_furnace(b, 0.36, FurnaceMode::AnalogTape, FurnaceBand::Full, 0.44, 0.08, 0.0)] },
+    FullPreset { name: "Cinematic Swell Trio", engine: EngineMode::Stretch, purpose: PresetPurpose::AmbientPads, instrument: PresetInstrument::MelodicLeads, description: "Expansive 25/25/50 orchestral rise with calibrated engine levels.", fx_summary: "MORPH FILT > REVERB", grain_mix: 0.82, post_mix: 1.0, output_db: -1.5, morph: 0.75, freeze: false, apply: |p, s| { apply_cloud(p, s, GrainEnvPreset::Swell, 28, 16.0, 240.0, SyncDiv::Free, 0.28, 0.24, 0.0, PitchScale::Minor, 0.14, 0.35, 0.90, 0.28, 0.06); apply_quantic(p, s, GrainEnvPreset::Swell, 0.32, 0.03, 210.0, 14.0, 0.12, 0.0, 0.0, 0.40, 0.88, 0.10); apply_stretch(p, s, true, 54.0, 0.32, 0.74, 0.0, 0.36, 0.06, 0.14, 0.98); set_morph3(p, s, 0.25, 0.50); set_engine_gains(p, s, -1.0, -1.5, -1.5); }, build_rack: |b| vec![fx_morph(b, 0.46, MorphFilterParams { mode: MorphFilterType::LpBpHp, cutoff: 1200.0, morph: 0.28, resonance: 0.45, lfo_rate: SyncDiv::D1_1, lfo_depth: 0.48, ..Default::default() }), fx_reverb(b, 0.58, 0.94, 0.92, 0.24, 0.52)] },
+    FullPreset { name: "Zero-Latency Stutter", engine: EngineMode::Quantic, purpose: PresetPurpose::RhythmicGlitch, instrument: PresetInstrument::DrumsBus, description: "Tight synced Cloud + parked Quantic chops for live drum fills (50/50/0).", fx_summary: "SHAPER", grain_mix: 0.48, post_mix: 1.0, output_db: 0.0, morph: 0.5, freeze: false, apply: |p, s| { apply_cloud(p, s, GrainEnvPreset::Perc, 12, 24.0, 40.0, SyncDiv::D1_16, 0.04, 0.06, 0.0, PitchScale::Octaves, 0.0, 0.0, 0.62, 0.08, 0.10); apply_quantic(p, s, GrainEnvPreset::Perc, 0.10, 0.0, 32.0, 30.0, 0.04, 0.0, 0.0, 0.15, 0.66, 0.12); set_morph3(p, s, 0.50, 0.0); set_engine_gains(p, s, 0.0, -1.0, 0.0); }, build_rack: |b| vec![fx_shaper_slot(b, 0.48, ShaperRate::D1_2, 2, FurnaceBand::Full)] },
+    FullPreset { name: "Prism Morph Init", engine: EngineMode::Cloud, purpose: PresetPurpose::Init, instrument: PresetInstrument::Utility, description: "Balanced 33/34/33 clean starting point for exploring the Morph Triangle.", fx_summary: "NONE", grain_mix: 0.50, post_mix: 1.0, output_db: 0.0, morph: 0.67, freeze: false, apply: |p, s| { apply_cloud(p, s, GrainEnvPreset::Hann, 16, 14.0, 110.0, SyncDiv::Free, 0.15, 0.10, 0.0, PitchScale::Octaves, 0.0, 0.0, 0.55, 0.10, 0.0); apply_quantic(p, s, GrainEnvPreset::Hann, 0.22, 0.0, 95.0, 20.0, 0.08, 0.0, 0.0, 0.0, 0.60, 0.0); apply_stretch(p, s, true, 16.0, 0.22, 0.36, 0.0, 0.10, 0.08, 0.06, 0.90); set_morph3(p, s, 0.33, 0.33); set_engine_gains(p, s, 0.0, -1.0, -2.0); }, build_rack: no_fx },
 ];
 
 pub fn apply_full_preset(
@@ -1267,6 +1302,7 @@ pub fn apply_full_preset(
     set_f(setter, &params.grain_mix, preset.grain_mix);
     set_f(setter, &params.post_mix, preset.post_mix);
     set_f(setter, &params.output_db, preset.output_db);
+    set_engine_gains(params, setter, 0.0, 0.0, 0.0);
 
     (preset.apply)(params, setter);
 
@@ -1313,6 +1349,15 @@ pub fn capture_full_snapshot(
         grain_env_attack: params.grain_env_attack.value(),
         grain_env_hold: params.grain_env_hold.value(),
         grain_env_curve: params.grain_env_curve.value(),
+
+        quantic_env_preset: params.quantic_env_preset.value(),
+        quantic_env_attack: params.quantic_env_attack.value(),
+        quantic_env_hold: params.quantic_env_hold.value(),
+        quantic_env_curve: params.quantic_env_curve.value(),
+
+        cloud_gain_db: params.cloud_gain_db.value(),
+        quantic_gain_db: params.quantic_gain_db.value(),
+        stretch_gain_db: params.stretch_gain_db.value(),
 
         cloud_max_grains: params.cloud_max_grains.value(),
         cloud_size_ms: params.cloud_size_ms.value(),
@@ -1386,6 +1431,15 @@ pub fn apply_full_snapshot(
     set_f(setter, &params.grain_env_attack, snap.grain_env_attack);
     set_f(setter, &params.grain_env_hold, snap.grain_env_hold);
     set_f(setter, &params.grain_env_curve, snap.grain_env_curve);
+
+    set_e(setter, &params.quantic_env_preset, snap.quantic_env_preset);
+    set_f(setter, &params.quantic_env_attack, snap.quantic_env_attack);
+    set_f(setter, &params.quantic_env_hold, snap.quantic_env_hold);
+    set_f(setter, &params.quantic_env_curve, snap.quantic_env_curve);
+
+    set_f(setter, &params.cloud_gain_db, snap.cloud_gain_db);
+    set_f(setter, &params.quantic_gain_db, snap.quantic_gain_db);
+    set_f(setter, &params.stretch_gain_db, snap.stretch_gain_db);
 
     set_i(setter, &params.cloud_max_grains, snap.cloud_max_grains);
     set_f(setter, &params.cloud_size_ms, snap.cloud_size_ms);

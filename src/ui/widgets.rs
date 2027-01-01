@@ -307,41 +307,308 @@ pub fn ofv_undo_redo_button(
     let p = ui.painter();
     dither_surface.paint_pill_surface(ui.ctx(), p, dr, base_fill, cell);
 
-    // Crisp vector U-hook curved arrow
+    // Clean continuous curved-U arrow shaft (no disconnected line or arrowhead overlap)
     let c = dr.center();
     let dir = if is_redo { 1.0_f32 } else { -1.0_f32 };
-    let r = 4.6 * scale;
-    let ac = egui::pos2(c.x - dir * 0.6 * scale, c.y + 1.0 * scale);
     let stroke = Stroke::new(1.55 * scale, fg);
-    let pts: Vec<egui::Pos2> = (0..=10)
-        .map(|i| {
-            let t = i as f32 / 10.0;
-            // Arc from top side down around bottom opposite side
-            let ang = if is_redo {
-                -0.55 * PI + t * 1.15 * PI
-            } else {
-                -0.45 * PI - t * 1.15 * PI
-            };
-            egui::pos2(ac.x + ang.cos() * r, ac.y + ang.sin() * r)
-        })
-        .collect();
-    // Tail line to tip
-    let tip = egui::pos2(c.x + dir * 5.2 * scale, c.y - 3.2 * scale);
-    let tail_start = egui::pos2(c.x - dir * 4.4 * scale, c.y - 3.2 * scale);
-    p.line_segment([tail_start, egui::pos2(tip.x - dir * 2.2 * scale, tip.y)], stroke);
+    // Curve on the opposite side of `dir`, arm extending toward `dir` into arrowhead base
+    let arc_cx = c.x - dir * 1.4 * scale;
+    let arc_cy = c.y + 0.6 * scale;
+    let r = 3.3 * scale;
+    let mut pts = Vec::with_capacity(14);
+    pts.push(egui::pos2(c.x + dir * 1.6 * scale, arc_cy + r));
+    for i in 0..=10 {
+        let t = i as f32 / 10.0;
+        let ang = std::f32::consts::FRAC_PI_2 - t * std::f32::consts::PI;
+        pts.push(egui::pos2(
+            arc_cx - dir * ang.cos() * r,
+            arc_cy + ang.sin() * r,
+        ));
+    }
+    let head_base_x = c.x + dir * 2.1 * scale;
+    let head_y = arc_cy - r;
+    pts.push(egui::pos2(head_base_x, head_y));
     p.add(egui::Shape::line(pts, stroke));
-    // Crisp triangular arrowhead pointing `dir`
-    let ah = 3.2 * scale;
+
+    let tip = egui::pos2(c.x + dir * 5.6 * scale, head_y);
+    let ah = 2.8 * scale;
     p.add(egui::Shape::convex_polygon(
         vec![
             tip,
-            egui::pos2(tip.x - dir * ah * 1.25, tip.y - ah * 0.9),
-            egui::pos2(tip.x - dir * ah * 1.25, tip.y + ah * 0.9),
+            egui::pos2(head_base_x, head_y - ah),
+            egui::pos2(head_base_x, head_y + ah),
         ],
         fg,
         Stroke::NONE,
     ));
     resp
+}
+
+const KNOB_CLIPBOARD_KEY: &str = "ofv_knob_clipboard";
+
+fn knob_clipboard_set(ctx: &egui::Context, norm: f32, preview: String) {
+    ctx.data_mut(|d| {
+        d.insert_temp(
+            egui::Id::new(KNOB_CLIPBOARD_KEY),
+            (norm.clamp(0.0, 1.0), preview),
+        );
+    });
+}
+
+fn knob_clipboard_get(ctx: &egui::Context) -> Option<(f32, String)> {
+    ctx.data(|d| d.get_temp::<(f32, String)>(egui::Id::new(KNOB_CLIPBOARD_KEY)))
+}
+
+fn ctx_chip(
+    ui: &mut egui::Ui,
+    id: egui::Id,
+    text: &str,
+    accent: [f32; 3],
+    enabled: bool,
+    palette: &ThemePalette,
+    scale: f32,
+) -> egui::Response {
+    let font = font_micro(scale * 0.82);
+    let gw = ui
+        .painter()
+        .layout_no_wrap(text.to_string(), font.clone(), palette.text_primary)
+        .size()
+        .x;
+    let (rect, resp) = ui.allocate_exact_size(
+        egui::vec2((gw + 10.0 * scale).max(30.0 * scale), 18.0 * scale),
+        if enabled { Sense::click() } else { Sense::hover() },
+    );
+    if resp.hovered() && enabled {
+        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+    }
+    let h = ui.ctx().animate_bool_with_time(
+        id.with("h"),
+        resp.hovered() && enabled,
+        anim_time(ui.ctx(), 0.10),
+    );
+    let fill = lerp_color(palette.well_fill, accent_color(accent, 230), h);
+    let fg = if !enabled {
+        Color32::from_rgba_unmultiplied(palette.text_muted.r(), palette.text_muted.g(), palette.text_muted.b(), 110)
+    } else if h > 0.45 {
+        Color32::WHITE
+    } else {
+        palette.text_primary
+    };
+    ui.painter().rect_filled(rect, 2.0 * scale, fill);
+    ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, text, font, fg);
+    resp
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_bipolar_mod_bar(
+    ui: &mut egui::Ui,
+    _id: egui::Id,
+    depth: &mut f32,
+    src_rgb: [f32; 3],
+    palette: &ThemePalette,
+    width: f32,
+    scale: f32,
+) -> bool {
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(width, 14.0 * scale), Sense::click_and_drag());
+    let mut changed = false;
+    if resp.dragged() || resp.clicked() {
+        if let Some(pos) = resp.interact_pointer_pos() {
+            let n = ((pos.x - rect.min.x) / rect.width().max(1.0)).clamp(0.0, 1.0);
+            *depth = (n * 2.0 - 1.0).clamp(-1.0, 1.0);
+            changed = true;
+        }
+    }
+    if resp.double_clicked() {
+        *depth = 0.0;
+        changed = true;
+    }
+    let p = ui.painter();
+    p.rect_filled(rect, 2.0 * scale, palette.well_fill);
+    let mid_x = rect.center().x;
+    let vx = rect.min.x + (depth.clamp(-1.0, 1.0) * 0.5 + 0.5) * rect.width();
+    let x0 = mid_x.min(vx);
+    let x1 = mid_x.max(vx);
+    if x1 - x0 > 0.5 {
+        p.rect_filled(
+            Rect::from_min_max(egui::pos2(x0, rect.min.y + 1.5 * scale), egui::pos2(x1, rect.max.y - 1.5 * scale)),
+            1.0 * scale,
+            accent_color(src_rgb, 235),
+        );
+    }
+    p.rect_filled(
+        Rect::from_center_size(egui::pos2(mid_x, rect.center().y), egui::vec2(scale.max(1.0), rect.height())),
+        0.0,
+        palette.border_strong,
+    );
+    p.rect_filled(
+        Rect::from_center_size(egui::pos2(vx, rect.center().y), egui::vec2(2.6 * scale, rect.height() - 1.0 * scale)),
+        0.5 * scale,
+        palette.text_primary,
+    );
+    changed
+}
+
+enum KnobCtxAction {
+    None,
+    Reset,
+    Paste(f32),
+    TypeValue,
+    Randomize(f32),
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_knob_context_menu(
+    response: &egui::Response,
+    menu_id: egui::Id,
+    label: &str,
+    readout: &str,
+    cur_norm: f32,
+    mod_target: Option<ModTarget>,
+    assigned: &[ModRoute],
+    accent: [f32; 3],
+    palette: &ThemePalette,
+    scale: f32,
+) -> KnobCtxAction {
+    let mut action = KnobCtxAction::None;
+    let clip = knob_clipboard_get(&response.ctx);
+    response.context_menu(|ui| {
+        ui.set_min_width(214.0 * scale);
+        ui.spacing_mut().item_spacing = egui::vec2(4.0 * scale, 5.0 * scale);
+
+        // Styled Bayer header strip matching granos aesthetic
+        let hdr_w = 214.0 * scale;
+        let (hrect, _) = ui.allocate_exact_size(egui::vec2(hdr_w, 22.0 * scale), Sense::hover());
+        let hp = ui.painter_at(hrect);
+        hp.rect_filled(hrect, 2.0 * scale, palette.well_fill);
+        paint_square_h_dither_fade(
+            &hp,
+            Rect::from_min_size(hrect.min, egui::vec2(hdr_w * 0.52, hrect.height())),
+            accent_color(accent, if palette.is_dark { 58 } else { 42 }),
+            scale,
+        );
+        hp.rect_filled(
+            Rect::from_min_size(hrect.min, egui::vec2(3.0 * scale, hrect.height())),
+            0.0,
+            accent_color(accent, 255),
+        );
+        hp.text(
+            egui::pos2(hrect.min.x + 9.0 * scale, hrect.center().y),
+            egui::Align2::LEFT_CENTER,
+            label.to_uppercase(),
+            font_control(scale),
+            palette.text_primary,
+        );
+        hp.text(
+            egui::pos2(hrect.max.x - 7.0 * scale, hrect.center().y),
+            egui::Align2::RIGHT_CENTER,
+            readout,
+            font_knob_value(scale),
+            accent_color(accent, 255),
+        );
+
+        // Compact action chips: COPY / PASTE / RESET / TYPE / RND
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 3.5 * scale;
+            if ctx_chip(ui, menu_id.with("cp"), tr_ctx(ui.ctx(), "COPY", "COPIAR"), accent, true, palette, scale).clicked() {
+                knob_clipboard_set(ui.ctx(), cur_norm, readout.to_string());
+                ui.close_menu();
+            }
+            let paste_lbl = tr_ctx(ui.ctx(), "PASTE", "PEGAR");
+            let pb = ctx_chip(ui, menu_id.with("ps"), paste_lbl, accent, clip.is_some(), palette, scale);
+            if let Some((_, ref prev)) = clip {
+                if pb.hovered() {
+                    set_hover_hint(ui.ctx(), paste_lbl, prev);
+                }
+            }
+            if pb.clicked() {
+                if let Some((cn, _)) = clip {
+                    action = KnobCtxAction::Paste(cn);
+                    ui.close_menu();
+                }
+            }
+            if ctx_chip(ui, menu_id.with("rs"), tr_ctx(ui.ctx(), "RESET", "REINIC."), accent, true, palette, scale).clicked() {
+                action = KnobCtxAction::Reset;
+                ui.close_menu();
+            }
+            if ctx_chip(ui, menu_id.with("ty"), tr_ctx(ui.ctx(), "TYPE", "VALOR"), accent, true, palette, scale).clicked() {
+                action = KnobCtxAction::TypeValue;
+                ui.close_menu();
+            }
+            if ctx_chip(ui, menu_id.with("rn"), tr_ctx(ui.ctx(), "RND", "AZAR"), accent, true, palette, scale).clicked() {
+                let seed = (ui.input(|i| i.time) * 10000.0) as u64 ^ menu_id.value();
+                let mix = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                let u = ((mix >> 32) as u32) as f32 / u32::MAX as f32;
+                action = KnobCtxAction::Randomize(0.08 + u * 0.84);
+                ui.close_menu();
+            }
+        });
+
+        if let Some(target) = mod_target {
+            let sep_r = ui.allocate_exact_size(egui::vec2(hdr_w, 4.0 * scale), Sense::hover()).0;
+            ui.painter().line_segment(
+                [egui::pos2(sep_r.min.x, sep_r.center().y), egui::pos2(sep_r.max.x, sep_r.center().y)],
+                Stroke::new(scale.max(0.8), palette.border),
+            );
+            ui.label(
+                egui::RichText::new(tr_ctx(ui.ctx(), "MODULATION", "MODULACIÓN"))
+                    .font(font_micro(scale * 0.82))
+                    .color(palette.text_muted),
+            );
+
+            if !assigned.is_empty() {
+                for r in assigned {
+                    let mut d = r.depth;
+                    let srgb = r.source.accent_rgb();
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 5.0 * scale;
+                        let (trect, _) = ui.allocate_exact_size(egui::vec2(26.0 * scale, 14.0 * scale), Sense::hover());
+                        ui.painter().rect_filled(trect, 2.0 * scale, accent_color(srgb, 230));
+                        ui.painter().text(trect.center(), egui::Align2::CENTER_CENTER, r.source.short_tag(), font_micro(scale * 0.74), Color32::WHITE);
+                        if draw_bipolar_mod_bar(ui, menu_id.with(("mb", r.source.short_tag())), &mut d, srgb, palette, 114.0 * scale, scale) {
+                            push_ui_mod_action(ui.ctx(), UiModAction::SetDepth(r.source, target, d));
+                        }
+                        let (vrect, _) = ui.allocate_exact_size(egui::vec2(38.0 * scale, 14.0 * scale), Sense::hover());
+                        ui.painter().text(vrect.center(), egui::Align2::CENTER_CENTER, format!("{:+.0}%", d * 100.0), font_micro(scale * 0.78), palette.text_secondary);
+                        if ctx_chip(ui, menu_id.with(("rm", r.source.short_tag())), "x", [228.0, 86.0, 98.0], true, palette, scale * 0.88).clicked() {
+                            push_ui_mod_action(ui.ctx(), UiModAction::RemoveRoute(r.source, target));
+                        }
+                    });
+                }
+                if ctx_chip(ui, menu_id.with("clr"), tr_ctx(ui.ctx(), "CLEAR MODS", "QUITAR MODS"), [228.0, 86.0, 98.0], true, palette, scale).clicked() {
+                    push_ui_mod_action(ui.ctx(), UiModAction::ClearTarget(target));
+                    ui.close_menu();
+                }
+            }
+
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 3.5 * scale;
+                for src in [
+                    ModSource::Macro(0),
+                    ModSource::Macro(1),
+                    ModSource::Macro(2),
+                    ModSource::Macro(3),
+                    ModSource::EnvFollow,
+                ] {
+                    let srgb = src.accent_rgb();
+                    if ctx_chip(ui, menu_id.with(("as", src.short_tag())), &src.short_tag(), srgb, true, palette, scale).clicked() {
+                        push_ui_mod_action(ui.ctx(), UiModAction::AddRoute(src, target, 0.35));
+                        ui.close_menu();
+                    }
+                }
+            });
+        }
+
+        ui.label(
+            egui::RichText::new(tr_ctx(
+                ui.ctx(),
+                "Dbl-click: type · Ctrl+Click: reset · Alt+Click/Drag: mod",
+                "Doble clic: escribir · Ctrl+Clic: reset · Alt+Clic/Arr.: mod",
+            ))
+            .font(font_micro(scale * 0.74))
+            .color(palette.text_muted),
+        );
+    });
+    action
 }
 
 const MOD_CTX_KEY: &str = "ofv_ui_mod_ctx";
@@ -423,7 +690,7 @@ fn handle_knob_modulation_overlay(
     target: ModTarget,
     label: &str,
     hint: &str,
-    palette: &ThemePalette,
+    _palette: &ThemePalette,
     scale: f32,
 ) {
     let mctx = get_ui_mod_ctx(ui.ctx());
@@ -432,9 +699,11 @@ fn handle_knob_modulation_overlay(
         g_arr[i] = v;
     }
 
-    // Check Alt+Drag from THIS knob to initiate universal knob-to-knob modulation
+    // Check Alt+Drag or Alt+Click from THIS knob to initiate universal knob-to-knob modulation
     if response.drag_started() && ui.input(|i| i.modifiers.alt) {
         push_ui_mod_action(ui.ctx(), UiModAction::SetDragging(Some(ModSource::Param(target))));
+    } else if response.clicked() && ui.input(|i| i.modifiers.alt) {
+        push_ui_mod_action(ui.ctx(), UiModAction::ToggleLearn(ModSource::Param(target)));
     }
 
     let assign_src = mctx.dragging_source.or(mctx.learn_source);
@@ -562,94 +831,6 @@ fn handle_knob_modulation_overlay(
             set_hover_hint(ui.ctx(), label, &msg);
         }
     }
-
-    // Right-click context menu: adjust depth, remove, or quick-assign M1..M4 / ENV
-    response.context_menu(|ui| {
-        ui.set_min_width(172.0 * scale);
-        ui.label(
-            egui::RichText::new(format!(
-                "{} · {}",
-                label.to_uppercase(),
-                tr_ctx(ui.ctx(), "MODULATION", "MODULACIÓN")
-            ))
-            .font(font_micro(scale))
-            .color(palette.text_secondary),
-        );
-        ui.separator();
-
-        if !assigned.is_empty() {
-            for r in &assigned {
-                let mut d = r.depth;
-                ui.horizontal(|ui| {
-                    ui.label(
-                        egui::RichText::new(r.source.short_tag())
-                            .font(font_micro(scale))
-                            .color(accent_color(r.source.accent_rgb(), 255)),
-                    );
-                    if ui
-                        .add(
-                            egui::Slider::new(&mut d, -1.0..=1.0)
-                                .custom_formatter(|v, _| format!("{:+.0}%", v * 100.0)),
-                        )
-                        .changed()
-                    {
-                        push_ui_mod_action(ui.ctx(), UiModAction::SetDepth(r.source, target, d));
-                    }
-                    if ui.small_button("x").clicked() {
-                        push_ui_mod_action(ui.ctx(), UiModAction::RemoveRoute(r.source, target));
-                    }
-                });
-            }
-            if ui
-                .button(tr_ctx(ui.ctx(), "Clear all mods", "Quitar modulaciones"))
-                .clicked()
-            {
-                push_ui_mod_action(ui.ctx(), UiModAction::ClearTarget(target));
-                ui.close_menu();
-            }
-            ui.separator();
-        }
-
-        ui.label(
-            egui::RichText::new(tr_ctx(
-                ui.ctx(),
-                "Assign source (+35%):",
-                "Asignar fuente (+35%):",
-            ))
-            .font(font_micro(scale * 0.90))
-            .color(palette.text_muted),
-        );
-        ui.horizontal_wrapped(|ui| {
-            for src in [
-                ModSource::Macro(0),
-                ModSource::Macro(1),
-                ModSource::Macro(2),
-                ModSource::Macro(3),
-                ModSource::EnvFollow,
-            ] {
-                if ui
-                    .button(
-                        egui::RichText::new(src.short_tag())
-                            .font(font_micro(scale))
-                            .color(accent_color(src.accent_rgb(), 255)),
-                    )
-                    .clicked()
-                {
-                    push_ui_mod_action(ui.ctx(), UiModAction::AddRoute(src, target, 0.35));
-                    ui.close_menu();
-                }
-            }
-        });
-        ui.label(
-            egui::RichText::new(tr_ctx(
-                ui.ctx(),
-                "Dbl-click: type · Ctrl+Click: reset · Alt+Drag: mod",
-                "Doble clic: escribir · Ctrl+Clic: reset · Alt+Arr.: mod",
-            ))
-            .font(font_micro(scale * 0.80))
-            .color(palette.text_muted),
-        );
-    });
 }
 
 /// Uniform rotary arc knob visual: solid clean dial at rest + real-time
@@ -830,6 +1011,37 @@ pub fn ofv_knob_readout<P: Param>(
     );
 }
 
+/// Macro knob supporting normal drag/type/reset PLUS `Alt+Click` (learn) & `Alt+Drag` (cable).
+#[allow(clippy::too_many_arguments)]
+pub fn ofv_macro_knob<P: Param>(
+    ui: &mut egui::Ui,
+    dither_surface: &mut DitherSurfacePainter,
+    param: &P,
+    setter: &ParamSetter,
+    label: &str,
+    hint: &str,
+    macro_source: ModSource,
+    accent: [f32; 3],
+    palette: &ThemePalette,
+    scale: f32,
+) {
+    let readout = param.to_string();
+    ofv_knob_readout_mod_inner(
+        ui,
+        dither_surface,
+        param,
+        setter,
+        label,
+        &readout,
+        hint,
+        None,
+        Some(macro_source),
+        accent,
+        palette,
+        scale,
+    );
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn ofv_knob_readout_mod<P: Param>(
     ui: &mut egui::Ui,
@@ -840,6 +1052,37 @@ pub fn ofv_knob_readout_mod<P: Param>(
     readout: &str,
     hint: &str,
     mod_target: Option<ModTarget>,
+    accent: [f32; 3],
+    palette: &ThemePalette,
+    scale: f32,
+) {
+    ofv_knob_readout_mod_inner(
+        ui,
+        _dither_surface,
+        param,
+        setter,
+        label,
+        readout,
+        hint,
+        mod_target,
+        None,
+        accent,
+        palette,
+        scale,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn ofv_knob_readout_mod_inner<P: Param>(
+    ui: &mut egui::Ui,
+    _dither_surface: &mut DitherSurfacePainter,
+    param: &P,
+    setter: &ParamSetter,
+    label: &str,
+    readout: &str,
+    hint: &str,
+    mod_target: Option<ModTarget>,
+    source_only: Option<ModSource>,
     accent: [f32; 3],
     palette: &ThemePalette,
     scale: f32,
@@ -938,28 +1181,51 @@ pub fn ofv_knob_readout_mod<P: Param>(
     if (hovered || dragging) && !hint.is_empty() {
         set_hover_hint(ui.ctx(), label, hint);
     }
-    // Right-click Reset to Default works on every knob even without a mod_target
-    if mod_target.is_none() {
-        response.context_menu(|ui| {
-            if ui
-                .button(tr_ctx(ui.ctx(), "Reset to default", "Restablecer valor"))
-                .clicked()
-            {
-                setter.begin_set_parameter(param);
-                setter.set_parameter_normalized(param, default_norm);
-                setter.end_set_parameter(param);
-                ui.close_menu();
-            }
-            ui.label(
-                egui::RichText::new(tr_ctx(
-                    ui.ctx(),
-                    "Double-click to type · Ctrl+Click resets",
-                    "Doble clic: escribir · Ctrl+Clic: reiniciar",
-                ))
-                .font(font_micro(scale * 0.84))
-                .color(palette.text_muted),
-            );
-        });
+
+    // Macro knobs support Alt+Drag (cable) and Alt+Click (learn mode) directly!
+    if let Some(msrc) = source_only {
+        if response.drag_started() && alt_down {
+            push_ui_mod_action(ui.ctx(), UiModAction::SetDragging(Some(msrc)));
+        } else if response.clicked() && alt_down {
+            push_ui_mod_action(ui.ctx(), UiModAction::ToggleLearn(msrc));
+        }
+    }
+
+    let assigned_for_menu: Vec<ModRoute> = mod_target
+        .map(|t| {
+            get_ui_mod_ctx(ui.ctx())
+                .routes
+                .into_iter()
+                .filter(|r| r.target == t)
+                .collect()
+        })
+        .unwrap_or_default();
+    match draw_knob_context_menu(
+        &response,
+        response.id,
+        label,
+        readout,
+        norm,
+        mod_target,
+        &assigned_for_menu,
+        accent,
+        palette,
+        scale,
+    ) {
+        KnobCtxAction::Reset => {
+            setter.begin_set_parameter(param);
+            setter.set_parameter_normalized(param, default_norm);
+            setter.end_set_parameter(param);
+        }
+        KnobCtxAction::Paste(nn) | KnobCtxAction::Randomize(nn) => {
+            setter.begin_set_parameter(param);
+            setter.set_parameter_normalized(param, nn.clamp(0.0, 1.0));
+            setter.end_set_parameter(param);
+        }
+        KnobCtxAction::TypeValue => {
+            open_knob_editor(ui.ctx(), response.id, readout.trim().to_string());
+        }
+        KnobCtxAction::None => {}
     }
 
     let (center, radius) = paint_animated_knob_visual(
@@ -1119,17 +1385,41 @@ pub fn ofv_float_knob_mod(
         set_hover_hint(ui.ctx(), label, hint);
     }
 
-    if mod_target.is_none() {
-        response.context_menu(|ui| {
-            if ui
-                .button(tr_ctx(ui.ctx(), "Reset to default", "Restablecer valor"))
-                .clicked()
-            {
-                *value = default.clamp(min, max);
-                changed = true;
-                ui.close_menu();
-            }
-        });
+    let cur_norm_f = ((*value - min) / span).clamp(0.0, 1.0);
+    let cur_readout_f = fmt(*value);
+    let assigned_for_menu: Vec<ModRoute> = mod_target
+        .map(|t| {
+            get_ui_mod_ctx(ui.ctx())
+                .routes
+                .into_iter()
+                .filter(|r| r.target == t)
+                .collect()
+        })
+        .unwrap_or_default();
+    match draw_knob_context_menu(
+        &response,
+        id,
+        label,
+        &cur_readout_f,
+        cur_norm_f,
+        mod_target,
+        &assigned_for_menu,
+        accent,
+        palette,
+        scale,
+    ) {
+        KnobCtxAction::Reset => {
+            *value = default.clamp(min, max);
+            changed = true;
+        }
+        KnobCtxAction::Paste(nn) | KnobCtxAction::Randomize(nn) => {
+            *value = (min + nn.clamp(0.0, 1.0) * span).clamp(min, max);
+            changed = true;
+        }
+        KnobCtxAction::TypeValue => {
+            open_knob_editor(ui.ctx(), id, cur_readout_f.trim().to_string());
+        }
+        KnobCtxAction::None => {}
     }
 
     let final_val = *value;
@@ -2069,6 +2359,7 @@ fn paint_bayer_curve_fill(
 pub fn ofv_grain_envelope_editor(
     ui: &mut egui::Ui,
     _dither_surface: &mut DitherSurfacePainter,
+    id_salt: &str,
     preset_param: &EnumParam<GrainEnvPreset>,
     attack_param: &FloatParam,
     hold_param: &FloatParam,
@@ -2092,7 +2383,7 @@ pub fn ofv_grain_envelope_editor(
             let cur_idx = cur_preset.to_index();
             let variants = GrainEnvPreset::variants();
             let cur_name = variants.get(cur_idx).copied().unwrap_or("Hann");
-            egui::ComboBox::from_id_salt("grain_env_preset_cb")
+            egui::ComboBox::from_id_salt(id_salt)
                 .selected_text(
                     egui::RichText::new(cur_name)
                         .font(font_control(scale))

@@ -435,7 +435,7 @@ impl StretchEngine {
         if self.out_cursor >= STRETCH_HOP_SIZE {
             self.out_cursor = 0;
         }
-        // Subtle makeup gain for random-phase RMS crest factor
-        (ol * 1.45, or * 1.45)
+        // Calibrated makeup gain so Stretch matches Cloud/Quantic RMS loudness at 0.0 dB
+        (ol * 0.78, or * 0.78)
     }
 }
