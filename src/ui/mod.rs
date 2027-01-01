@@ -2,6 +2,7 @@ pub mod dither_bg;
 pub mod drag_drop;
 pub mod editor;
 pub mod fx_visuals;
+pub mod history;
 pub mod i18n;
 pub mod preset_browser;
 pub mod rack_ui;
@@ -12,28 +13,37 @@ pub mod user_store;
 pub mod waveform;
 pub mod widgets;
 
-use crate::dsp::rack::RackBridge;
+use crate::dsp::mod_matrix::{
+    GlobalModParam, ModMatrixBridge, ModSource, ModTarget, GLOBAL_MOD_COUNT,
+};
+use crate::dsp::rack::{fx_param_get_norm, RackBridge};
 use crate::dsp::recorder::{CaptureRecorder, CaptureState};
-use crate::params::{EngineMode, OfvGrainParams};
-use crate::presets::{apply_full_preset, ALL_PRESETS};
+use crate::params::{EngineMode, OfvGrainParams, OversamplingMode};
+use crate::presets::{
+    apply_full_preset, apply_full_snapshot, capture_full_snapshot, ALL_PRESETS,
+};
 use crate::telemetry::UiTelemetry;
 use crate::ui::dither_bg::{DitherBackground, FxHaloSpec};
 use crate::ui::editor::{AspectWindowState, BASE_HEIGHT, BASE_WIDTH};
+use crate::ui::history::UndoHistory;
 use crate::ui::i18n::{anim_time, set_reduce_motion, set_ui_lang, tr, UiLang};
 use crate::ui::preset_browser::{draw_preset_browser_overlay, PresetBrowserState};
 use crate::ui::rack_ui::draw_fx_card_rack;
 use crate::ui::settings_modal::draw_settings_modal;
-use crate::ui::surface::{paint_square_h_dither_fade, DitherSurfacePainter};
+use crate::ui::surface::{
+    paint_square_h_dither_fade, paint_square_radial_dither, DitherSurfacePainter,
+};
 use crate::ui::theme::{
     accent_color, accent_for_theme, clear_hover_hint, configure_visuals, font_brand, font_control,
-    font_micro, font_section, get_hover_hint, set_hover_hint, ThemePalette, UiTab,
+    font_micro, font_section, get_hover_hint, lerp_color, set_hover_hint, ThemePalette, UiTab,
     ENGINE_KNOB_GAP, KNOB_SLOT_H, KNOB_SLOT_W, OUTER_MARGIN,
 };
 use crate::ui::waveform::WaveformVisual;
 use crate::ui::widgets::{
     ofv_aspect_resize_handles, ofv_capture_bar, ofv_enum_combo, ofv_freeze_button,
-    ofv_grain_envelope_editor, ofv_knob, ofv_knob_readout, ofv_pill_button,
-    ofv_theme_toggle_button, MeterVisual, MorphVisual,
+    ofv_grain_envelope_editor, ofv_knob, ofv_knob_mod, ofv_knob_readout_mod, ofv_pill_button,
+    ofv_theme_toggle_button, set_ui_mod_ctx, set_ui_mod_hovered_source, take_ui_mod_actions,
+    MeterVisual, MorphVisual, UiModAction, UiModContext,
 };
 use nih_plug::prelude::*;
 use nih_plug_egui::egui::{self, Color32, Frame, Rect, Sense};
@@ -74,6 +84,10 @@ pub struct EditorState {
     pub last_panel_rects: Vec<Rect>,
     pub fx_halos: Vec<FxHaloSpec>,
     pub last_pulse_seqs: std::collections::HashMap<u64, u32>,
+    pub undo_history: UndoHistory,
+    pub mod_drag_source: Option<ModSource>,
+    pub mod_learn_source: Option<ModSource>,
+    pub mod_hovered_source: Option<ModSource>,
 }
 
 impl Default for EditorState {
@@ -108,9 +122,13 @@ impl Default for EditorState {
             cached_wav_path: None,
             cached_capture_gen: 0,
             drag_status: String::new(),
-            last_panel_rects: Vec::with_capacity(8),
+            last_panel_rects: Vec::with_capacity(9),
             fx_halos: Vec::with_capacity(8),
             last_pulse_seqs: std::collections::HashMap::new(),
+            undo_history: UndoHistory::new(),
+            mod_drag_source: None,
+            mod_learn_source: None,
+            mod_hovered_source: None,
         }
     }
 }
@@ -150,6 +168,7 @@ pub fn draw_ui(
     telemetry: &Arc<UiTelemetry>,
     recorder: &Arc<CaptureRecorder>,
     rack_bridge: &Arc<RackBridge>,
+    mod_bridge: &Arc<ModMatrixBridge>,
     window_state: &Arc<AspectWindowState>,
     state: &mut EditorState,
 ) {
@@ -161,6 +180,102 @@ pub fn draw_ui(
     let lang = state.ui_lang;
     set_ui_lang(ctx, lang);
     set_reduce_motion(ctx, state.reduce_motion);
+
+    // Populate live per-frame universal modulation context for all knobs
+    let ui_slots = rack_bridge.snapshot_ui_slots();
+    let valid_ids: Vec<u64> = ui_slots.iter().map(|s| s.id).collect();
+    mod_bridge.prune_missing_slots(&valid_ids);
+    let mut g_norms = vec![0.0_f32; GLOBAL_MOD_COUNT];
+    g_norms[GlobalModParam::EngineMorph.index()] = params.engine_morph.value();
+    g_norms[GlobalModParam::GrainMix.index()] = params.grain_mix.value();
+    g_norms[GlobalModParam::PostMix.index()] = params.post_mix.value();
+    g_norms[GlobalModParam::SoftClip.index()] = params.soft_clip.value();
+    g_norms[GlobalModParam::OutputDb.index()] = ((params.output_db.value() + 24.0) / 36.0).clamp(0.0, 1.0);
+    g_norms[GlobalModParam::CloudGrains.index()] = ((params.cloud_max_grains.value() as f32 - 1.0) / 63.0).clamp(0.0, 1.0);
+    g_norms[GlobalModParam::CloudSize.index()] = ((params.cloud_size_ms.value() - 8.0) / 492.0).clamp(0.0, 1.0);
+    g_norms[GlobalModParam::CloudPosition.index()] = params.cloud_position.value();
+    g_norms[GlobalModParam::CloudSpray.index()] = params.cloud_spray.value();
+    g_norms[GlobalModParam::CloudPitch.index()] = ((params.cloud_pitch.value() + 24.0) / 48.0).clamp(0.0, 1.0);
+    g_norms[GlobalModParam::CloudPitchSpray.index()] = params.cloud_pitch_spray.value();
+    g_norms[GlobalModParam::CloudReverse.index()] = params.cloud_reverse.value();
+    g_norms[GlobalModParam::CloudSpread.index()] = params.cloud_spread.value();
+    g_norms[GlobalModParam::CloudFeedback.index()] = (params.cloud_feedback.value() / 0.92).clamp(0.0, 1.0);
+    g_norms[GlobalModParam::CloudTone.index()] = (params.cloud_tone.value() * 0.5 + 0.5).clamp(0.0, 1.0);
+    g_norms[GlobalModParam::QuanticPlayhead.index()] = params.quantic_playhead.value();
+    g_norms[GlobalModParam::QuanticSpeed.index()] = ((params.quantic_speed.value() + 2.0) / 4.0).clamp(0.0, 1.0);
+    g_norms[GlobalModParam::QuanticSize.index()] = ((params.quantic_size_ms.value() - 6.0) / 494.0).clamp(0.0, 1.0);
+    g_norms[GlobalModParam::QuanticDensity.index()] = ((params.quantic_density.value() - 2.0) / 78.0).clamp(0.0, 1.0);
+    g_norms[GlobalModParam::QuanticJitter.index()] = params.quantic_jitter.value();
+    g_norms[GlobalModParam::QuanticPitch.index()] = ((params.quantic_pitch.value() + 24.0) / 48.0).clamp(0.0, 1.0);
+    g_norms[GlobalModParam::QuanticPitchJitter.index()] = params.quantic_pitch_jitter.value();
+    g_norms[GlobalModParam::QuanticReverse.index()] = params.quantic_reverse.value();
+    g_norms[GlobalModParam::QuanticSpread.index()] = params.quantic_spread.value();
+    g_norms[GlobalModParam::QuanticTone.index()] = (params.quantic_tone.value() * 0.5 + 0.5).clamp(0.0, 1.0);
+    g_norms[GlobalModParam::StretchFactor.index()] = ((params.stretch_factor.value() - 2.0) / 98.0).clamp(0.0, 1.0);
+    g_norms[GlobalModParam::StretchPosition.index()] = params.stretch_position.value();
+    g_norms[GlobalModParam::StretchBlur.index()] = params.stretch_blur.value();
+    g_norms[GlobalModParam::StretchShift.index()] = ((params.stretch_shift.value() + 12.0) / 24.0).clamp(0.0, 1.0);
+    g_norms[GlobalModParam::StretchShimmer.index()] = (params.stretch_shimmer.value() * 0.5 + 0.5).clamp(0.0, 1.0);
+    g_norms[GlobalModParam::StretchGate.index()] = params.stretch_gate.value();
+    g_norms[GlobalModParam::StretchTilt.index()] = (params.stretch_tilt.value() * 0.5 + 0.5).clamp(0.0, 1.0);
+    g_norms[GlobalModParam::StretchWidth.index()] = params.stretch_width.value();
+
+    let fx_norms: Vec<(u64, f32, [f32; 8])> = ui_slots
+        .iter()
+        .map(|s| {
+            let mut ps = [0.0_f32; 8];
+            for k in 0..8 {
+                ps[k] = fx_param_get_norm(&s.params, k).unwrap_or(0.0);
+            }
+            (s.id, s.mix, ps)
+        })
+        .collect();
+    let macro_vals = [
+        params.macro_1.value(),
+        params.macro_2.value(),
+        params.macro_3.value(),
+        params.macro_4.value(),
+    ];
+    let env_val = telemetry.env_follow_val.load(Ordering::Relaxed);
+    let soft_clip_act = telemetry.soft_clip_activity.swap(0.0, Ordering::Relaxed);
+    set_ui_mod_ctx(
+        ctx,
+        UiModContext {
+            routes: mod_bridge.snapshot_routes(),
+            macro_vals,
+            env_val,
+            global_norms: g_norms,
+            fx_norms,
+            dragging_source: state.mod_drag_source,
+            learn_source: state.mod_learn_source,
+            hovered_source: state.mod_hovered_source,
+            pending_actions: Vec::new(),
+        },
+    );
+
+    // Cancel mod drag/learn on Escape
+    if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+        state.mod_drag_source = None;
+        state.mod_learn_source = None;
+    }
+
+    // Undo / Redo keyboard shortcuts (Ctrl+Z, Ctrl+Shift+Z, Ctrl+Y)
+    let mut trigger_undo = false;
+    let mut trigger_redo = false;
+    if !ctx.wants_keyboard_input() {
+        ctx.input(|i| {
+            let cmd = i.modifiers.ctrl || i.modifiers.command;
+            if cmd && i.key_pressed(egui::Key::Z) {
+                if i.modifiers.shift {
+                    trigger_redo = true;
+                } else {
+                    trigger_undo = true;
+                }
+            } else if cmd && i.key_pressed(egui::Key::Y) {
+                trigger_redo = true;
+            }
+        });
+    }
 
     let now = ctx.input(|i| i.time);
     let dt = if state.last_frame_time < 0.0 {
@@ -374,15 +489,18 @@ pub fn draw_ui(
             let rect_rack = Rect::from_min_size(egui::pos2(x, y), egui::vec2(cw, rack_h));
             y += rack_h + 12.0 * s;
 
-            // SWAPPED Master Strip: Output Meter LEFT, Master Mix & Output knobs RIGHT
+            // 3-panel Master Row: MACROS LEFT | OUTPUT METER CENTER | MASTER MIX/CLIP/BYPASS RIGHT
             let master_gap = 12.0 * s;
-            let master_right_w = 248.0 * s;
+            let macros_w = 278.0 * s;
+            let master_right_w = 312.0 * s;
+            let meter_w = (cw - macros_w - master_right_w - master_gap * 2.0).max(160.0 * s);
+            let rect_macros = Rect::from_min_size(egui::pos2(x, y), egui::vec2(macros_w, 100.0 * s));
             let rect_master_meter = Rect::from_min_size(
-                egui::pos2(x, y),
-                egui::vec2(cw - master_right_w - master_gap, 100.0 * s),
+                egui::pos2(x + macros_w + master_gap, y),
+                egui::vec2(meter_w, 100.0 * s),
             );
             let rect_master_knobs = Rect::from_min_size(
-                egui::pos2(x + (cw - master_right_w - master_gap) + master_gap, y),
+                egui::pos2(x + macros_w + master_gap + meter_w + master_gap, y),
                 egui::vec2(master_right_w, 100.0 * s),
             );
             y += (100.0 + 10.0) * s;
@@ -398,6 +516,7 @@ pub fn draw_ui(
                 rect_master_meter,
                 rect_master_knobs,
                 rect_capture,
+                rect_macros,
             ]);
 
             // ===== 1. HEADER (Logo + Engines + Presets + Live Hover Info Strip + Controls) =====
@@ -633,8 +752,34 @@ pub fn draw_ui(
                 apply_full_preset(next, params, rack_bridge, setter);
             }
 
-            // Contextual Hover Info Strip filling the space right of Presets!
-            let right_cluster_w = 186.0 * s;
+            // Compact Undo / Redo buttons (Ctrl+Z / Ctrl+Shift+Z)
+            let can_u = state.undo_history.can_undo();
+            let can_r = state.undo_history.can_redo();
+            let ub = ofv_pill_button(&mut hdr_ui, &mut state.dither_surface, "↶", can_u, accent, &palette, 24.0, s, false);
+            if ub.hovered() {
+                set_hover_hint(
+                    ctx,
+                    tr(lang, "UNDO", "DESHACER"),
+                    tr(lang, "Undo last change (Ctrl+Z)", "Deshace el último cambio (Ctrl+Z)"),
+                );
+            }
+            if ub.clicked() && can_u {
+                trigger_undo = true;
+            }
+            let rb = ofv_pill_button(&mut hdr_ui, &mut state.dither_surface, "↷", can_r, accent, &palette, 24.0, s, false);
+            if rb.hovered() {
+                set_hover_hint(
+                    ctx,
+                    tr(lang, "REDO", "REHACER"),
+                    tr(lang, "Redo change (Ctrl+Shift+Z / Ctrl+Y)", "Rehace el cambio (Ctrl+Shift+Z / Ctrl+Y)"),
+                );
+            }
+            if rb.clicked() && can_r {
+                trigger_redo = true;
+            }
+
+            // Contextual Hover Info Strip filling the space right of Presets + Undo/Redo
+            let right_cluster_w = 248.0 * s;
             let info_w = (rect_header.max.x - hdr_ui.cursor().left() - right_cluster_w - 8.0 * s)
                 .max(40.0 * s);
             if info_w > 70.0 * s {
@@ -783,6 +928,36 @@ pub fn draw_ui(
                     font_control(s),
                     lat_col,
                 );
+
+                // Optional zero-latency Oversampling selector (1x / 2x / 4x)
+                let os_mode = params.oversampling.value();
+                let (os_lbl, os_active) = match os_mode {
+                    OversamplingMode::Off1x => ("OS 1x", false),
+                    OversamplingMode::X2 => ("OS 2x", true),
+                    OversamplingMode::X4 => ("OS 4x", true),
+                };
+                let osb = ofv_pill_button(ui, &mut state.dither_surface, os_lbl, os_active, accent, &palette, 24.0, s, false);
+                if osb.hovered() {
+                    set_hover_hint(
+                        ctx,
+                        tr(lang, "OVERSAMPLING", "OVERSAMPLING"),
+                        tr(
+                            lang,
+                            "Zero-latency 1x / 2x / 4x halfband oversampling for Furnace, Voice/Freq & Soft Clip",
+                            "Oversampling 1x / 2x / 4x sin latencia para Furnace, Voice/Freq y Soft Clip",
+                        ),
+                    );
+                }
+                if osb.clicked() {
+                    let next_os = match os_mode {
+                        OversamplingMode::Off1x => OversamplingMode::X2,
+                        OversamplingMode::X2 => OversamplingMode::X4,
+                        OversamplingMode::X4 => OversamplingMode::Off1x,
+                    };
+                    setter.begin_set_parameter(&params.oversampling);
+                    setter.set_parameter(&params.oversampling, next_os);
+                    setter.end_set_parameter(&params.oversampling);
+                }
             });
 
             // ===== 2. TIMELINE ONLY =====
@@ -995,7 +1170,8 @@ pub fn draw_ui(
                 &mut rack_ui,
                 full_rect,
                 rack_bridge,
-                &params.fx_rack_json,
+                params,
+                setter,
                 telemetry,
                 &mut state.dither_surface,
                 &mut state.last_pulse_seqs,
@@ -1009,7 +1185,170 @@ pub fn draw_ui(
                 state.dither_bg.spawn_card_border_ripple(sp, now);
             }
 
-            // ===== 6. MASTER STRIP =====
+            // ===== 6. 3-PANEL MASTER ROW: MACROS | METER | MASTER MIX + SOFT CLIP + BYPASS =====
+            let p_mac = ui.painter_at(rect_macros);
+            state
+                .dither_surface
+                .paint_surface(ctx, &p_mac, rect_macros, palette.surface_fill, cell_px);
+            let mac_inner = rect_macros.shrink2(egui::vec2(12.0 * s, 9.0 * s));
+            let mut mac_ui = ui.new_child(
+                egui::UiBuilder::new()
+                    .max_rect(mac_inner)
+                    .layout(egui::Layout::top_down(egui::Align::LEFT)),
+            );
+            mac_ui.spacing_mut().item_spacing.y = 0.0;
+            let mut new_hov_src: Option<ModSource> = None;
+            mac_ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 4.0 * s;
+                ui.label(
+                    egui::RichText::new(tr(lang, "MACROS", "MACROS"))
+                        .font(font_section(s))
+                        .color(palette.text_secondary),
+                );
+                // Live ENV Follower draggable/clickable pill
+                let env_src = ModSource::EnvFollow;
+                let env_learn = state.mod_learn_source == Some(env_src);
+                let env_rgb = env_src.accent_rgb();
+                let (erect, eresp) = ui.allocate_exact_size(
+                    egui::vec2(46.0 * s, 16.0 * s),
+                    Sense::click_and_drag(),
+                );
+                if eresp.hovered() {
+                    new_hov_src = Some(env_src);
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
+                    set_hover_hint(
+                        ctx,
+                        "ENV FOLLOWER",
+                        tr(
+                            lang,
+                            "Drag (or click) onto any knob to modulate it with input audio volume",
+                            "Arrastra (o clic) sobre cualquier perilla para modularla con el volumen",
+                        ),
+                    );
+                }
+                if eresp.drag_started() {
+                    state.mod_drag_source = Some(env_src);
+                }
+                if eresp.clicked() {
+                    state.mod_learn_source = if env_learn { None } else { Some(env_src) };
+                }
+                let ep = ui.painter();
+                ep.rect_filled(
+                    erect,
+                    2.0 * s,
+                    if env_learn {
+                        accent_color(env_rgb, 240)
+                    } else {
+                        palette.well_fill
+                    },
+                );
+                ep.rect_filled(
+                    Rect::from_min_size(
+                        egui::pos2(erect.min.x, erect.max.y - 2.0 * s),
+                        egui::vec2(erect.width() * env_val.clamp(0.0, 1.0), 2.0 * s),
+                    ),
+                    0.0,
+                    accent_color(env_rgb, 255),
+                );
+                ep.text(
+                    erect.center(),
+                    egui::Align2::CENTER_CENTER,
+                    "ENV ↗",
+                    font_micro(s * 0.78),
+                    if env_learn {
+                        Color32::WHITE
+                    } else {
+                        accent_color(env_rgb, 255)
+                    },
+                );
+
+                // Quick M1..M4 assign pills (drag or click to learn any knob!)
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 2.5 * s;
+                    for mi in (0..4u8).rev() {
+                        let msrc = ModSource::Macro(mi);
+                        let m_rgb = msrc.accent_rgb();
+                        let m_learn = state.mod_learn_source == Some(msrc);
+                        let (pr, presp) = ui.allocate_exact_size(
+                            egui::vec2(22.0 * s, 15.0 * s),
+                            Sense::click_and_drag(),
+                        );
+                        if presp.hovered() {
+                            new_hov_src = Some(msrc);
+                            ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
+                            set_hover_hint(
+                                ctx,
+                                &format!("M{} ASSIGN", mi + 1),
+                                tr(
+                                    lang,
+                                    "Drag (or click) onto any knob to assign this Macro",
+                                    "Arrastra (o clic) sobre cualquier perilla para asignar este Macro",
+                                ),
+                            );
+                        }
+                        if presp.drag_started() {
+                            state.mod_drag_source = Some(msrc);
+                        }
+                        if presp.clicked() {
+                            state.mod_learn_source = if m_learn { None } else { Some(msrc) };
+                        }
+                        let mh = ui.ctx().animate_bool_with_time(
+                            presp.id.with("h"),
+                            presp.hovered() || m_learn,
+                            anim_time(ctx, 0.12),
+                        );
+                        ui.painter().rect_filled(
+                            pr,
+                            2.0 * s,
+                            lerp_color(palette.well_fill, accent_color(m_rgb, 235), mh.max(if m_learn { 1.0 } else { 0.0 })),
+                        );
+                        ui.painter().text(
+                            pr.center(),
+                            egui::Align2::CENTER_CENTER,
+                            format!("M{}", mi + 1),
+                            font_micro(s * 0.72),
+                            if m_learn || mh > 0.5 {
+                                Color32::WHITE
+                            } else {
+                                accent_color(m_rgb, 245)
+                            },
+                        );
+                    }
+                });
+            });
+            mac_ui.add_space(6.0 * s);
+            mac_ui.horizontal(|ui| {
+                let kgap = ((mac_inner.width() - 4.0 * KNOB_SLOT_W * s) / 3.0).max(2.0 * s);
+                ui.spacing_mut().item_spacing.x = kgap;
+                for mi in 0..4usize {
+                    let msrc = ModSource::Macro(mi as u8);
+                    let mcol = msrc.accent_rgb();
+                    let lbl = match mi {
+                        0 => "M1",
+                        1 => "M2",
+                        2 => "M3",
+                        _ => "M4",
+                    };
+                    ofv_knob(
+                        ui,
+                        &mut state.dither_surface,
+                        params.macro_param(mi),
+                        setter,
+                        lbl,
+                        tr(
+                            lang,
+                            "DAW-automatable Macro knob (drag M pill above to assign targets)",
+                            "Perilla Macro automatizable (arrastra el botón M de arriba a cualquier perilla)",
+                        ),
+                        mcol,
+                        &palette,
+                        s,
+                    );
+                }
+            });
+            state.mod_hovered_source = new_hov_src;
+            set_ui_mod_hovered_source(ctx, new_hov_src);
+
             let p_mk = ui.painter_at(rect_master_knobs);
             state.dither_surface.paint_surface(
                 ctx,
@@ -1018,25 +1357,66 @@ pub fn draw_ui(
                 palette.surface_fill,
                 cell_px,
             );
-            let mk_inner = rect_master_knobs.shrink2(egui::vec2(14.0 * s, 10.0 * s));
+            let mk_inner = rect_master_knobs.shrink2(egui::vec2(12.0 * s, 9.0 * s));
             let mut mk_ui = ui.new_child(
                 egui::UiBuilder::new()
                     .max_rect(mk_inner)
                     .layout(egui::Layout::top_down(egui::Align::LEFT)),
             );
             mk_ui.spacing_mut().item_spacing.y = 0.0;
-            mk_ui.label(
-                egui::RichText::new(tr(lang, "MASTER MIX & OUTPUT", "MEZCLA MASTER Y SALIDA"))
-                    .font(font_section(s))
-                    .color(palette.text_secondary),
-            );
+            mk_ui.horizontal(|ui| {
+                ui.label(
+                    egui::RichText::new(tr(lang, "MASTER MIX & CLIP", "MASTER MIX Y CLIP"))
+                        .font(font_section(s))
+                        .color(palette.text_secondary),
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let mbyp = params.master_bypass.value();
+                    let mlbl = if mbyp {
+                        tr(lang, "BYPASS", "BYPASS")
+                    } else {
+                        tr(lang, "ON", "ACT.")
+                    };
+                    let mbr = ofv_pill_button(
+                        ui,
+                        &mut state.dither_surface,
+                        mlbl,
+                        !mbyp,
+                        if mbyp { [228.0, 92.0, 92.0] } else { accent },
+                        &palette,
+                        16.0,
+                        s,
+                        false,
+                    );
+                    if mbr.hovered() {
+                        set_hover_hint(
+                            ctx,
+                            tr(lang, "MASTER BYPASS", "BYPASS GENERAL"),
+                            tr(
+                                lang,
+                                "Click-free global bypass comparing dry input vs entire plugin",
+                                "Bypass general sin clics para comparar señal seca vs plugin entero",
+                            ),
+                        );
+                    }
+                    if mbr.clicked() {
+                        toggle_bool(setter, &params.master_bypass);
+                    }
+                });
+            });
             mk_ui.add_space(6.0 * s);
             mk_ui.horizontal(|ui| {
-                let kgap = ((mk_inner.width() - 3.0 * KNOB_SLOT_W * s) / 2.0).max(4.0 * s);
+                let kgap = ((mk_inner.width() - 4.0 * KNOB_SLOT_W * s) / 3.0).max(2.0 * s);
                 ui.spacing_mut().item_spacing.x = kgap;
-                ofv_knob(ui, &mut state.dither_surface, &params.grain_mix, setter, tr(lang, "Grain Mix", "Mix Gr"), tr(lang, "Independent dry/wet balance for the active granular engine", "Balance dry/wet independiente del motor granular"), accent, &palette, s);
-                ofv_knob(ui, &mut state.dither_surface, &params.post_mix, setter, tr(lang, "FX Mix", "Mix FX"), tr(lang, "Master dry/wet blend across the entire FX card chain", "Mezcla dry/wet general de toda la cadena FX"), accent, &palette, s);
-                ofv_knob(ui, &mut state.dither_surface, &params.output_db, setter, tr(lang, "Output", "Salida"), tr(lang, "Transparent final output gain in dB (no limiter/clipper)", "Ganancia final transparente en dB (sin limitador)"), accent, &palette, s);
+                ofv_knob_mod(ui, &mut state.dither_surface, &params.grain_mix, setter, tr(lang, "Grain Mix", "Mix Gr"), tr(lang, "Independent dry/wet balance for the active granular engine", "Balance dry/wet independiente del motor granular"), ModTarget::Global(GlobalModParam::GrainMix), accent, &palette, s);
+                ofv_knob_mod(ui, &mut state.dither_surface, &params.post_mix, setter, tr(lang, "FX Mix", "Mix FX"), tr(lang, "Master dry/wet blend across the entire FX card chain", "Mezcla dry/wet general de toda la cadena FX"), ModTarget::Global(GlobalModParam::PostMix), accent, &palette, s);
+                let clip_col = if soft_clip_act > 0.04 {
+                    [248.0, 146.0 + soft_clip_act * 60.0, 74.0]
+                } else {
+                    accent
+                };
+                ofv_knob_mod(ui, &mut state.dither_surface, &params.soft_clip, setter, tr(lang, "Soft Clip", "Soft Clip"), tr(lang, "Musical C1 hyperbolic soft clipper with gentle loudness compensation", "Soft clipper musical con compensación de volumen suave"), ModTarget::Global(GlobalModParam::SoftClip), clip_col, &palette, s);
+                ofv_knob_mod(ui, &mut state.dither_surface, &params.output_db, setter, tr(lang, "Output", "Salida"), tr(lang, "Transparent final output gain in dB", "Ganancia final transparente en dB"), ModTarget::Global(GlobalModParam::OutputDb), accent, &palette, s);
             });
 
             let p_mm = ui.painter_at(rect_master_meter);
@@ -1102,6 +1482,7 @@ pub fn draw_ui(
         &mut state.preset_browser,
         params,
         rack_bridge,
+        mod_bridge,
         setter,
         &mut state.dither_surface,
         accent,
@@ -1120,6 +1501,90 @@ pub fn draw_ui(
         &palette,
         s,
     );
+
+    // Draw live glowing modulation cable while dragging a Macro, ENV, or Alt+Drag knob!
+    if let Some(drag_src) = state.mod_drag_source {
+        if let Some(pos) = ctx.input(|i| i.pointer.latest_pos()) {
+            let p_fg = ctx.layer_painter(egui::LayerId::new(
+                egui::Order::Tooltip,
+                egui::Id::new("ofv_mod_cable"),
+            ));
+            let mrgb = drag_src.accent_rgb();
+            paint_square_radial_dither(&p_fg, pos, 14.0 * s, accent_color(mrgb, 150), s);
+            let badge = Rect::from_center_size(
+                egui::pos2(pos.x, pos.y - 16.0 * s),
+                egui::vec2(40.0 * s, 16.0 * s),
+            );
+            p_fg.rect_filled(badge, 3.0 * s, accent_color(mrgb, 240));
+            p_fg.text(
+                badge.center(),
+                egui::Align2::CENTER_CENTER,
+                format!("{} ↗", drag_src.short_tag()),
+                font_micro(s * 0.80),
+                Color32::WHITE,
+            );
+        }
+    }
+
+    // Flush queued modulation matrix actions from knobs & right-click menus
+    let mut mod_dirty = false;
+    for act in take_ui_mod_actions(ctx) {
+        match act {
+            UiModAction::AddRoute(src, dst, d) => {
+                if mod_bridge.add_or_update_route(src, dst, d) {
+                    mod_dirty = true;
+                }
+            }
+            UiModAction::SetDepth(src, dst, d) => {
+                mod_bridge.set_route_depth(src, dst, d);
+                mod_dirty = true;
+            }
+            UiModAction::RemoveRoute(src, dst) => {
+                mod_bridge.remove_route(src, dst);
+                mod_dirty = true;
+            }
+            UiModAction::ClearTarget(dst) => {
+                mod_bridge.clear_target(dst);
+                mod_dirty = true;
+            }
+            UiModAction::SetDragging(opt) => state.mod_drag_source = opt,
+            UiModAction::ToggleLearn(src) => {
+                state.mod_learn_source = if state.mod_learn_source == Some(src) {
+                    None
+                } else {
+                    Some(src)
+                };
+            }
+            UiModAction::ClearLearn => state.mod_learn_source = None,
+        }
+    }
+    if mod_dirty {
+        if let Ok(mut mj) = params.mod_matrix_json.lock() {
+            *mj = mod_bridge.serialize_json();
+        }
+    }
+    if state.mod_drag_source.is_some() && !ctx.input(|i| i.pointer.primary_down()) {
+        state.mod_drag_source = None;
+    }
+
+    // Execute Undo / Redo or record settled state checkpoint
+    if trigger_undo {
+        if let Some((pname, snap)) = state.undo_history.undo() {
+            apply_full_snapshot(&pname, &snap, params, rack_bridge, mod_bridge, setter);
+        }
+    } else if trigger_redo {
+        if let Some((pname, snap)) = state.undo_history.redo() {
+            apply_full_snapshot(&pname, &snap, params, rack_bridge, mod_bridge, setter);
+        }
+    } else if !ctx.input(|i| i.pointer.any_down()) {
+        let snap = capture_full_snapshot(params, rack_bridge, mod_bridge);
+        let cur_name = params
+            .active_preset_name
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default();
+        state.undo_history.record_if_changed(&cur_name, snap);
+    }
 
     ofv_aspect_resize_handles(ctx, window_state, accent, &palette, s);
     state.last_hover_hint = get_hover_hint(ctx);
@@ -1161,16 +1626,16 @@ fn draw_cloud_deck(
     );
     let lang = crate::ui::i18n::ui_lang(ui.ctx());
     kui.spacing_mut().item_spacing.x = gap;
-    ofv_knob_readout(&mut kui, dither_surface, &params.cloud_max_grains, setter, tr(lang, "Grains", "Granos"), &grains_txt, tr(lang, "Simultaneous overlapping grains (active/target readout)", "Granos simultáneos superpuestos (activos/objetivo)"), accent, palette, s);
-    ofv_knob(&mut kui, dither_surface, &params.cloud_size_ms, setter, tr(lang, "Size", "Tamaño"), tr(lang, "Length of each grain in ms (when Sync is Free)", "Duración de cada grano en ms (si Sync es Free)"), accent, palette, s);
-    ofv_knob(&mut kui, dither_surface, &params.cloud_position, setter, tr(lang, "Position", "Posición"), tr(lang, "Cloud read position inside the 12s buffer", "Posición de lectura en el buffer de 12s"), accent, palette, s);
-    ofv_knob(&mut kui, dither_surface, &params.cloud_spray, setter, tr(lang, "Spray", "Dispers."), tr(lang, "Randomize grain start positions around Playhead", "Dispersa el inicio de los granos alrededor del cabezal"), accent, palette, s);
-    ofv_knob(&mut kui, dither_surface, &params.cloud_pitch, setter, "Pitch", tr(lang, "Transpose Cloud grains in semitones", "Transpone los granos de Cloud en semitonos"), accent, palette, s);
-    ofv_knob(&mut kui, dither_surface, &params.cloud_pitch_spray, setter, tr(lang, "P.Spray", "Disp.P"), tr(lang, "Random pitch spread snapped to the chosen Scale", "Variación aleatoria de tono cuantizada a la escala"), accent, palette, s);
-    ofv_knob(&mut kui, dither_surface, &params.cloud_reverse, setter, tr(lang, "Reverse", "Reversa"), tr(lang, "Probability that a spawned grain plays backwards", "Probabilidad de que un grano suene al revés"), accent, palette, s);
-    ofv_knob(&mut kui, dither_surface, &params.cloud_spread, setter, tr(lang, "Spread", "Amplitud"), tr(lang, "Stereo panning width across active grains", "Apertura estéreo de los granos activos"), accent, palette, s);
-    ofv_knob(&mut kui, dither_surface, &params.cloud_feedback, setter, "Fdbk", tr(lang, "Recycle Cloud output back into the live ring buffer", "Realimenta la salida al buffer circular"), accent, palette, s);
-    ofv_knob(&mut kui, dither_surface, &params.cloud_tone, setter, tr(lang, "Tone", "Brillo"), tr(lang, "Tilt EQ darkening or brightening the grain cloud", "EQ tilt que oscurece o aclara la nube granular"), accent, palette, s);
+    ofv_knob_readout_mod(&mut kui, dither_surface, &params.cloud_max_grains, setter, tr(lang, "Grains", "Granos"), &grains_txt, tr(lang, "Simultaneous overlapping grains (active/target readout)", "Granos simultáneos superpuestos (activos/objetivo)"), Some(ModTarget::Global(GlobalModParam::CloudGrains)), accent, palette, s);
+    ofv_knob_mod(&mut kui, dither_surface, &params.cloud_size_ms, setter, tr(lang, "Size", "Tamaño"), tr(lang, "Length of each grain in ms (when Sync is Free)", "Duración de cada grano en ms (si Sync es Free)"), ModTarget::Global(GlobalModParam::CloudSize), accent, palette, s);
+    ofv_knob_mod(&mut kui, dither_surface, &params.cloud_position, setter, tr(lang, "Position", "Posición"), tr(lang, "Cloud read position inside the 12s buffer", "Posición de lectura en el buffer de 12s"), ModTarget::Global(GlobalModParam::CloudPosition), accent, palette, s);
+    ofv_knob_mod(&mut kui, dither_surface, &params.cloud_spray, setter, tr(lang, "Spray", "Dispers."), tr(lang, "Randomize grain start positions around Playhead", "Dispersa el inicio de los granos alrededor del cabezal"), ModTarget::Global(GlobalModParam::CloudSpray), accent, palette, s);
+    ofv_knob_mod(&mut kui, dither_surface, &params.cloud_pitch, setter, "Pitch", tr(lang, "Transpose Cloud grains in semitones", "Transpone los granos de Cloud en semitonos"), ModTarget::Global(GlobalModParam::CloudPitch), accent, palette, s);
+    ofv_knob_mod(&mut kui, dither_surface, &params.cloud_pitch_spray, setter, tr(lang, "P.Spray", "Disp.P"), tr(lang, "Random pitch spread snapped to the chosen Scale", "Variación aleatoria de tono cuantizada a la escala"), ModTarget::Global(GlobalModParam::CloudPitchSpray), accent, palette, s);
+    ofv_knob_mod(&mut kui, dither_surface, &params.cloud_reverse, setter, tr(lang, "Reverse", "Reversa"), tr(lang, "Probability that a spawned grain plays backwards", "Probabilidad de que un grano suene al revés"), ModTarget::Global(GlobalModParam::CloudReverse), accent, palette, s);
+    ofv_knob_mod(&mut kui, dither_surface, &params.cloud_spread, setter, tr(lang, "Spread", "Amplitud"), tr(lang, "Stereo panning width across active grains", "Apertura estéreo de los granos activos"), ModTarget::Global(GlobalModParam::CloudSpread), accent, palette, s);
+    ofv_knob_mod(&mut kui, dither_surface, &params.cloud_feedback, setter, "Fdbk", tr(lang, "Recycle Cloud output back into the live ring buffer", "Realimenta la salida al buffer circular"), ModTarget::Global(GlobalModParam::CloudFeedback), accent, palette, s);
+    ofv_knob_mod(&mut kui, dither_surface, &params.cloud_tone, setter, tr(lang, "Tone", "Brillo"), tr(lang, "Tilt EQ darkening or brightening the grain cloud", "EQ tilt que oscurece o aclara la nube granular"), ModTarget::Global(GlobalModParam::CloudTone), accent, palette, s);
 
     let combo_h = 74.0 * s;
     let combo_rect = Rect::from_min_size(
@@ -1241,16 +1706,16 @@ fn draw_quantic_deck(
     );
     let lang = crate::ui::i18n::ui_lang(ui.ctx());
     kui.spacing_mut().item_spacing.x = gap;
-    ofv_knob(&mut kui, dither_surface, &params.quantic_playhead, setter, tr(lang, "Playhead", "Cabezal"), tr(lang, "Independent parked playhead position in buffer", "Posición fija independiente en el buffer"), accent, palette, s);
-    ofv_knob(&mut kui, dither_surface, &params.quantic_speed, setter, tr(lang, "Speed", "Veloc."), tr(lang, "Drift speed of Quantic playhead (0 = locked hold)", "Velocidad de deriva del cabezal (0 = fijo)"), accent, palette, s);
-    ofv_knob(&mut kui, dither_surface, &params.quantic_size_ms, setter, tr(lang, "Size", "Tamaño"), tr(lang, "Duration of each Quantic grain in ms", "Duración de cada grano Quantic en ms"), accent, palette, s);
-    ofv_knob(&mut kui, dither_surface, &params.quantic_density, setter, tr(lang, "Density", "Densidad"), tr(lang, "Grain spawn rate in Hz", "Frecuencia de disparo de granos en Hz"), accent, palette, s);
-    ofv_knob(&mut kui, dither_surface, &params.quantic_jitter, setter, tr(lang, "Jitter", "Jitter"), tr(lang, "Spatial spread around the parked playhead", "Dispersión espacial alrededor del cabezal fijo"), accent, palette, s);
-    ofv_knob(&mut kui, dither_surface, &params.quantic_pitch, setter, "Pitch", tr(lang, "Transpose Quantic grains in semitones", "Transpone los granos Quantic en semitonos"), accent, palette, s);
-    ofv_knob(&mut kui, dither_surface, &params.quantic_pitch_jitter, setter, tr(lang, "P.Jitter", "Jit.P"), tr(lang, "Subtle random pitch detune per grain", "Desafinación aleatoria sutil por grano"), accent, palette, s);
-    ofv_knob(&mut kui, dither_surface, &params.quantic_reverse, setter, tr(lang, "Reverse", "Reversa"), tr(lang, "Probability of reversed Quantic grains", "Probabilidad de granos invertidos"), accent, palette, s);
-    ofv_knob(&mut kui, dither_surface, &params.quantic_spread, setter, tr(lang, "Spread", "Amplitud"), tr(lang, "Stereo panning dispersion", "Dispersión panorámica estéreo"), accent, palette, s);
-    ofv_knob(&mut kui, dither_surface, &params.quantic_tone, setter, tr(lang, "Tone", "Brillo"), tr(lang, "Tilt EQ shaping Quantic brightness", "EQ tilt que moldea el brillo"), accent, palette, s);
+    ofv_knob_mod(&mut kui, dither_surface, &params.quantic_playhead, setter, tr(lang, "Playhead", "Cabezal"), tr(lang, "Independent parked playhead position in buffer", "Posición fija independiente en el buffer"), ModTarget::Global(GlobalModParam::QuanticPlayhead), accent, palette, s);
+    ofv_knob_mod(&mut kui, dither_surface, &params.quantic_speed, setter, tr(lang, "Speed", "Veloc."), tr(lang, "Drift speed of Quantic playhead (0 = locked hold)", "Velocidad de deriva del cabezal (0 = fijo)"), ModTarget::Global(GlobalModParam::QuanticSpeed), accent, palette, s);
+    ofv_knob_mod(&mut kui, dither_surface, &params.quantic_size_ms, setter, tr(lang, "Size", "Tamaño"), tr(lang, "Duration of each Quantic grain in ms", "Duración de cada grano Quantic en ms"), ModTarget::Global(GlobalModParam::QuanticSize), accent, palette, s);
+    ofv_knob_mod(&mut kui, dither_surface, &params.quantic_density, setter, tr(lang, "Density", "Densidad"), tr(lang, "Grain spawn rate in Hz", "Frecuencia de disparo de granos en Hz"), ModTarget::Global(GlobalModParam::QuanticDensity), accent, palette, s);
+    ofv_knob_mod(&mut kui, dither_surface, &params.quantic_jitter, setter, tr(lang, "Jitter", "Jitter"), tr(lang, "Spatial spread around the parked playhead", "Dispersión espacial alrededor del cabezal fijo"), ModTarget::Global(GlobalModParam::QuanticJitter), accent, palette, s);
+    ofv_knob_mod(&mut kui, dither_surface, &params.quantic_pitch, setter, "Pitch", tr(lang, "Transpose Quantic grains in semitones", "Transpone los granos Quantic en semitonos"), ModTarget::Global(GlobalModParam::QuanticPitch), accent, palette, s);
+    ofv_knob_mod(&mut kui, dither_surface, &params.quantic_pitch_jitter, setter, tr(lang, "P.Jitter", "Jit.P"), tr(lang, "Subtle random pitch detune per grain", "Desafinación aleatoria sutil por grano"), ModTarget::Global(GlobalModParam::QuanticPitchJitter), accent, palette, s);
+    ofv_knob_mod(&mut kui, dither_surface, &params.quantic_reverse, setter, tr(lang, "Reverse", "Reversa"), tr(lang, "Probability of reversed Quantic grains", "Probabilidad de granos invertidos"), ModTarget::Global(GlobalModParam::QuanticReverse), accent, palette, s);
+    ofv_knob_mod(&mut kui, dither_surface, &params.quantic_spread, setter, tr(lang, "Spread", "Amplitud"), tr(lang, "Stereo panning dispersion", "Dispersión panorámica estéreo"), ModTarget::Global(GlobalModParam::QuanticSpread), accent, palette, s);
+    ofv_knob_mod(&mut kui, dither_surface, &params.quantic_tone, setter, tr(lang, "Tone", "Brillo"), tr(lang, "Tilt EQ shaping Quantic brightness", "EQ tilt que moldea el brillo"), ModTarget::Global(GlobalModParam::QuanticTone), accent, palette, s);
 
     let env_h = 74.0 * s;
     let env_rect = Rect::from_min_size(
@@ -1304,14 +1769,14 @@ fn draw_stretch_deck(
     );
     let lang = crate::ui::i18n::ui_lang(ui.ctx());
     kui.spacing_mut().item_spacing.x = gap;
-    ofv_knob(&mut kui, dither_surface, &params.stretch_factor, setter, tr(lang, "Stretch", "Estirar"), tr(lang, "Spectral time-stretch factor (MAX = infinite freeze)", "Factor de estiramiento (MÁX = congelado infinito)"), accent, palette, s);
-    ofv_knob(&mut kui, dither_surface, &params.stretch_position, setter, tr(lang, "Position", "Posición"), tr(lang, "Independent scrub position across 12s buffer", "Posición independiente en el buffer de 12s"), accent, palette, s);
-    ofv_knob(&mut kui, dither_surface, &params.stretch_blur, setter, tr(lang, "Freq Blur", "Difumin."), tr(lang, "Smooth neighboring FFT bins for silky wash", "Suaviza los bins FFT vecinos para textura sedosa"), accent, palette, s);
-    ofv_knob(&mut kui, dither_surface, &params.stretch_shift, setter, "Pitch", tr(lang, "Spectral bin pitch shift in semitones", "Cambio de tono espectral en semitonos"), accent, palette, s);
-    ofv_knob(&mut kui, dither_surface, &params.stretch_shimmer, setter, tr(lang, "Sub/Shim", "Sub/Bril"), tr(lang, "Blend octave-down sub (-) or octave-up shimmer (+)", "Mezcla sub-octava (-) u octava brillante (+)"), accent, palette, s);
-    ofv_knob(&mut kui, dither_surface, &params.stretch_gate, setter, "Gate", tr(lang, "Spectral noise gate silencing quiet FFT bins", "Puerta espectral que silencia bins bajos"), accent, palette, s);
-    ofv_knob(&mut kui, dither_surface, &params.stretch_tilt, setter, tr(lang, "Tilt", "Balance"), tr(lang, "Spectral brightness balance across frequency bins", "Balance de brillo en el espectro"), accent, palette, s);
-    ofv_knob(&mut kui, dither_surface, &params.stretch_width, setter, tr(lang, "Width", "Anchura"), tr(lang, "Stereo phase decorrelation width", "Apertura estéreo por decorrelación de fase"), accent, palette, s);
+    ofv_knob_mod(&mut kui, dither_surface, &params.stretch_factor, setter, tr(lang, "Stretch", "Estirar"), tr(lang, "Spectral time-stretch factor (MAX = infinite freeze)", "Factor de estiramiento (MÁX = congelado infinito)"), ModTarget::Global(GlobalModParam::StretchFactor), accent, palette, s);
+    ofv_knob_mod(&mut kui, dither_surface, &params.stretch_position, setter, tr(lang, "Position", "Posición"), tr(lang, "Independent scrub position across 12s buffer", "Posición independiente en el buffer de 12s"), ModTarget::Global(GlobalModParam::StretchPosition), accent, palette, s);
+    ofv_knob_mod(&mut kui, dither_surface, &params.stretch_blur, setter, tr(lang, "Freq Blur", "Difumin."), tr(lang, "Smooth neighboring FFT bins for silky wash", "Suaviza los bins FFT vecinos para textura sedosa"), ModTarget::Global(GlobalModParam::StretchBlur), accent, palette, s);
+    ofv_knob_mod(&mut kui, dither_surface, &params.stretch_shift, setter, "Pitch", tr(lang, "Spectral bin pitch shift in semitones", "Cambio de tono espectral en semitonos"), ModTarget::Global(GlobalModParam::StretchShift), accent, palette, s);
+    ofv_knob_mod(&mut kui, dither_surface, &params.stretch_shimmer, setter, tr(lang, "Sub/Shim", "Sub/Bril"), tr(lang, "Blend octave-down sub (-) or octave-up shimmer (+)", "Mezcla sub-octava (-) u octava brillante (+)"), ModTarget::Global(GlobalModParam::StretchShimmer), accent, palette, s);
+    ofv_knob_mod(&mut kui, dither_surface, &params.stretch_gate, setter, "Gate", tr(lang, "Spectral noise gate silencing quiet FFT bins", "Puerta espectral que silencia bins bajos"), ModTarget::Global(GlobalModParam::StretchGate), accent, palette, s);
+    ofv_knob_mod(&mut kui, dither_surface, &params.stretch_tilt, setter, tr(lang, "Tilt", "Balance"), tr(lang, "Spectral brightness balance across frequency bins", "Balance de brillo en el espectro"), ModTarget::Global(GlobalModParam::StretchTilt), accent, palette, s);
+    ofv_knob_mod(&mut kui, dither_surface, &params.stretch_width, setter, tr(lang, "Width", "Anchura"), tr(lang, "Stereo phase decorrelation width", "Apertura estéreo por decorrelación de fase"), ModTarget::Global(GlobalModParam::StretchWidth), accent, palette, s);
 }
 
 #[cfg(test)]
@@ -1371,6 +1836,7 @@ mod tests {
             time: Some(time),
             ..Default::default()
         };
+        let mod_bridge = Arc::new(ModMatrixBridge::new());
         ctx.run(input, |egui_ctx| {
             draw_ui(
                 egui_ctx,
@@ -1379,6 +1845,7 @@ mod tests {
                 telemetry,
                 recorder,
                 rack_bridge,
+                &mod_bridge,
                 window_state,
                 state,
             );
@@ -1508,9 +1975,11 @@ mod tests {
         );
         assert!(ctx.tessellate(out_cmp.shapes, 1.0).len() >= 3);
         let crects = &state.last_panel_rects;
-        assert_eq!(crects.len(), 8);
+        assert_eq!(crects.len(), 9);
         // Output Meter (index 5) must be strictly LEFT of Master Mix & Output (index 6)
         assert!(crects[5].max.x <= crects[6].min.x);
+        // Macros (index 8) must be strictly LEFT of Output Meter (index 5)
+        assert!(crects[8].max.x <= crects[5].min.x);
         for i in 0..crects.len() {
             for j in (i + 1)..crects.len() {
                 assert!(!crects[i].intersects(crects[j]));
@@ -1703,6 +2172,7 @@ mod tests {
             vec![s0.id, s1.id]
         );
 
+        let mod_bridge = Arc::new(ModMatrixBridge::new());
         let run_ptr = |events: Vec<egui::Event>, time: f64, state: &mut EditorState| {
             let input = egui::RawInput {
                 screen_rect: Some(Rect::from_min_size(
@@ -1721,6 +2191,7 @@ mod tests {
                     &telemetry,
                     &recorder,
                     &rack_bridge,
+                    &mod_bridge,
                     &window_state,
                     state,
                 );

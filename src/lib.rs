@@ -8,6 +8,10 @@ pub mod ui;
 use crate::dsp::buffer::{BufferMode, StereoRingBuffer};
 use crate::dsp::cloud::{CloudEngine, CloudParamsSnapshot};
 use crate::dsp::midi::MidiState;
+use crate::dsp::mod_matrix::{
+    eval_global_offset, GlobalModParam, ModMatrixBridge, ModRoute, GLOBAL_MOD_COUNT, MAX_MOD_ROUTES,
+};
+use crate::dsp::oversampling::{soft_clip_sample, StereoOversampler};
 use crate::dsp::quantic::{QuanticEngine, QuanticParamsSnapshot};
 use crate::dsp::rack::{RackBridge, RackEngine};
 use crate::dsp::recorder::CaptureRecorder;
@@ -27,6 +31,7 @@ pub struct OfvGrain {
     telemetry: Arc<UiTelemetry>,
     recorder: Arc<CaptureRecorder>,
     rack_bridge: Arc<RackBridge>,
+    mod_bridge: Arc<ModMatrixBridge>,
 
     cloud_buffer: StereoRingBuffer,
     quantic_buffer: StereoRingBuffer,
@@ -37,6 +42,13 @@ pub struct OfvGrain {
     rack: RackEngine,
     midi_state: MidiState,
     dc_blocker: DcBlocker,
+    master_os: StereoOversampler,
+
+    mod_routes: [Option<ModRoute>; MAX_MOD_ROUTES],
+    mod_len: usize,
+    last_mod_rev: u64,
+    last_rack_rev: u64,
+    last_host_fx: [[f32; 10]; 8],
 
     sample_rate: f32,
     active_engine: EngineMode,
@@ -50,6 +62,9 @@ pub struct OfvGrain {
     env_bass: f32,
     env_mid: f32,
     env_treble: f32,
+    env_follow: f32,
+    master_bypass_env: f32,
+    rack_bypass_env: f32,
 }
 
 impl Default for OfvGrain {
@@ -58,6 +73,7 @@ impl Default for OfvGrain {
         let mut dc_blocker = DcBlocker::default();
         dc_blocker.set_sample_rate(sr);
         let rack_bridge = Arc::new(RackBridge::new(sr));
+        let mod_bridge = Arc::new(ModMatrixBridge::new());
         let params = Arc::new(OfvGrainParams::default());
         if let Ok(mut j) = params.fx_rack_json.lock() {
             *j = rack_bridge.serialize_json();
@@ -67,6 +83,7 @@ impl Default for OfvGrain {
             telemetry: Arc::new(UiTelemetry::new()),
             recorder: Arc::new(CaptureRecorder::new(sr)),
             rack_bridge,
+            mod_bridge,
             cloud_buffer: StereoRingBuffer::new(sr),
             quantic_buffer: StereoRingBuffer::new(sr),
             stretch_buffer: StereoRingBuffer::new(sr),
@@ -76,6 +93,12 @@ impl Default for OfvGrain {
             rack: RackEngine::new(sr),
             midi_state: MidiState::default(),
             dc_blocker,
+            master_os: StereoOversampler::new(),
+            mod_routes: [None; MAX_MOD_ROUTES],
+            mod_len: 0,
+            last_mod_rev: 0,
+            last_rack_rev: 0,
+            last_host_fx: [[0.5; 10]; 8],
             sample_rate: sr,
             active_engine: EngineMode::Cloud,
             prev_engine: EngineMode::Cloud,
@@ -87,6 +110,9 @@ impl Default for OfvGrain {
             env_bass: 0.0,
             env_mid: 0.0,
             env_treble: 0.0,
+            env_follow: 0.0,
+            master_bypass_env: 0.0,
+            rack_bypass_env: 0.0,
         }
     }
 }
@@ -153,6 +179,7 @@ impl Plugin for OfvGrain {
         let telemetry = self.telemetry.clone();
         let recorder = self.recorder.clone();
         let rack_bridge = self.rack_bridge.clone();
+        let mod_bridge = self.mod_bridge.clone();
         let window_state = self.params.editor_state.clone();
         create_aspect_locked_editor(
             self.params.editor_state.clone(),
@@ -175,6 +202,7 @@ impl Plugin for OfvGrain {
                         &telemetry,
                         &recorder,
                         &rack_bridge,
+                        &mod_bridge,
                         &window_state,
                         state,
                     );
@@ -203,6 +231,15 @@ impl Plugin for OfvGrain {
             let _ = self.rack_bridge.load_from_json(&json);
         }
         self.rack.sync_commands(&self.rack_bridge);
+        self.last_rack_rev = self.rack_bridge.revision();
+        self.rack
+            .apply_host_automation(&self.params, &mut self.last_host_fx, true, &self.telemetry);
+        if let Ok(mjson) = self.params.mod_matrix_json.lock() {
+            let _ = self.mod_bridge.load_from_json(&mjson);
+        }
+        self.mod_bridge
+            .sync_into(&mut self.mod_routes, &mut self.mod_len, &mut self.last_mod_rev);
+        self.master_os.reset();
         self.dc_blocker.set_sample_rate(sr);
         self.xfade_inc = 1.0 / (sr * 0.015).max(32.0);
         self.xfade_pos = 1.0;
@@ -232,7 +269,9 @@ impl Plugin for OfvGrain {
         self.stretch.reset();
         self.rack.reset();
         self.midi_state.reset();
+        self.master_os.reset();
         self.dc_blocker.reset();
+        self.env_follow = 0.0;
         self.telemetry.clear_vis_grains();
         self.xfade_pos = 1.0;
     }
@@ -248,8 +287,19 @@ impl Plugin for OfvGrain {
             return ProcessStatus::Normal;
         }
 
-        // Apply any queued dynamic FX card changes (non-blocking try_lock, zero alloc/free!)
+        // Apply any queued dynamic FX card changes & mod routes (non-blocking try_lock, zero alloc/free!)
+        let rack_rev = self.rack_bridge.revision();
+        let rack_changed = rack_rev != self.last_rack_rev;
         self.rack.sync_commands(&self.rack_bridge);
+        self.last_rack_rev = rack_rev;
+        self.mod_bridge
+            .sync_into(&mut self.mod_routes, &mut self.mod_len, &mut self.last_mod_rev);
+        self.rack.apply_host_automation(
+            &self.params,
+            &mut self.last_host_fx,
+            rack_changed,
+            &self.telemetry,
+        );
 
         let c_freeze = self.params.freeze.value();
         let q_freeze = self.params.quantic_freeze.value();
@@ -293,9 +343,15 @@ impl Plugin for OfvGrain {
             None
         };
 
-        let cloud_p = CloudParamsSnapshot::from_params(&self.params, bpm);
-        let mut quantic_p = QuanticParamsSnapshot::from_params(&self.params);
-        let mut stretch_p = StretchParamsSnapshot::from_params(&self.params);
+        let cloud_base = CloudParamsSnapshot::from_params(&self.params, bpm);
+        let mut quantic_base = QuanticParamsSnapshot::from_params(&self.params);
+        let mut stretch_base = StretchParamsSnapshot::from_params(&self.params);
+        let os_mode = self.params.oversampling.value();
+        let master_byp_tgt = if self.params.master_bypass.value() { 1.0_f32 } else { 0.0_f32 };
+        let rack_byp_tgt = if self.params.fx_rack_bypass.value() { 1.0_f32 } else { 0.0_f32 };
+        let bypass_c = 1.0 - (-1.0 / (0.005 * self.sample_rate)).exp();
+        let env_att_c = 1.0 - (-1.0 / (0.003 * self.sample_rate)).exp();
+        let env_rel_c = 1.0 - (-1.0 / (0.090 * self.sample_rate)).exp();
 
         let mut peak_l = 0.0_f32;
         let mut peak_r = 0.0_f32;
@@ -303,6 +359,7 @@ impl Plugin for OfvGrain {
         let mut sum_sq_r = 0.0_f32;
         let mut in_peak = 0.0_f32;
         let mut lim_hit_max = 0.0_f32;
+        let mut clip_act_max = 0.0_f32;
 
         let bass_c = 1.0 - (-2.0 * std::f32::consts::PI * 160.0 / self.sample_rate).exp();
         let mid_c = 1.0 - (-2.0 * std::f32::consts::PI * 1800.0 / self.sample_rate).exp();
@@ -364,16 +421,120 @@ impl Plugin for OfvGrain {
                     aux_peaks[k] = aux_peaks[k].max(al.abs().max(ar.abs()));
                 }
             }
-            in_peak = in_peak.max(dry_l.abs().max(dry_r.abs()));
+            let in_mag = dry_l.abs().max(dry_r.abs());
+            in_peak = in_peak.max(in_mag);
+            let ec = if in_mag > self.env_follow { env_att_c } else { env_rel_c };
+            self.env_follow += ec * (in_mag - self.env_follow);
+            let env_val = (self.env_follow * 1.45).clamp(0.0, 1.0);
 
             if let Some(ref mut p) = sample_pos_cur {
                 *p += 1;
             }
-            quantic_p.playhead = self.params.quantic_playhead.smoothed.next();
-            stretch_p.position = self.params.stretch_position.smoothed.next();
-            let morph = self.params.engine_morph.smoothed.next().clamp(0.0, 1.0);
-            let grain_mix = self.params.grain_mix.smoothed.next().clamp(0.0, 1.0);
-            let post_mix = self.params.post_mix.smoothed.next().clamp(0.0, 1.0);
+            quantic_base.playhead = self.params.quantic_playhead.smoothed.next();
+            stretch_base.position = self.params.stretch_position.smoothed.next();
+            let base_morph = self.params.engine_morph.smoothed.next().clamp(0.0, 1.0);
+            let base_grain_mix = self.params.grain_mix.smoothed.next().clamp(0.0, 1.0);
+            let base_post_mix = self.params.post_mix.smoothed.next().clamp(0.0, 1.0);
+            let base_soft_clip = self.params.soft_clip.smoothed.next().clamp(0.0, 1.0);
+            let base_out_db = self.params.output_db.smoothed.next();
+            let macros = [
+                self.params.macro_1.smoothed.next().clamp(0.0, 1.0),
+                self.params.macro_2.smoothed.next().clamp(0.0, 1.0),
+                self.params.macro_3.smoothed.next().clamp(0.0, 1.0),
+                self.params.macro_4.smoothed.next().clamp(0.0, 1.0),
+            ];
+
+            self.master_bypass_env += bypass_c * (master_byp_tgt - self.master_bypass_env);
+            self.rack_bypass_env += bypass_c * (rack_byp_tgt - self.rack_bypass_env);
+
+            // Evaluate universal modulation matrix offsets (zero heap alloc, cycle-free)
+            let mut global_norms = [0.0_f32; GLOBAL_MOD_COUNT];
+            let mut morph = base_morph;
+            let mut grain_mix = base_grain_mix;
+            let mut post_mix = base_post_mix;
+            let mut soft_clip = base_soft_clip;
+            let mut out_db = base_out_db;
+            let mut cloud_p = CloudParamsSnapshot { ..cloud_base };
+            let mut quantic_p = QuanticParamsSnapshot { ..quantic_base };
+            let mut stretch_p = StretchParamsSnapshot { ..stretch_base };
+
+            if self.mod_len > 0 {
+                global_norms[GlobalModParam::EngineMorph.index()] = base_morph;
+                global_norms[GlobalModParam::GrainMix.index()] = base_grain_mix;
+                global_norms[GlobalModParam::PostMix.index()] = base_post_mix;
+                global_norms[GlobalModParam::SoftClip.index()] = base_soft_clip;
+                global_norms[GlobalModParam::OutputDb.index()] = ((base_out_db + 24.0) / 36.0).clamp(0.0, 1.0);
+                global_norms[GlobalModParam::CloudGrains.index()] = ((cloud_base.max_grains as f32 - 1.0) / 63.0).clamp(0.0, 1.0);
+                global_norms[GlobalModParam::CloudSize.index()] = ((cloud_base.size_ms - 8.0) / 492.0).clamp(0.0, 1.0);
+                global_norms[GlobalModParam::CloudPosition.index()] = cloud_base.position;
+                global_norms[GlobalModParam::CloudSpray.index()] = cloud_base.spray;
+                global_norms[GlobalModParam::CloudPitch.index()] = ((cloud_base.pitch + 24.0) / 48.0).clamp(0.0, 1.0);
+                global_norms[GlobalModParam::CloudPitchSpray.index()] = cloud_base.pitch_spray;
+                global_norms[GlobalModParam::CloudReverse.index()] = cloud_base.reverse;
+                global_norms[GlobalModParam::CloudSpread.index()] = cloud_base.spread;
+                global_norms[GlobalModParam::CloudFeedback.index()] = (cloud_base.feedback / 0.92).clamp(0.0, 1.0);
+                global_norms[GlobalModParam::CloudTone.index()] = (cloud_base.tone * 0.5 + 0.5).clamp(0.0, 1.0);
+                global_norms[GlobalModParam::QuanticPlayhead.index()] = quantic_base.playhead;
+                global_norms[GlobalModParam::QuanticSpeed.index()] = ((quantic_base.speed + 2.0) / 4.0).clamp(0.0, 1.0);
+                global_norms[GlobalModParam::QuanticSize.index()] = ((quantic_base.size_ms - 6.0) / 494.0).clamp(0.0, 1.0);
+                global_norms[GlobalModParam::QuanticDensity.index()] = ((quantic_base.density - 2.0) / 78.0).clamp(0.0, 1.0);
+                global_norms[GlobalModParam::QuanticJitter.index()] = quantic_base.jitter;
+                global_norms[GlobalModParam::QuanticPitch.index()] = ((quantic_base.pitch + 24.0) / 48.0).clamp(0.0, 1.0);
+                global_norms[GlobalModParam::QuanticPitchJitter.index()] = quantic_base.pitch_jitter;
+                global_norms[GlobalModParam::QuanticReverse.index()] = quantic_base.reverse;
+                global_norms[GlobalModParam::QuanticSpread.index()] = quantic_base.spread;
+                global_norms[GlobalModParam::QuanticTone.index()] = (quantic_base.tone * 0.5 + 0.5).clamp(0.0, 1.0);
+                global_norms[GlobalModParam::StretchFactor.index()] = ((stretch_base.factor - 2.0) / 98.0).clamp(0.0, 1.0);
+                global_norms[GlobalModParam::StretchPosition.index()] = stretch_base.position;
+                global_norms[GlobalModParam::StretchBlur.index()] = stretch_base.blur;
+                global_norms[GlobalModParam::StretchShift.index()] = ((stretch_base.shift + 12.0) / 24.0).clamp(0.0, 1.0);
+                global_norms[GlobalModParam::StretchShimmer.index()] = (stretch_base.shimmer * 0.5 + 0.5).clamp(0.0, 1.0);
+                global_norms[GlobalModParam::StretchGate.index()] = stretch_base.gate;
+                global_norms[GlobalModParam::StretchTilt.index()] = (stretch_base.tilt * 0.5 + 0.5).clamp(0.0, 1.0);
+                global_norms[GlobalModParam::StretchWidth.index()] = stretch_base.width;
+
+                let empty_fx: &[(u64, f32, [f32; 8])] = &[];
+                let mr = &self.mod_routes;
+                let ml = self.mod_len;
+                let mo = |g: GlobalModParam| eval_global_offset(mr, ml, g, &macros, env_val, &global_norms, empty_fx);
+
+                morph = (base_morph + mo(GlobalModParam::EngineMorph)).clamp(0.0, 1.0);
+                grain_mix = (base_grain_mix + mo(GlobalModParam::GrainMix)).clamp(0.0, 1.0);
+                post_mix = (base_post_mix + mo(GlobalModParam::PostMix)).clamp(0.0, 1.0);
+                soft_clip = (base_soft_clip + mo(GlobalModParam::SoftClip)).clamp(0.0, 1.0);
+                out_db = (base_out_db + mo(GlobalModParam::OutputDb) * 36.0).clamp(-24.0, 12.0);
+
+                cloud_p.max_grains = ((cloud_base.max_grains as f32 + mo(GlobalModParam::CloudGrains) * 63.0).round() as i32).clamp(1, 64) as usize;
+                cloud_p.size_ms = (cloud_base.size_ms + mo(GlobalModParam::CloudSize) * 492.0).clamp(8.0, 500.0);
+                cloud_p.position = (cloud_base.position + mo(GlobalModParam::CloudPosition)).clamp(0.0, 1.0);
+                cloud_p.spray = (cloud_base.spray + mo(GlobalModParam::CloudSpray)).clamp(0.0, 1.0);
+                cloud_p.pitch = (cloud_base.pitch + mo(GlobalModParam::CloudPitch) * 48.0).clamp(-24.0, 24.0);
+                cloud_p.pitch_spray = (cloud_base.pitch_spray + mo(GlobalModParam::CloudPitchSpray)).clamp(0.0, 1.0);
+                cloud_p.reverse = (cloud_base.reverse + mo(GlobalModParam::CloudReverse)).clamp(0.0, 1.0);
+                cloud_p.spread = (cloud_base.spread + mo(GlobalModParam::CloudSpread)).clamp(0.0, 1.0);
+                cloud_p.feedback = (cloud_base.feedback + mo(GlobalModParam::CloudFeedback) * 0.92).clamp(0.0, 0.92);
+                cloud_p.tone = (cloud_base.tone + mo(GlobalModParam::CloudTone) * 2.0).clamp(-1.0, 1.0);
+
+                quantic_p.playhead = (quantic_base.playhead + mo(GlobalModParam::QuanticPlayhead)).clamp(0.0, 1.0);
+                quantic_p.speed = (quantic_base.speed + mo(GlobalModParam::QuanticSpeed) * 4.0).clamp(-2.0, 2.0);
+                quantic_p.size_ms = (quantic_base.size_ms + mo(GlobalModParam::QuanticSize) * 494.0).clamp(6.0, 500.0);
+                quantic_p.density = (quantic_base.density + mo(GlobalModParam::QuanticDensity) * 78.0).clamp(2.0, 80.0);
+                quantic_p.jitter = (quantic_base.jitter + mo(GlobalModParam::QuanticJitter)).clamp(0.0, 1.0);
+                quantic_p.pitch = (quantic_base.pitch + mo(GlobalModParam::QuanticPitch) * 48.0).clamp(-24.0, 24.0);
+                quantic_p.pitch_jitter = (quantic_base.pitch_jitter + mo(GlobalModParam::QuanticPitchJitter)).clamp(0.0, 1.0);
+                quantic_p.reverse = (quantic_base.reverse + mo(GlobalModParam::QuanticReverse)).clamp(0.0, 1.0);
+                quantic_p.spread = (quantic_base.spread + mo(GlobalModParam::QuanticSpread)).clamp(0.0, 1.0);
+                quantic_p.tone = (quantic_base.tone + mo(GlobalModParam::QuanticTone) * 2.0).clamp(-1.0, 1.0);
+
+                stretch_p.factor = (stretch_base.factor + mo(GlobalModParam::StretchFactor) * 98.0).clamp(2.0, 100.0);
+                stretch_p.position = (stretch_base.position + mo(GlobalModParam::StretchPosition)).clamp(0.0, 1.0);
+                stretch_p.blur = (stretch_base.blur + mo(GlobalModParam::StretchBlur)).clamp(0.0, 1.0);
+                stretch_p.shift = (stretch_base.shift + mo(GlobalModParam::StretchShift) * 24.0).clamp(-12.0, 12.0);
+                stretch_p.shimmer = (stretch_base.shimmer + mo(GlobalModParam::StretchShimmer) * 2.0).clamp(-1.0, 1.0);
+                stretch_p.gate = (stretch_base.gate + mo(GlobalModParam::StretchGate)).clamp(0.0, 1.0);
+                stretch_p.tilt = (stretch_base.tilt + mo(GlobalModParam::StretchTilt) * 2.0).clamp(-1.0, 1.0);
+                stretch_p.width = (stretch_base.width + mo(GlobalModParam::StretchWidth)).clamp(0.0, 1.0);
+            }
 
             self.cloud_buffer.push(dry_l, dry_r);
             self.quantic_buffer.push(dry_l, dry_r);
@@ -461,23 +622,54 @@ impl Plugin for OfvGrain {
             let stage1_l = dry_l * dry_g + eng_l * wet_g;
             let stage1_r = dry_r * dry_g + eng_r * wet_g;
 
-            // Stage 2: Independent unlimited dynamic FX card rack
-            let (post_l, post_r) = self.rack.process_sample(
-                stage1_l,
-                stage1_r,
-                &aux_bus,
-                bpm,
-                sample_pos_cur,
-                &self.midi_state,
-                &self.telemetry,
-            );
-            let out_gain = util::db_to_gain_fast(self.params.output_db.smoothed.next());
-            let mixed_l = (stage1_l * (1.0 - post_mix) + post_l * post_mix) * out_gain;
-            let mixed_r = (stage1_r * (1.0 - post_mix) + post_r * post_mix) * out_gain;
+            // Stage 2: Independent unlimited dynamic FX card rack (with click-free Rack Bypass)
+            let eff_post_mix = post_mix * (1.0 - self.rack_bypass_env);
+            let (post_l, post_r) = if eff_post_mix > 0.0005 {
+                self.rack.process_sample_full(
+                    stage1_l,
+                    stage1_r,
+                    &aux_bus,
+                    bpm,
+                    sample_pos_cur,
+                    &self.midi_state,
+                    os_mode,
+                    &self.mod_routes,
+                    self.mod_len,
+                    &macros,
+                    env_val,
+                    &global_norms,
+                    &self.telemetry,
+                )
+            } else {
+                (stage1_l, stage1_r)
+            };
+            let out_gain = util::db_to_gain_fast(out_db);
+            let mixed_l = (stage1_l * (1.0 - eff_post_mix) + post_l * eff_post_mix) * out_gain;
+            let mixed_r = (stage1_r * (1.0 - eff_post_mix) + post_r * eff_post_mix) * out_gain;
 
             let (dc_l, dc_r) = self.dc_blocker.process(mixed_l, mixed_r);
-            let out_l = if dc_l.is_finite() { dc_l } else { 0.0 };
-            let out_r = if dc_r.is_finite() { dc_r } else { 0.0 };
+            let (mut wet_l, mut wet_r) = if soft_clip > 0.001 {
+                let mut ca = 0.0_f32;
+                let (cl, cr) = self.master_os.process(os_mode, dc_l, dc_r, |sl, sr| {
+                    let (ol, al) = soft_clip_sample(sl, soft_clip);
+                    let (or, ar) = soft_clip_sample(sr, soft_clip);
+                    ca = ca.max(al.max(ar));
+                    (ol, or)
+                });
+                clip_act_max = clip_act_max.max(ca);
+                (cl, cr)
+            } else {
+                (dc_l, dc_r)
+            };
+            if !wet_l.is_finite() {
+                wet_l = 0.0;
+            }
+            if !wet_r.is_finite() {
+                wet_r = 0.0;
+            }
+            // Click-free global Master Bypass crossfade
+            let out_l = wet_l * (1.0 - self.master_bypass_env) + dry_l * self.master_bypass_env;
+            let out_r = wet_r * (1.0 - self.master_bypass_env) + dry_r * self.master_bypass_env;
             let clip_flag = if out_l.abs() >= 1.0 || out_r.abs() >= 1.0 {
                 1.0
             } else {
@@ -531,6 +723,13 @@ impl Plugin for OfvGrain {
         self.telemetry
             .energy_treble
             .store((self.env_treble * 5.8).clamp(0.0, 1.0), Ordering::Relaxed);
+        self.telemetry
+            .env_follow_val
+            .store((self.env_follow * 1.45).clamp(0.0, 1.0), Ordering::Relaxed);
+        let prev_clip_act = self.telemetry.soft_clip_activity.load(Ordering::Relaxed);
+        self.telemetry
+            .soft_clip_activity
+            .store(prev_clip_act.max(clip_act_max), Ordering::Relaxed);
         let mut aux_mask = 0u32;
         for (k, &pk) in aux_peaks.iter().enumerate() {
             if pk > 1e-4 {

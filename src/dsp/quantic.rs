@@ -44,6 +44,7 @@ impl Default for QuanticGrain {
     }
 }
 
+#[derive(Clone, Copy)]
 pub struct QuanticParamsSnapshot {
     pub playhead: f32,
     pub speed: f32,

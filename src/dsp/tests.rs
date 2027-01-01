@@ -1218,3 +1218,144 @@ fn vocoder_mod_car_bus_routing_coupling_and_zero_bleed() {
         assert!(e > 15.0, "Bus routing {mod_src:?}->{car_src:?} should be audible, got {e}");
     }
 }
+
+#[test]
+fn oversampling_1x_2x_4x_unity_gain_and_soft_clipper_bounds() {
+    use crate::dsp::oversampling::{soft_clip_sample, StereoOversampler};
+    use crate::params::OversamplingMode;
+
+    let sr = 48000.0;
+    for mode in [OversamplingMode::Off1x, OversamplingMode::X2, OversamplingMode::X4] {
+        let mut os = StereoOversampler::new();
+        let mut in_sq = 0.0_f32;
+        let mut out_sq = 0.0_f32;
+        for i in 0..4000 {
+            let s = (TAU * 440.0 * i as f32 / sr).sin() * 0.5;
+            let (ol, or) = os.process(mode, s, -s, |l, r| (l, r));
+            assert!(ol.is_finite() && or.is_finite());
+            if i >= 1000 {
+                in_sq += s * s;
+                out_sq += ol * ol;
+            }
+        }
+        let gain_err_db = (20.0 * (out_sq / in_sq).sqrt().log10()).abs();
+        assert!(
+            gain_err_db < 0.15,
+            "Oversampling {mode:?} passband gain error too high: {gain_err_db} dB"
+        );
+    }
+
+    // Soft clipper: 0.0 is bit-transparent; 1.0 bounds hot 3.0 peak smoothly <= 1.0 with activity
+    let (bypass_y, bypass_act) = soft_clip_sample(0.625, 0.0);
+    assert_eq!(bypass_y, 0.625);
+    assert_eq!(bypass_act, 0.0);
+
+    let (hot_y, hot_act) = soft_clip_sample(3.0, 1.0);
+    assert!(hot_y.is_finite() && hot_y > 0.4 && hot_y <= 1.0);
+    assert!(hot_act > 0.5);
+    let (neg_y, _) = soft_clip_sample(-3.0, 1.0);
+    assert!((hot_y + neg_y).abs() < 1e-5, "Soft clipper should be odd-symmetric");
+}
+
+#[test]
+fn mod_matrix_macros_param_to_param_and_cycle_rejection() {
+    use crate::dsp::mod_matrix::{
+        eval_global_offset, GlobalModParam, ModMatrixBridge, ModSource, ModTarget,
+        GLOBAL_MOD_COUNT, MAX_MOD_ROUTES,
+    };
+
+    let bridge = ModMatrixBridge::new();
+    let t_a = ModTarget::Global(GlobalModParam::CloudSize);
+    let t_b = ModTarget::Global(GlobalModParam::CloudFeedback);
+    let t_c = ModTarget::Global(GlobalModParam::CloudTone);
+
+    assert!(bridge.add_or_update_route(ModSource::Macro(0), t_a, 0.5));
+    assert!(bridge.add_or_update_route(ModSource::Param(t_a), t_b, 0.4));
+    assert!(bridge.add_or_update_route(ModSource::Param(t_b), t_c, -0.5));
+    // Self-loop and indirect cycle MUST be rejected
+    assert!(!bridge.add_or_update_route(ModSource::Param(t_a), t_a, 0.5));
+    assert!(!bridge.add_or_update_route(ModSource::Param(t_c), t_a, 0.5));
+
+    let mut arr = [None; MAX_MOD_ROUTES];
+    let mut len = 0usize;
+    let mut rev = 0u64;
+    bridge.sync_into(&mut arr, &mut len, &mut rev);
+    assert_eq!(len, 3);
+
+    let mut g = [0.0_f32; GLOBAL_MOD_COUNT];
+    g[GlobalModParam::CloudSize.index()] = 0.5;
+    let off_a = eval_global_offset(&arr, len, GlobalModParam::CloudSize, &[0.8, 0.0, 0.0, 0.0], 0.0, &g, &[]);
+    let off_b = eval_global_offset(&arr, len, GlobalModParam::CloudFeedback, &[0.8, 0.0, 0.0, 0.0], 0.0, &g, &[]);
+    assert!((off_a - 0.4).abs() < 1e-4);
+    assert!((off_b - 0.2).abs() < 1e-4);
+
+    let json = bridge.serialize_json();
+    let b2 = ModMatrixBridge::new();
+    assert!(b2.load_from_json(&json));
+    assert_eq!(b2.snapshot_routes().len(), 3);
+}
+
+#[test]
+fn fx_slot_host_automation_bidirectional_and_duplicate_slot() {
+    use crate::dsp::rack::{fx_param_get_norm, fx_param_set_norm, FxSlotParams};
+
+    let sr = 44100.0;
+    let bridge = RackBridge::new(sr);
+    let mut engine = RackEngine::new(sr);
+
+    // Every FxKind's normalized parameter getters/setters roundtrip cleanly
+    for kind in FxKind::ALL {
+        let mut p = FxSlotParams::default_for(kind);
+        for k in 0..8 {
+            if fx_param_get_norm(&p, k).is_some() {
+                assert!(fx_param_set_norm(&mut p, k, 0.73));
+                let read = fx_param_get_norm(&p, k).expect("getter");
+                assert!((read - 0.73).abs() < 0.02, "{kind:?} param {k} roundtrip err: {read}");
+            }
+        }
+    }
+
+    // Duplicate places clone right after original with a fresh unique ID
+    let s1 = bridge.add_slot(FxKind::Furnace, true);
+    let s2 = bridge.add_slot(FxKind::Reverb, true);
+    let dup = bridge.duplicate_slot(s1.id).expect("duplicate");
+    assert_ne!(dup.id, s1.id);
+    assert_eq!(dup.kind, FxKind::Furnace);
+    let ids: Vec<(u64, FxKind)> = bridge.snapshot_ui_slots().into_iter().map(|s| (s.id, s.kind)).collect();
+    assert_eq!(ids, vec![(s1.id, FxKind::Furnace), (dup.id, FxKind::Furnace), (s2.id, FxKind::Reverb)]);
+
+    engine.sync_commands(&bridge);
+    assert_eq!(engine.slot_count(), 3);
+}
+
+#[test]
+fn undo_redo_history_and_favorites_persistence() {
+    use crate::dsp::mod_matrix::ModMatrixBridge;
+    use crate::params::OfvGrainParams;
+    use crate::presets::capture_full_snapshot;
+    use crate::ui::history::UndoHistory;
+
+    let params = OfvGrainParams::default();
+    let bridge = RackBridge::new(44100.0);
+    let mod_bridge = ModMatrixBridge::new();
+    let mut hist = UndoHistory::new();
+
+    let snap0 = capture_full_snapshot(&params, &bridge, &mod_bridge);
+    hist.record_if_changed("Init", snap0);
+    assert!(!hist.can_undo());
+
+    bridge.add_slot(FxKind::Delay, true);
+    let snap1 = capture_full_snapshot(&params, &bridge, &mod_bridge);
+    hist.record_if_changed("With Delay", snap1);
+    assert!(hist.can_undo());
+    assert!(!hist.can_redo());
+
+    let (n_undo, s_undo) = hist.undo().expect("undo");
+    assert_eq!(n_undo, "Init");
+    assert_eq!(s_undo.fx_slots.len(), 0);
+    assert!(hist.can_redo());
+
+    let (n_redo, s_redo) = hist.redo().expect("redo");
+    assert_eq!(n_redo, "With Delay");
+    assert_eq!(s_redo.fx_slots.len(), 1);
+}

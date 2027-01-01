@@ -5,12 +5,17 @@ use crate::dsp::fx_extra::{
     ResonatorFx, ResonatorParams, VocoderFx, VocoderParams,
 };
 use crate::dsp::midi::MidiState;
+use crate::dsp::mod_matrix::{
+    eval_target_offset_arr, ModRoute, ModTarget, GLOBAL_MOD_COUNT, MAX_MOD_ROUTES,
+};
 use crate::dsp::post::{
     DelayFx, DelayParams, FurnaceFx, FurnaceParams, GrainDelayFx, GrainDelayParams, ModSpaceFx,
     ModSpaceParams, ReverbFx, ReverbParams, ShaperFx, ShaperParams,
 };
+use crate::params::{OfvGrainParams, OversamplingMode};
 use crate::telemetry::UiTelemetry;
 use atomic_float::AtomicF32;
+use nih_plug::prelude::ParamSetter;
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -203,8 +208,258 @@ impl FxInstance {
     }
 }
 
+#[inline]
+fn lin_to_norm(v: f32, min: f32, max: f32) -> f32 {
+    ((v - min) / (max - min).max(1e-6)).clamp(0.0, 1.0)
+}
+
+#[inline]
+fn norm_to_lin(n: f32, min: f32, max: f32) -> f32 {
+    min + n.clamp(0.0, 1.0) * (max - min)
+}
+
+#[inline]
+fn log_to_norm(v: f32, min: f32, max: f32) -> f32 {
+    let lo = min.max(1e-3).ln();
+    let hi = max.max(min + 1e-3).ln();
+    ((v.clamp(min, max).ln() - lo) / (hi - lo).max(1e-6)).clamp(0.0, 1.0)
+}
+
+#[inline]
+fn norm_to_log(n: f32, min: f32, max: f32) -> f32 {
+    let lo = min.max(1e-3).ln();
+    let hi = max.max(min + 1e-3).ln();
+    (lo + n.clamp(0.0, 1.0) * (hi - lo)).exp().clamp(min, max)
+}
+
+/// Normalized `[0.0, 1.0]` read accessor matching the exact knob ranges in `rack_ui.rs`.
+pub fn fx_param_get_norm(params: &FxSlotParams, k: usize) -> Option<f32> {
+    match (params, k) {
+        (FxSlotParams::Databend(p), 0) => Some(p.paint_amt.clamp(0.0, 1.0)),
+        (FxSlotParams::Databend(p), 1) => Some(p.telecom_amt.clamp(0.0, 1.0)),
+        (FxSlotParams::Databend(p), 2) => Some(p.telecom_loss.clamp(0.0, 1.0)),
+        (FxSlotParams::Databend(p), 3) => Some(p.decimate.clamp(0.0, 1.0)),
+        (FxSlotParams::Databend(p), 4) => Some(p.bitcrush.clamp(0.0, 1.0)),
+        (FxSlotParams::Databend(p), 5) => Some(p.futility.clamp(0.0, 1.0)),
+        (FxSlotParams::Databend(p), 6) => Some(p.bitrot.clamp(0.0, 1.0)),
+        (FxSlotParams::Databend(p), 7) => Some(lin_to_norm(p.pitch_st, -12.0, 12.0)),
+
+        (FxSlotParams::Furnace(p), 0) => Some(p.drive.clamp(0.0, 1.0)),
+        (FxSlotParams::Furnace(p), 1) => Some(lin_to_norm(p.bias, -1.0, 1.0)),
+        (FxSlotParams::Furnace(p), 2) => Some(lin_to_norm(p.feedback, 0.0, 0.72)),
+
+        (FxSlotParams::Delay(p), 0) => Some(lin_to_norm(p.feedback, 0.0, 0.94)),
+        (FxSlotParams::Delay(p), 1) => Some(p.pingpong.clamp(0.0, 1.0)),
+        (FxSlotParams::Delay(p), 2) => Some(p.damp.clamp(0.0, 1.0)),
+        (FxSlotParams::Delay(p), 3) => Some(p.wow.clamp(0.0, 1.0)),
+        (FxSlotParams::Delay(p), 4) => Some(p.duck.clamp(0.0, 1.0)),
+        (FxSlotParams::Delay(p), 5) => Some(log_to_norm(p.rate_hz, 0.5, 20.0)),
+
+        (FxSlotParams::GrainDelay(p), 0) => Some(lin_to_norm(p.size_ms, 15.0, 280.0)),
+        (FxSlotParams::GrainDelay(p), 1) => Some(lin_to_norm(p.pitch, -24.0, 24.0)),
+        (FxSlotParams::GrainDelay(p), 2) => Some(lin_to_norm(p.feedback, 0.0, 0.86)),
+        (FxSlotParams::GrainDelay(p), 3) => Some(p.scatter.clamp(0.0, 1.0)),
+        (FxSlotParams::GrainDelay(p), 4) => Some(p.reverse.clamp(0.0, 1.0)),
+        (FxSlotParams::GrainDelay(p), 5) => Some(log_to_norm(p.rate_hz, 0.5, 20.0)),
+
+        (FxSlotParams::Reverb(p), 0) => Some(lin_to_norm(p.size, 0.1, 1.0)),
+        (FxSlotParams::Reverb(p), 1) => Some(lin_to_norm(p.decay, 0.1, 1.0)),
+        (FxSlotParams::Reverb(p), 2) => Some(p.damp.clamp(0.0, 1.0)),
+        (FxSlotParams::Reverb(p), 3) => Some(p.shimmer.clamp(0.0, 1.0)),
+        (FxSlotParams::Reverb(p), 4) => Some(p.modulation.clamp(0.0, 1.0)),
+        (FxSlotParams::Reverb(p), 5) => Some(lin_to_norm(p.predelay_ms, 0.0, 120.0)),
+
+        (FxSlotParams::ModSpace(p), 0) => Some(lin_to_norm(p.rate, 0.05, 8.0)),
+        (FxSlotParams::ModSpace(p), 1) => Some(p.depth.clamp(0.0, 1.0)),
+        (FxSlotParams::ModSpace(p), 2) => Some(lin_to_norm(p.feedback, 0.0, 0.85)),
+        (FxSlotParams::ModSpace(p), 3) => Some(lin_to_norm(p.tone, -1.0, 1.0)),
+        (FxSlotParams::ModSpace(p), 4) => Some(lin_to_norm(p.width, 0.0, 2.0)),
+
+        (FxSlotParams::Shaper(p), 0) => Some(p.time_depth.clamp(0.0, 1.0)),
+        (FxSlotParams::Shaper(p), 1) => Some(p.vol_depth.clamp(0.0, 1.0)),
+        (FxSlotParams::Shaper(p), 2) => Some(p.smooth.clamp(0.0, 1.0)),
+        (FxSlotParams::Shaper(p), 3) => Some(p.retrig_rate.clamp(0.0, 1.0)),
+        (FxSlotParams::Shaper(p), 4) => Some(p.res_tone.clamp(0.0, 1.0)),
+
+        (FxSlotParams::Resonator(p), 0) => Some(lin_to_norm(p.note, 24.0, 84.0)),
+        (FxSlotParams::Resonator(p), 1) => Some(lin_to_norm(p.decay, 0.05, 0.96)),
+        (FxSlotParams::Resonator(p), 2) => Some(lin_to_norm(p.damp, 0.0, 0.95)),
+        (FxSlotParams::Resonator(p), 3) => Some(p.spread.clamp(0.0, 1.0)),
+        (FxSlotParams::Resonator(p), 4) => Some(log_to_norm(p.disp_freq, 40.0, 8000.0)),
+        (FxSlotParams::Resonator(p), 5) => Some(p.disp_amt.clamp(0.0, 1.0)),
+        (FxSlotParams::Resonator(p), 6) => Some(p.disp_pinch.clamp(0.0, 1.0)),
+
+        (FxSlotParams::MorphFilter(p), 0) => Some(log_to_norm(p.cutoff, 40.0, 18000.0)),
+        (FxSlotParams::MorphFilter(p), 1) => Some(p.morph.clamp(0.0, 1.0)),
+        (FxSlotParams::MorphFilter(p), 2) => Some(lin_to_norm(p.resonance, 0.0, 0.93)),
+        (FxSlotParams::MorphFilter(p), 3) => Some(p.drive.clamp(0.0, 1.0)),
+        (FxSlotParams::MorphFilter(p), 4) => Some(lin_to_norm(p.env_amt, -1.0, 1.0)),
+        (FxSlotParams::MorphFilter(p), 5) => Some(p.lfo_depth.clamp(0.0, 1.0)),
+
+        (FxSlotParams::Vocoder(p), 0) => Some(lin_to_norm(p.bands, 8.0, 40.0)),
+        (FxSlotParams::Vocoder(p), 1) => Some(lin_to_norm(p.bandwidth, 0.15, 1.0)),
+        (FxSlotParams::Vocoder(p), 2) => Some(lin_to_norm(p.formant, -12.0, 12.0)),
+        (FxSlotParams::Vocoder(p), 3) => Some(p.hold.clamp(0.0, 1.0)),
+        (FxSlotParams::Vocoder(p), 4) => Some(p.release.clamp(0.0, 1.0)),
+        (FxSlotParams::Vocoder(p), 5) => Some(p.unvoiced.clamp(0.0, 1.0)),
+        (FxSlotParams::Vocoder(p), 6) => Some(p.unison.clamp(0.0, 1.0)),
+        (FxSlotParams::Vocoder(p), 7) => Some(p.stereo_width.clamp(0.0, 1.0)),
+
+        (FxSlotParams::Dynamics(p), 0) => Some(p.depth.clamp(0.0, 1.0)),
+        (FxSlotParams::Dynamics(p), 1) => Some(p.time.clamp(0.0, 1.0)),
+        (FxSlotParams::Dynamics(p), 2) => Some(p.upward.clamp(0.0, 1.0)),
+        (FxSlotParams::Dynamics(p), 3) => Some(p.downward.clamp(0.0, 1.0)),
+        (FxSlotParams::Dynamics(p), 4) => Some(lin_to_norm(p.low_gain, -12.0, 12.0)),
+        (FxSlotParams::Dynamics(p), 5) => Some(lin_to_norm(p.mid_gain, -12.0, 12.0)),
+        (FxSlotParams::Dynamics(p), 6) => Some(lin_to_norm(p.high_gain, -12.0, 12.0)),
+        (FxSlotParams::Dynamics(p), 7) => Some(lin_to_norm(p.punch, -1.0, 1.0)),
+
+        (FxSlotParams::PitchFreq(p), 0) => Some(lin_to_norm(p.pitch_st, -12.0, 12.0)),
+        (FxSlotParams::PitchFreq(p), 1) => Some(lin_to_norm(p.formant_st, -12.0, 12.0)),
+        (FxSlotParams::PitchFreq(p), 2) => Some(lin_to_norm(p.freq_hz, -500.0, 500.0)),
+        (FxSlotParams::PitchFreq(p), 3) => Some(p.ring_amt.clamp(0.0, 1.0)),
+        (FxSlotParams::PitchFreq(p), 4) => Some(p.drive.clamp(0.0, 1.0)),
+        (FxSlotParams::PitchFreq(p), 5) => Some(p.stereo_shift.clamp(0.0, 1.0)),
+
+        _ => None,
+    }
+}
+
+/// Normalized `[0.0, 1.0]` write accessor matching the exact knob ranges in `rack_ui.rs`.
+pub fn fx_param_set_norm(params: &mut FxSlotParams, k: usize, norm: f32) -> bool {
+    let n = norm.clamp(0.0, 1.0);
+    match (params, k) {
+        (FxSlotParams::Databend(p), 0) => p.paint_amt = n,
+        (FxSlotParams::Databend(p), 1) => p.telecom_amt = n,
+        (FxSlotParams::Databend(p), 2) => p.telecom_loss = n,
+        (FxSlotParams::Databend(p), 3) => p.decimate = n,
+        (FxSlotParams::Databend(p), 4) => p.bitcrush = n,
+        (FxSlotParams::Databend(p), 5) => p.futility = n,
+        (FxSlotParams::Databend(p), 6) => p.bitrot = n,
+        (FxSlotParams::Databend(p), 7) => p.pitch_st = norm_to_lin(n, -12.0, 12.0),
+
+        (FxSlotParams::Furnace(p), 0) => p.drive = n,
+        (FxSlotParams::Furnace(p), 1) => p.bias = norm_to_lin(n, -1.0, 1.0),
+        (FxSlotParams::Furnace(p), 2) => p.feedback = norm_to_lin(n, 0.0, 0.72),
+
+        (FxSlotParams::Delay(p), 0) => p.feedback = norm_to_lin(n, 0.0, 0.94),
+        (FxSlotParams::Delay(p), 1) => p.pingpong = n,
+        (FxSlotParams::Delay(p), 2) => p.damp = n,
+        (FxSlotParams::Delay(p), 3) => p.wow = n,
+        (FxSlotParams::Delay(p), 4) => p.duck = n,
+        (FxSlotParams::Delay(p), 5) => p.rate_hz = norm_to_log(n, 0.5, 20.0),
+
+        (FxSlotParams::GrainDelay(p), 0) => p.size_ms = norm_to_lin(n, 15.0, 280.0),
+        (FxSlotParams::GrainDelay(p), 1) => p.pitch = norm_to_lin(n, -24.0, 24.0),
+        (FxSlotParams::GrainDelay(p), 2) => p.feedback = norm_to_lin(n, 0.0, 0.86),
+        (FxSlotParams::GrainDelay(p), 3) => p.scatter = n,
+        (FxSlotParams::GrainDelay(p), 4) => p.reverse = n,
+        (FxSlotParams::GrainDelay(p), 5) => p.rate_hz = norm_to_log(n, 0.5, 20.0),
+
+        (FxSlotParams::Reverb(p), 0) => p.size = norm_to_lin(n, 0.1, 1.0),
+        (FxSlotParams::Reverb(p), 1) => p.decay = norm_to_lin(n, 0.1, 1.0),
+        (FxSlotParams::Reverb(p), 2) => p.damp = n,
+        (FxSlotParams::Reverb(p), 3) => p.shimmer = n,
+        (FxSlotParams::Reverb(p), 4) => p.modulation = n,
+        (FxSlotParams::Reverb(p), 5) => p.predelay_ms = norm_to_lin(n, 0.0, 120.0),
+
+        (FxSlotParams::ModSpace(p), 0) => p.rate = norm_to_lin(n, 0.05, 8.0),
+        (FxSlotParams::ModSpace(p), 1) => p.depth = n,
+        (FxSlotParams::ModSpace(p), 2) => p.feedback = norm_to_lin(n, 0.0, 0.85),
+        (FxSlotParams::ModSpace(p), 3) => p.tone = norm_to_lin(n, -1.0, 1.0),
+        (FxSlotParams::ModSpace(p), 4) => p.width = norm_to_lin(n, 0.0, 2.0),
+
+        (FxSlotParams::Shaper(p), 0) => p.time_depth = n,
+        (FxSlotParams::Shaper(p), 1) => p.vol_depth = n,
+        (FxSlotParams::Shaper(p), 2) => p.smooth = n,
+        (FxSlotParams::Shaper(p), 3) => p.retrig_rate = n,
+        (FxSlotParams::Shaper(p), 4) => p.res_tone = n,
+
+        (FxSlotParams::Resonator(p), 0) => p.note = norm_to_lin(n, 24.0, 84.0),
+        (FxSlotParams::Resonator(p), 1) => p.decay = norm_to_lin(n, 0.05, 0.96),
+        (FxSlotParams::Resonator(p), 2) => p.damp = norm_to_lin(n, 0.0, 0.95),
+        (FxSlotParams::Resonator(p), 3) => p.spread = n,
+        (FxSlotParams::Resonator(p), 4) => p.disp_freq = norm_to_log(n, 40.0, 8000.0),
+        (FxSlotParams::Resonator(p), 5) => p.disp_amt = n,
+        (FxSlotParams::Resonator(p), 6) => p.disp_pinch = n,
+
+        (FxSlotParams::MorphFilter(p), 0) => p.cutoff = norm_to_log(n, 40.0, 18000.0),
+        (FxSlotParams::MorphFilter(p), 1) => p.morph = n,
+        (FxSlotParams::MorphFilter(p), 2) => p.resonance = norm_to_lin(n, 0.0, 0.93),
+        (FxSlotParams::MorphFilter(p), 3) => p.drive = n,
+        (FxSlotParams::MorphFilter(p), 4) => p.env_amt = norm_to_lin(n, -1.0, 1.0),
+        (FxSlotParams::MorphFilter(p), 5) => p.lfo_depth = n,
+
+        (FxSlotParams::Vocoder(p), 0) => p.bands = norm_to_lin(n, 8.0, 40.0),
+        (FxSlotParams::Vocoder(p), 1) => p.bandwidth = norm_to_lin(n, 0.15, 1.0),
+        (FxSlotParams::Vocoder(p), 2) => p.formant = norm_to_lin(n, -12.0, 12.0),
+        (FxSlotParams::Vocoder(p), 3) => p.hold = n,
+        (FxSlotParams::Vocoder(p), 4) => p.release = n,
+        (FxSlotParams::Vocoder(p), 5) => p.unvoiced = n,
+        (FxSlotParams::Vocoder(p), 6) => p.unison = n,
+        (FxSlotParams::Vocoder(p), 7) => p.stereo_width = n,
+
+        (FxSlotParams::Dynamics(p), 0) => p.depth = n,
+        (FxSlotParams::Dynamics(p), 1) => p.time = n,
+        (FxSlotParams::Dynamics(p), 2) => p.upward = n,
+        (FxSlotParams::Dynamics(p), 3) => p.downward = n,
+        (FxSlotParams::Dynamics(p), 4) => p.low_gain = norm_to_lin(n, -12.0, 12.0),
+        (FxSlotParams::Dynamics(p), 5) => p.mid_gain = norm_to_lin(n, -12.0, 12.0),
+        (FxSlotParams::Dynamics(p), 6) => p.high_gain = norm_to_lin(n, -12.0, 12.0),
+        (FxSlotParams::Dynamics(p), 7) => p.punch = norm_to_lin(n, -1.0, 1.0),
+
+        (FxSlotParams::PitchFreq(p), 0) => p.pitch_st = norm_to_lin(n, -12.0, 12.0),
+        (FxSlotParams::PitchFreq(p), 1) => p.formant_st = norm_to_lin(n, -12.0, 12.0),
+        (FxSlotParams::PitchFreq(p), 2) => p.freq_hz = norm_to_lin(n, -500.0, 500.0),
+        (FxSlotParams::PitchFreq(p), 3) => p.ring_amt = n,
+        (FxSlotParams::PitchFreq(p), 4) => p.drive = n,
+        (FxSlotParams::PitchFreq(p), 5) => p.stereo_shift = n,
+
+        _ => return false,
+    }
+    true
+}
+
+/// Mirror the first 8 dynamic FX slots into DAW-automatable host parameters.
+pub fn sync_rack_to_host_params(
+    rack_bridge: &RackBridge,
+    params: &OfvGrainParams,
+    setter: &ParamSetter,
+) {
+    let slots = rack_bridge.snapshot_ui_slots();
+    for (idx, slot) in slots.iter().take(8).enumerate() {
+        let Some(ap) = params.fx_slot_auto(idx) else {
+            continue;
+        };
+        if ap.enabled.value() != slot.enabled {
+            setter.begin_set_parameter(&ap.enabled);
+            setter.set_parameter(&ap.enabled, slot.enabled);
+            setter.end_set_parameter(&ap.enabled);
+        }
+        if (ap.mix.value() - slot.mix).abs() > 1e-4 {
+            setter.begin_set_parameter(&ap.mix);
+            setter.set_parameter_normalized(&ap.mix, slot.mix.clamp(0.0, 1.0));
+            setter.end_set_parameter(&ap.mix);
+        }
+        for k in 0..8 {
+            if let (Some(hp), Some(nv)) = (ap.param_by_idx(k), fx_param_get_norm(&slot.params, k)) {
+                if (hp.value() - nv).abs() > 1e-4 {
+                    setter.begin_set_parameter(hp);
+                    setter.set_parameter_normalized(hp, nv);
+                    setter.end_set_parameter(hp);
+                }
+            }
+        }
+    }
+}
+
 pub enum RackCommand {
     Add {
+        config: FxSlotConfig,
+        dsp: FxInstance,
+    },
+    InsertAt {
+        index: usize,
         config: FxSlotConfig,
         dsp: FxInstance,
     },
@@ -240,6 +495,7 @@ pub struct RackBridge {
     garbage: Mutex<Vec<FxInstance>>,
     ui_slots: Mutex<Vec<FxSlotConfig>>,
     next_id: AtomicU64,
+    revision: AtomicU64,
     sample_rate: AtomicF32,
 }
 
@@ -250,8 +506,14 @@ impl RackBridge {
             garbage: Mutex::new(Vec::with_capacity(8)),
             ui_slots: Mutex::new(default_initial_slots()),
             next_id: AtomicU64::new(2),
+            revision: AtomicU64::new(1),
             sample_rate: AtomicF32::new(sample_rate.max(8000.0)),
         }
+    }
+
+    #[inline]
+    pub fn revision(&self) -> u64 {
+        self.revision.load(Ordering::Acquire)
     }
 
     pub fn set_sample_rate(&self, sr: f32) {
@@ -298,7 +560,65 @@ impl RackBridge {
                 dsp,
             });
         }
+        self.revision.fetch_add(1, Ordering::Release);
         config
+    }
+
+    pub fn duplicate_slot(&self, id: u64) -> Option<FxSlotConfig> {
+        let (idx, mut cloned) = {
+            let slots = self.ui_slots.lock().ok()?;
+            let pos = slots.iter().position(|s| s.id == id)?;
+            (pos + 1, slots[pos].clone())
+        };
+        cloned.id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let dsp = FxInstance::new(cloned.kind, self.sample_rate());
+        if let Ok(mut slots) = self.ui_slots.lock() {
+            let ins = idx.min(slots.len());
+            slots.insert(ins, cloned.clone());
+        }
+        if let Ok(mut q) = self.cmd_queue.lock() {
+            q.push_back(RackCommand::InsertAt {
+                index: idx,
+                config: cloned.clone(),
+                dsp,
+            });
+        }
+        self.revision.fetch_add(1, Ordering::Release);
+        Some(cloned)
+    }
+
+    pub fn paste_slot_after(&self, after_id: Option<u64>, template: &FxSlotConfig) -> FxSlotConfig {
+        let idx = {
+            if let Ok(slots) = self.ui_slots.lock() {
+                if let Some(aid) = after_id {
+                    slots
+                        .iter()
+                        .position(|s| s.id == aid)
+                        .map(|p| p + 1)
+                        .unwrap_or(slots.len())
+                } else {
+                    slots.len()
+                }
+            } else {
+                0
+            }
+        };
+        let mut cloned = template.clone();
+        cloned.id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let dsp = FxInstance::new(cloned.kind, self.sample_rate());
+        if let Ok(mut slots) = self.ui_slots.lock() {
+            let ins = idx.min(slots.len());
+            slots.insert(ins, cloned.clone());
+        }
+        if let Ok(mut q) = self.cmd_queue.lock() {
+            q.push_back(RackCommand::InsertAt {
+                index: idx,
+                config: cloned.clone(),
+                dsp,
+            });
+        }
+        self.revision.fetch_add(1, Ordering::Release);
+        cloned
     }
 
     pub fn remove_slot(&self, id: u64) {
@@ -308,6 +628,7 @@ impl RackBridge {
         if let Ok(mut q) = self.cmd_queue.lock() {
             q.push_back(RackCommand::Remove { id });
         }
+        self.revision.fetch_add(1, Ordering::Release);
     }
 
     pub fn move_slot(&self, from: usize, to: usize) {
@@ -323,6 +644,7 @@ impl RackBridge {
         if let Ok(mut q) = self.cmd_queue.lock() {
             q.push_back(RackCommand::Move { from, to });
         }
+        self.revision.fetch_add(1, Ordering::Release);
     }
 
     pub fn update_slot(&self, slot: &FxSlotConfig) {
@@ -339,6 +661,20 @@ impl RackBridge {
                 params: slot.params.clone(),
                 eq: slot.eq,
             });
+        }
+        self.revision.fetch_add(1, Ordering::Release);
+    }
+
+    /// Update only the UI mirror from live DAW host automation (does not re-enqueue DSP command).
+    pub fn mirror_ui_from_host(&self, slot_idx: usize, norms: &[f32; 10]) {
+        if let Ok(mut slots) = self.ui_slots.lock() {
+            if let Some(slot) = slots.get_mut(slot_idx) {
+                slot.enabled = norms[0] >= 0.5;
+                slot.mix = norms[1].clamp(0.0, 1.0);
+                for k in 0..8 {
+                    let _ = fx_param_set_norm(&mut slot.params, k, norms[2 + k]);
+                }
+            }
         }
     }
 
@@ -366,6 +702,7 @@ impl RackBridge {
         if let Ok(mut q) = self.cmd_queue.lock() {
             q.push_back(RackCommand::ReplaceAll { slots: pairs });
         }
+        self.revision.fetch_add(1, Ordering::Release);
     }
 
     pub fn load_from_json(&self, json: &str) -> bool {
@@ -391,6 +728,11 @@ impl RackBridge {
                     RackCommand::Add { config, dsp } => {
                         let eq = Eq5Fx::new(self.sample_rate());
                         engine.slots.push(ActiveSlot { config, dsp, eq });
+                    }
+                    RackCommand::InsertAt { index, config, dsp } => {
+                        let eq = Eq5Fx::new(self.sample_rate());
+                        let ins = index.min(engine.slots.len());
+                        engine.slots.insert(ins, ActiveSlot { config, dsp, eq });
                     }
                     RackCommand::Remove { id } => {
                         if let Some(idx) = engine.slots.iter().position(|s| s.config.id == id) {
@@ -491,9 +833,101 @@ impl RackEngine {
         self.slots.len()
     }
 
+    /// Applies DAW host automation changes from `fx_s0..fx_s7` into live rack slots (zero alloc).
+    pub fn apply_host_automation(
+        &mut self,
+        params: &OfvGrainParams,
+        last_host: &mut [[f32; 10]; 8],
+        sync_baseline: bool,
+        telemetry: &UiTelemetry,
+    ) {
+        let mut any_changed = false;
+        let count = self.slots.len().min(8);
+        for s in 0..count {
+            let Some(ap) = params.fx_slot_auto(s) else {
+                continue;
+            };
+            let cur_en = if ap.enabled.value() { 1.0 } else { 0.0 };
+            let cur_mix = ap.mix.smoothed.next().clamp(0.0, 1.0);
+            let mut cur = [0.0_f32; 10];
+            cur[0] = cur_en;
+            cur[1] = cur_mix;
+            for k in 0..8 {
+                cur[2 + k] = ap.param_by_idx(k).map(|p| p.smoothed.next().clamp(0.0, 1.0)).unwrap_or(0.5);
+            }
+            if sync_baseline {
+                last_host[s] = cur;
+                continue;
+            }
+            let slot = &mut self.slots[s];
+            let mut slot_dirty = false;
+            if (cur[0] - last_host[s][0]).abs() > 0.25 {
+                slot.config.enabled = cur[0] >= 0.5;
+                last_host[s][0] = cur[0];
+                slot_dirty = true;
+            }
+            if (cur[1] - last_host[s][1]).abs() > 1e-4 {
+                slot.config.mix = cur[1];
+                last_host[s][1] = cur[1];
+                slot_dirty = true;
+            }
+            for k in 0..8 {
+                if (cur[2 + k] - last_host[s][2 + k]).abs() > 1e-4 {
+                    if fx_param_set_norm(&mut slot.config.params, k, cur[2 + k]) {
+                        slot_dirty = true;
+                    }
+                    last_host[s][2 + k] = cur[2 + k];
+                }
+            }
+            if slot_dirty {
+                telemetry.fx_live_norm[s][0].store(if slot.config.enabled { 1.0 } else { 0.0 }, Ordering::Relaxed);
+                telemetry.fx_live_norm[s][1].store(slot.config.mix, Ordering::Relaxed);
+                for k in 0..8 {
+                    let nv = fx_param_get_norm(&slot.config.params, k).unwrap_or(0.5);
+                    telemetry.fx_live_norm[s][2 + k].store(nv, Ordering::Relaxed);
+                }
+                any_changed = true;
+            }
+        }
+        if any_changed {
+            telemetry.fx_live_rev.fetch_add(1, Ordering::Release);
+        }
+    }
+
     #[inline]
     #[allow(clippy::too_many_arguments)]
     pub fn process_sample(
+        &mut self,
+        l: f32,
+        r: f32,
+        aux: &[(f32, f32); 4],
+        bpm: f64,
+        pos_samples: Option<i64>,
+        midi: &MidiState,
+        telemetry: &UiTelemetry,
+    ) -> (f32, f32) {
+        let empty_routes: [Option<ModRoute>; MAX_MOD_ROUTES] = [None; MAX_MOD_ROUTES];
+        let zero_g = [0.0_f32; GLOBAL_MOD_COUNT];
+        self.process_sample_full(
+            l,
+            r,
+            aux,
+            bpm,
+            pos_samples,
+            midi,
+            OversamplingMode::Off1x,
+            &empty_routes,
+            0,
+            &[0.0; 4],
+            0.0,
+            &zero_g,
+            telemetry,
+        )
+    }
+
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    pub fn process_sample_full(
         &mut self,
         mut l: f32,
         mut r: f32,
@@ -501,19 +935,95 @@ impl RackEngine {
         bpm: f64,
         pos_samples: Option<i64>,
         midi: &MidiState,
+        os_mode: OversamplingMode,
+        mod_routes: &[Option<ModRoute>; MAX_MOD_ROUTES],
+        mod_len: usize,
+        macros: &[f32; 4],
+        env_val: f32,
+        global_norms: &[f32; GLOBAL_MOD_COUNT],
         telemetry: &UiTelemetry,
     ) -> (f32, f32) {
+        // Stack-resident FX normalized cache (first 16 cards) for knob-to-knob FX modulation
+        let mut fx_norms = [(0u64, 0.0_f32, [0.0_f32; 8]); 16];
+        let fx_norm_len = if mod_len > 0 {
+            let n = self.slots.len().min(16);
+            for i in 0..n {
+                let s = &self.slots[i];
+                let mut ps = [0.0_f32; 8];
+                for k in 0..8 {
+                    ps[k] = fx_param_get_norm(&s.config.params, k).unwrap_or(0.0);
+                }
+                fx_norms[i] = (s.config.id, s.config.mix, ps);
+            }
+            n
+        } else {
+            0
+        };
+        let fx_norm_slice = &fx_norms[..fx_norm_len];
+
         for (idx, slot) in self.slots.iter_mut().enumerate() {
-            let mix = slot.config.mix.clamp(0.0, 1.0);
+            let sid = slot.config.id;
+            let mix_off = if mod_len > 0 {
+                eval_target_offset_arr(
+                    mod_routes,
+                    mod_len,
+                    ModTarget::FxMix { slot_id: sid },
+                    macros,
+                    env_val,
+                    global_norms,
+                    fx_norm_slice,
+                )
+            } else {
+                0.0
+            };
+            let mix = (slot.config.mix + mix_off).clamp(0.0, 1.0);
             if !slot.config.enabled || mix <= 0.002 {
                 continue;
             }
+
+            // Check if any active modulation route targets this card's knobs (non-destructive!)
+            let mut has_param_mod = false;
+            if mod_len > 0 {
+                for r in mod_routes.iter().take(mod_len).flatten() {
+                    if matches!(r.target, ModTarget::FxParam { slot_id, .. } if slot_id == sid) {
+                        has_param_mod = true;
+                        break;
+                    }
+                }
+            }
+
+            let mut saved_norms = [0.0_f32; 8];
+            let mut touched_mask = 0u8;
+            if has_param_mod {
+                for k in 0..8 {
+                    let off = eval_target_offset_arr(
+                        mod_routes,
+                        mod_len,
+                        ModTarget::FxParam {
+                            slot_id: sid,
+                            param_idx: k as u8,
+                        },
+                        macros,
+                        env_val,
+                        global_norms,
+                        fx_norm_slice,
+                    );
+                    if off.abs() > 1e-4 {
+                        if let Some(base) = fx_param_get_norm(&slot.config.params, k) {
+                            saved_norms[k] = base;
+                            touched_mask |= 1u8 << k;
+                            let _ = fx_param_set_norm(&mut slot.config.params, k, (base + off).clamp(0.0, 1.0));
+                        }
+                    }
+                }
+            }
+
             let (wl, wr) = match (&mut slot.dsp, &slot.config.params) {
                 (FxInstance::Databend(fx), FxSlotParams::Databend(p)) => {
                     fx.process_sample(l, r, p, bpm, pos_samples, telemetry)
                 }
                 (FxInstance::Furnace(fx), FxSlotParams::Furnace(p)) => {
-                    fx.process_sample(l, r, p, telemetry)
+                    fx.process_sample_os(l, r, p, os_mode, telemetry)
                 }
                 (FxInstance::Shaper(fx), FxSlotParams::Shaper(p)) => {
                     fx.process_sample(l, r, p, bpm, pos_samples, idx, telemetry)
@@ -541,10 +1051,20 @@ impl RackEngine {
                     fx.process_sample(l, r, p, telemetry)
                 }
                 (FxInstance::PitchFreq(fx), FxSlotParams::PitchFreq(p)) => {
-                    fx.process_sample(l, r, p, midi)
+                    fx.process_sample_os(l, r, p, midi, os_mode)
                 }
                 _ => (l, r),
             };
+
+            // Restore unmodulated base parameters immediately after processing this sample
+            if touched_mask != 0 {
+                for k in 0..8 {
+                    if (touched_mask & (1u8 << k)) != 0 {
+                        let _ = fx_param_set_norm(&mut slot.config.params, k, saved_norms[k]);
+                    }
+                }
+            }
+
             let (wl, wr) = slot.eq.process_sample(wl, wr, &slot.config.eq);
             let dl = wl - l;
             let dr = wr - r;

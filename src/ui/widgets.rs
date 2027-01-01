@@ -2,6 +2,9 @@ use crate::dsp::databend::{
     paint_grid_bands, paint_grid_checker, paint_grid_diag, paint_grid_full, paint_grid_wave,
     PaintGrid,
 };
+use crate::dsp::mod_matrix::{
+    read_source_value, ModRoute, ModSource, ModTarget, GLOBAL_MOD_COUNT,
+};
 use crate::dsp::post::eval_furnace_curve;
 use crate::dsp::recorder::{captures_dir, CaptureRecorder, CaptureState, CAPTURE_PEAKS};
 use crate::dsp::{eval_grain_envelope, grain_env_preset_values};
@@ -97,6 +100,314 @@ pub fn db_to_meter_norm(db: f32) -> f32 {
     }
 }
 
+const MOD_CTX_KEY: &str = "ofv_ui_mod_ctx";
+
+#[derive(Clone, Debug)]
+pub enum UiModAction {
+    AddRoute(ModSource, ModTarget, f32),
+    SetDepth(ModSource, ModTarget, f32),
+    RemoveRoute(ModSource, ModTarget),
+    ClearTarget(ModTarget),
+    SetDragging(Option<ModSource>),
+    ToggleLearn(ModSource),
+    ClearLearn,
+}
+
+#[derive(Clone, Default)]
+pub struct UiModContext {
+    pub routes: Vec<ModRoute>,
+    pub macro_vals: [f32; 4],
+    pub env_val: f32,
+    pub global_norms: Vec<f32>,
+    pub fx_norms: Vec<(u64, f32, [f32; 8])>,
+    pub dragging_source: Option<ModSource>,
+    pub learn_source: Option<ModSource>,
+    pub hovered_source: Option<ModSource>,
+    pub pending_actions: Vec<UiModAction>,
+}
+
+pub fn set_ui_mod_ctx(ctx: &egui::Context, m: UiModContext) {
+    ctx.data_mut(|d| d.insert_temp(egui::Id::new(MOD_CTX_KEY), m));
+}
+
+pub fn get_ui_mod_ctx(ctx: &egui::Context) -> UiModContext {
+    ctx.data(|d| d.get_temp::<UiModContext>(egui::Id::new(MOD_CTX_KEY)))
+        .unwrap_or_default()
+}
+
+pub fn push_ui_mod_action(ctx: &egui::Context, action: UiModAction) {
+    ctx.data_mut(|d| {
+        let mut mc = d
+            .get_temp::<UiModContext>(egui::Id::new(MOD_CTX_KEY))
+            .unwrap_or_default();
+        mc.pending_actions.push(action);
+        d.insert_temp(egui::Id::new(MOD_CTX_KEY), mc);
+    });
+}
+
+pub fn set_ui_mod_hovered_source(ctx: &egui::Context, src: Option<ModSource>) {
+    ctx.data_mut(|d| {
+        let mut mc = d
+            .get_temp::<UiModContext>(egui::Id::new(MOD_CTX_KEY))
+            .unwrap_or_default();
+        mc.hovered_source = src;
+        d.insert_temp(egui::Id::new(MOD_CTX_KEY), mc);
+    });
+}
+
+pub fn take_ui_mod_actions(ctx: &egui::Context) -> Vec<UiModAction> {
+    ctx.data_mut(|d| {
+        let mut mc = d
+            .get_temp::<UiModContext>(egui::Id::new(MOD_CTX_KEY))
+            .unwrap_or_default();
+        let out = std::mem::take(&mut mc.pending_actions);
+        d.insert_temp(egui::Id::new(MOD_CTX_KEY), mc);
+        out
+    })
+}
+
+/// Draw colored outer modulation arcs, source badges, drop-target glow, Alt+Drag source,
+/// and right-click modulation context menu for any knob matching `target`.
+#[allow(clippy::too_many_arguments)]
+fn handle_knob_modulation_overlay(
+    ui: &mut egui::Ui,
+    response: &egui::Response,
+    rect: Rect,
+    center: egui::Pos2,
+    radius: f32,
+    base_norm: f32,
+    target: ModTarget,
+    label: &str,
+    hint: &str,
+    palette: &ThemePalette,
+    scale: f32,
+) {
+    let mctx = get_ui_mod_ctx(ui.ctx());
+    let mut g_arr = [0.0_f32; GLOBAL_MOD_COUNT];
+    for (i, &v) in mctx.global_norms.iter().take(GLOBAL_MOD_COUNT).enumerate() {
+        g_arr[i] = v;
+    }
+
+    // Check Alt+Drag from THIS knob to initiate universal knob-to-knob modulation
+    if response.drag_started() && ui.input(|i| i.modifiers.alt) {
+        push_ui_mod_action(ui.ctx(), UiModAction::SetDragging(Some(ModSource::Param(target))));
+    }
+
+    let assign_src = mctx.dragging_source.or(mctx.learn_source);
+    let pointer_down = ui.input(|i| i.pointer.primary_down());
+    let ptr_pos = ui.input(|i| i.pointer.latest_pos());
+    let is_hover_drop = ptr_pos.map_or(false, |p| rect.expand(4.0 * scale).contains(p));
+
+    // Handle drop when dragging a modulation source onto this knob
+    if let Some(src) = mctx.dragging_source {
+        if src != ModSource::Param(target) && is_hover_drop {
+            if !pointer_down {
+                push_ui_mod_action(ui.ctx(), UiModAction::AddRoute(src, target, 0.35));
+                push_ui_mod_action(ui.ctx(), UiModAction::SetDragging(None));
+            }
+        }
+    }
+    // Handle click when learn mode is active on a Macro/ENV pill
+    if let Some(src) = mctx.learn_source {
+        if response.clicked() && src != ModSource::Param(target) {
+            push_ui_mod_action(ui.ctx(), UiModAction::AddRoute(src, target, 0.35));
+            push_ui_mod_action(ui.ctx(), UiModAction::ClearLearn);
+        }
+    }
+
+    let assigned: Vec<ModRoute> = mctx
+        .routes
+        .iter()
+        .copied()
+        .filter(|r| r.target == target)
+        .collect();
+
+    let painter = ui.painter();
+    let start_ang = 0.75 * PI;
+    let sweep = 1.50 * PI;
+
+    // Highlight knob if a compatible modulation source is being dragged/learned or its source is hovered
+    let source_hl = mctx.hovered_source.and_then(|hs| {
+        if assigned.iter().any(|r| r.source == hs) {
+            Some(hs.accent_rgb())
+        } else {
+            None
+        }
+    });
+    if let Some(rgb) = source_hl.or_else(|| {
+        assign_src
+            .filter(|&s| s != ModSource::Param(target) && (is_hover_drop || mctx.learn_source.is_some()))
+            .map(|s| s.accent_rgb())
+    }) {
+        paint_square_radial_dither(
+            painter,
+            center,
+            radius + 8.5 * scale,
+            accent_color(rgb, if is_hover_drop { 155 } else { 88 }),
+            scale,
+        );
+    }
+
+    // Draw outer modulation ring(s) showing exact live effective range
+    if !assigned.is_empty() {
+        let mut cur_norm = base_norm;
+        for (ri, r) in assigned.iter().take(3).enumerate() {
+            let src_val = read_source_value(r.source, &mctx.macro_vals, mctx.env_val, &g_arr, &mctx.fx_norms);
+            let next_norm = (cur_norm + src_val * r.depth).clamp(0.0, 1.0);
+            let a0 = start_ang + sweep * cur_norm;
+            let a1 = start_ang + sweep * next_norm;
+            let ring_r = radius + (3.2 + ri as f32 * 1.4) * scale;
+            let rgb = r.source.accent_rgb();
+            // Subtle ghost track showing max possible reach
+            let max_norm = (cur_norm + r.depth).clamp(0.0, 1.0);
+            draw_arc(
+                painter,
+                center,
+                ring_r,
+                start_ang + sweep * cur_norm.min(max_norm),
+                start_ang + sweep * cur_norm.max(max_norm),
+                Stroke::new(1.1 * scale, accent_color(rgb, 85)),
+                16,
+            );
+            // Crisp bright live modulated span
+            draw_arc(
+                painter,
+                center,
+                ring_r,
+                a0.min(a1),
+                a0.max(a1),
+                Stroke::new(2.0 * scale, accent_color(rgb, 250)),
+                16,
+            );
+            cur_norm = next_norm;
+        }
+
+        // Top-right colored source badge pill
+        let first = assigned[0];
+        let tag = if assigned.len() == 1 {
+            first.source.short_tag()
+        } else {
+            format!("+{}", assigned.len())
+        };
+        let b_pos = egui::pos2(rect.max.x - 2.0 * scale, rect.min.y + 1.0 * scale);
+        let b_rect = Rect::from_center_size(
+            egui::pos2(b_pos.x - 8.0 * scale, b_pos.y + 5.0 * scale),
+            egui::vec2(17.0 * scale, 10.0 * scale),
+        );
+        painter.rect_filled(b_rect, 2.0 * scale, accent_color(first.source.accent_rgb(), 238));
+        painter.text(
+            b_rect.center(),
+            egui::Align2::CENTER_CENTER,
+            tag,
+            font_micro(scale * 0.64),
+            Color32::WHITE,
+        );
+
+        // Append active modulation info to top Hover Info Strip
+        if response.hovered() || response.dragged() {
+            let summary = assigned
+                .iter()
+                .map(|r| format!("{} {:+.0}%", r.source.short_tag(), r.depth * 100.0))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let msg = if hint.is_empty() {
+                format!("Mod: {summary}")
+            } else {
+                format!("{hint} · [{summary}]")
+            };
+            set_hover_hint(ui.ctx(), label, &msg);
+        }
+    }
+
+    // Right-click context menu: adjust depth, remove, or quick-assign M1..M4 / ENV
+    response.context_menu(|ui| {
+        ui.set_min_width(172.0 * scale);
+        ui.label(
+            egui::RichText::new(format!(
+                "{} · {}",
+                label.to_uppercase(),
+                tr_ctx(ui.ctx(), "MODULATION", "MODULACIÓN")
+            ))
+            .font(font_micro(scale))
+            .color(palette.text_secondary),
+        );
+        ui.separator();
+
+        if !assigned.is_empty() {
+            for r in &assigned {
+                let mut d = r.depth;
+                ui.horizontal(|ui| {
+                    ui.label(
+                        egui::RichText::new(r.source.short_tag())
+                            .font(font_micro(scale))
+                            .color(accent_color(r.source.accent_rgb(), 255)),
+                    );
+                    if ui
+                        .add(
+                            egui::Slider::new(&mut d, -1.0..=1.0)
+                                .custom_formatter(|v, _| format!("{:+.0}%", v * 100.0)),
+                        )
+                        .changed()
+                    {
+                        push_ui_mod_action(ui.ctx(), UiModAction::SetDepth(r.source, target, d));
+                    }
+                    if ui.small_button("x").clicked() {
+                        push_ui_mod_action(ui.ctx(), UiModAction::RemoveRoute(r.source, target));
+                    }
+                });
+            }
+            if ui
+                .button(tr_ctx(ui.ctx(), "Clear all mods", "Quitar modulaciones"))
+                .clicked()
+            {
+                push_ui_mod_action(ui.ctx(), UiModAction::ClearTarget(target));
+                ui.close_menu();
+            }
+            ui.separator();
+        }
+
+        ui.label(
+            egui::RichText::new(tr_ctx(
+                ui.ctx(),
+                "Assign source (+35%):",
+                "Asignar fuente (+35%):",
+            ))
+            .font(font_micro(scale * 0.90))
+            .color(palette.text_muted),
+        );
+        ui.horizontal_wrapped(|ui| {
+            for src in [
+                ModSource::Macro(0),
+                ModSource::Macro(1),
+                ModSource::Macro(2),
+                ModSource::Macro(3),
+                ModSource::EnvFollow,
+            ] {
+                if ui
+                    .button(
+                        egui::RichText::new(src.short_tag())
+                            .font(font_micro(scale))
+                            .color(accent_color(src.accent_rgb(), 255)),
+                    )
+                    .clicked()
+                {
+                    push_ui_mod_action(ui.ctx(), UiModAction::AddRoute(src, target, 0.35));
+                    ui.close_menu();
+                }
+            }
+        });
+        ui.label(
+            egui::RichText::new(tr_ctx(
+                ui.ctx(),
+                "Tip: Alt+Drag any knob to another!",
+                "Tip: ¡Alt+Arrastrar entre perillas!",
+            ))
+            .font(font_micro(scale * 0.84))
+            .color(palette.text_muted),
+        );
+    });
+}
+
 /// Uniform rotary arc knob visual: solid clean dial at rest + real-time
 /// world-grid-aligned 1:1 square-pixel Bayer 4x4 proximity dither overlay.
 #[allow(clippy::too_many_arguments)]
@@ -112,7 +423,7 @@ fn paint_animated_knob_visual(
     accent: [f32; 3],
     palette: &ThemePalette,
     scale: f32,
-) {
+) -> (egui::Pos2, f32) {
     let diameter = KNOB_DIAMETER * scale;
     let active = hovered || dragging;
     let reduce = is_reduce_motion(ui.ctx());
@@ -187,6 +498,7 @@ fn paint_animated_knob_visual(
         font_knob_value(scale),
         lerp_color(palette.text_muted, accent_color(accent, 255), hover_t * 0.65),
     );
+    (center, radius)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -202,7 +514,48 @@ pub fn ofv_knob<P: Param>(
     scale: f32,
 ) {
     let readout = param.to_string();
-    ofv_knob_readout(ui, _dither_surface, param, setter, label, &readout, hint, accent, palette, scale);
+    ofv_knob_readout_mod(
+        ui,
+        _dither_surface,
+        param,
+        setter,
+        label,
+        &readout,
+        hint,
+        None,
+        accent,
+        palette,
+        scale,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn ofv_knob_mod<P: Param>(
+    ui: &mut egui::Ui,
+    _dither_surface: &mut DitherSurfacePainter,
+    param: &P,
+    setter: &ParamSetter,
+    label: &str,
+    hint: &str,
+    mod_target: ModTarget,
+    accent: [f32; 3],
+    palette: &ThemePalette,
+    scale: f32,
+) {
+    let readout = param.to_string();
+    ofv_knob_readout_mod(
+        ui,
+        _dither_surface,
+        param,
+        setter,
+        label,
+        &readout,
+        hint,
+        Some(mod_target),
+        accent,
+        palette,
+        scale,
+    );
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -218,6 +571,35 @@ pub fn ofv_knob_readout<P: Param>(
     palette: &ThemePalette,
     scale: f32,
 ) {
+    ofv_knob_readout_mod(
+        ui,
+        _dither_surface,
+        param,
+        setter,
+        label,
+        readout,
+        hint,
+        None,
+        accent,
+        palette,
+        scale,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn ofv_knob_readout_mod<P: Param>(
+    ui: &mut egui::Ui,
+    _dither_surface: &mut DitherSurfacePainter,
+    param: &P,
+    setter: &ParamSetter,
+    label: &str,
+    readout: &str,
+    hint: &str,
+    mod_target: Option<ModTarget>,
+    accent: [f32; 3],
+    palette: &ThemePalette,
+    scale: f32,
+) {
     let total_w = KNOB_SLOT_W * scale;
     let total_h = KNOB_SLOT_H * scale;
     let (rect, response) =
@@ -225,21 +607,25 @@ pub fn ofv_knob_readout<P: Param>(
 
     let norm = param.modulated_normalized_value();
     let default_norm = param.default_normalized_value();
+    let alt_down = ui.input(|i| i.modifiers.alt);
+    let mctx_drag = get_ui_mod_ctx(ui.ctx()).dragging_source.is_some();
 
-    if response.drag_started() {
-        setter.begin_set_parameter(param);
-    }
-    if response.dragged() {
-        let delta_y = response.drag_delta().y;
-        if delta_y.abs() > 0.0 {
-            let fine = ui.input(|i| i.modifiers.shift);
-            let sens = if fine { 0.0016 } else { 0.0055 };
-            let next = (norm - delta_y * sens).clamp(0.0, 1.0);
-            setter.set_parameter_normalized(param, next);
+    if !alt_down && !mctx_drag {
+        if response.drag_started() {
+            setter.begin_set_parameter(param);
         }
-    }
-    if response.drag_stopped() {
-        setter.end_set_parameter(param);
+        if response.dragged() {
+            let delta_y = response.drag_delta().y;
+            if delta_y.abs() > 0.0 {
+                let fine = ui.input(|i| i.modifiers.shift);
+                let sens = if fine { 0.0016 } else { 0.0055 };
+                let next = (norm - delta_y * sens).clamp(0.0, 1.0);
+                setter.set_parameter_normalized(param, next);
+            }
+        }
+        if response.drag_stopped() {
+            setter.end_set_parameter(param);
+        }
     }
     if response.double_clicked() {
         setter.begin_set_parameter(param);
@@ -257,12 +643,12 @@ pub fn ofv_knob_readout<P: Param>(
     }
 
     let hovered = response.hovered();
-    let dragging = response.dragged();
+    let dragging = response.dragged() && !alt_down;
     if (hovered || dragging) && !hint.is_empty() {
         set_hover_hint(ui.ctx(), label, hint);
     }
 
-    paint_animated_knob_visual(
+    let (center, radius) = paint_animated_knob_visual(
         ui,
         rect,
         response.id,
@@ -275,6 +661,21 @@ pub fn ofv_knob_readout<P: Param>(
         palette,
         scale,
     );
+    if let Some(target) = mod_target {
+        handle_knob_modulation_overlay(
+            ui,
+            &response,
+            rect,
+            center,
+            radius,
+            norm,
+            target,
+            label,
+            hint,
+            palette,
+            scale,
+        );
+    }
 }
 
 /// Uniform rotary arc knob for dynamic FX card raw `f32` values. Returns `true` when changed.
@@ -294,6 +695,41 @@ pub fn ofv_float_knob(
     palette: &ThemePalette,
     scale: f32,
 ) -> bool {
+    ofv_float_knob_mod(
+        ui,
+        _dither_surface,
+        id,
+        value,
+        min,
+        max,
+        default,
+        label,
+        hint,
+        fmt,
+        None,
+        accent,
+        palette,
+        scale,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn ofv_float_knob_mod(
+    ui: &mut egui::Ui,
+    _dither_surface: &mut DitherSurfacePainter,
+    id: egui::Id,
+    value: &mut f32,
+    min: f32,
+    max: f32,
+    default: f32,
+    label: &str,
+    hint: &str,
+    fmt: fn(f32) -> String,
+    mod_target: Option<ModTarget>,
+    accent: [f32; 3],
+    palette: &ThemePalette,
+    scale: f32,
+) -> bool {
     let total_w = KNOB_SLOT_W * scale;
     let total_h = KNOB_SLOT_H * scale;
     let (rect, response) =
@@ -302,8 +738,10 @@ pub fn ofv_float_knob(
     let span = (max - min).max(1e-5);
     let norm = ((*value - min) / span).clamp(0.0, 1.0);
     let mut changed = false;
+    let alt_down = ui.input(|i| i.modifiers.alt);
+    let mctx_drag = get_ui_mod_ctx(ui.ctx()).dragging_source.is_some();
 
-    if response.dragged() {
+    if !alt_down && !mctx_drag && response.dragged() {
         let dy = response.drag_delta().y;
         if dy.abs() > 0.0 {
             let fine = ui.input(|i| i.modifiers.shift);
@@ -327,7 +765,7 @@ pub fn ofv_float_knob(
     }
 
     let hovered = response.hovered();
-    let dragging = response.dragged();
+    let dragging = response.dragged() && !alt_down;
     if (hovered || dragging) && !hint.is_empty() {
         set_hover_hint(ui.ctx(), label, hint);
     }
@@ -335,7 +773,7 @@ pub fn ofv_float_knob(
     let final_val = *value;
     let final_norm = ((final_val - min) / span).clamp(0.0, 1.0);
     let readout = fmt(final_val);
-    paint_animated_knob_visual(
+    let (center, radius) = paint_animated_knob_visual(
         ui,
         rect,
         id,
@@ -348,6 +786,21 @@ pub fn ofv_float_knob(
         palette,
         scale,
     );
+    if let Some(target) = mod_target {
+        handle_knob_modulation_overlay(
+            ui,
+            &response,
+            rect,
+            center,
+            radius,
+            final_norm,
+            target,
+            label,
+            hint,
+            palette,
+            scale,
+        );
+    }
     changed
 }
 

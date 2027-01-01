@@ -2,6 +2,7 @@
 //! Bayer-feathered surfaces over the live animated background, using unified
 //! JetBrains Mono typography and exact 1:1 square-pixel Bayer hover dissolves.
 
+use crate::dsp::mod_matrix::ModMatrixBridge;
 use crate::dsp::rack::RackBridge;
 use crate::params::{EngineMode, OfvGrainParams};
 use crate::presets::{
@@ -12,20 +13,23 @@ use crate::ui::i18n::{anim_time, instrument_label, purpose_label, tr, ui_lang};
 use crate::ui::surface::{paint_square_h_dither_fade, DitherSurfacePainter};
 use crate::ui::theme::{
     accent_color, accent_for_theme, font_control, font_desc, font_heading, font_micro,
-    font_section, ThemePalette, UiTab,
+    font_section, lerp_color, ThemePalette, UiTab,
 };
 use crate::ui::user_store::{
-    delete_user_full_preset, load_user_full_presets, save_user_full_preset, UserFullPreset,
+    delete_user_full_preset, load_favorite_presets, load_user_full_presets, save_user_full_preset,
+    toggle_favorite_preset, UserFullPreset,
 };
 use crate::ui::widgets::ofv_pill_button;
 use nih_plug::prelude::ParamSetter;
 use nih_plug_egui::egui::{self, Color32, Rect, Sense, Stroke};
+use std::collections::HashSet;
 
 pub struct PresetBrowserState {
     pub open: bool,
     pub filter_engine: Option<EngineMode>,
     pub filter_purpose: Option<PresetPurpose>,
     pub filter_instrument: Option<PresetInstrument>,
+    pub filter_favorites: bool,
     pub search: String,
     pub saving_mode: bool,
     pub save_name: String,
@@ -33,6 +37,7 @@ pub struct PresetBrowserState {
     pub save_purpose: PresetPurpose,
     pub save_instrument: PresetInstrument,
     pub user_presets: Vec<UserFullPreset>,
+    pub favorites: HashSet<String>,
     pub user_dirty: bool,
 }
 
@@ -43,6 +48,7 @@ impl Default for PresetBrowserState {
             filter_engine: None,
             filter_purpose: None,
             filter_instrument: None,
+            filter_favorites: false,
             search: String::new(),
             saving_mode: false,
             save_name: String::new(),
@@ -50,8 +56,24 @@ impl Default for PresetBrowserState {
             save_purpose: PresetPurpose::TextureGrain,
             save_instrument: PresetInstrument::MelodicLeads,
             user_presets: Vec::new(),
+            favorites: HashSet::new(),
             user_dirty: true,
         }
+    }
+}
+
+fn paint_star_icon(painter: &egui::Painter, center: egui::Pos2, r: f32, filled: bool, col: Color32) {
+    let mut pts = Vec::with_capacity(10);
+    for i in 0..10 {
+        let ang = -std::f32::consts::FRAC_PI_2 + i as f32 * std::f32::consts::PI / 5.0;
+        let rad = if i & 1 == 0 { r } else { r * 0.44 };
+        pts.push(egui::pos2(center.x + ang.cos() * rad, center.y + ang.sin() * rad));
+    }
+    if filled {
+        painter.add(egui::Shape::convex_polygon(pts, col, Stroke::NONE));
+    } else {
+        pts.push(pts[0]);
+        painter.add(egui::Shape::line(pts, Stroke::new(1.15_f32, col)));
     }
 }
 
@@ -71,6 +93,7 @@ pub fn draw_preset_browser_overlay(
     browser: &mut PresetBrowserState,
     params: &OfvGrainParams,
     rack_bridge: &RackBridge,
+    mod_bridge: &ModMatrixBridge,
     setter: &ParamSetter,
     dither_surface: &mut DitherSurfacePainter,
     accent: [f32; 3],
@@ -95,6 +118,7 @@ pub fn draw_preset_browser_overlay(
 
     if browser.user_dirty {
         browser.user_presets = load_user_full_presets();
+        browser.favorites = load_favorite_presets();
         browser.user_dirty = false;
     }
 
@@ -166,11 +190,12 @@ pub fn draw_preset_browser_overlay(
             );
             hui.label(
                 egui::RichText::new(format!(
-                    "{} {} · {} {}",
+                    "{} {} · {} {} · ★ {}",
                     ALL_PRESETS.len(),
                     tr(lang, "FACTORY", "FÁBRICA"),
                     browser.user_presets.len(),
-                    tr(lang, "USER", "USUARIO")
+                    tr(lang, "USER", "USUARIO"),
+                    browser.favorites.len()
                 ))
                 .font(font_micro(scale))
                 .color(palette.text_muted),
@@ -404,7 +429,7 @@ pub fn draw_preset_browser_overlay(
                     .clicked()
                         && !browser.save_name.trim().is_empty()
                     {
-                        let snap = capture_full_snapshot(params, rack_bridge);
+                        let snap = capture_full_snapshot(params, rack_bridge, mod_bridge);
                         save_user_full_preset(UserFullPreset {
                             name: browser.save_name.trim().to_string(),
                             purpose: browser.save_purpose,
@@ -459,6 +484,27 @@ pub fn draw_preset_browser_overlay(
                 .max_height(sb_inner.height())
                 .show(&mut sb_ui, |ui| {
                     ui.spacing_mut().item_spacing.y = 4.0 * scale;
+
+                    if ofv_pill_button(
+                        ui,
+                        dither_surface,
+                        &format!(
+                            "★ {} ({})",
+                            tr(lang, "FAVORITES", "FAVORITOS"),
+                            browser.favorites.len()
+                        ),
+                        browser.filter_favorites,
+                        [244.0, 194.0, 68.0],
+                        palette,
+                        22.0,
+                        scale,
+                        false,
+                    )
+                    .clicked()
+                    {
+                        browser.filter_favorites = !browser.filter_favorites;
+                    }
+                    ui.add_space(6.0 * scale);
 
                     ui.label(
                         egui::RichText::new(tr(lang, "ENGINE", "MOTOR"))
@@ -587,6 +633,7 @@ pub fn draw_preset_browser_overlay(
                     let filtered = browser.filter_engine.is_some()
                         || browser.filter_purpose.is_some()
                         || browser.filter_instrument.is_some()
+                        || browser.filter_favorites
                         || !browser.search.trim().is_empty();
                     if filtered {
                         ui.add_space(10.0 * scale);
@@ -606,6 +653,7 @@ pub fn draw_preset_browser_overlay(
                             browser.filter_engine = None;
                             browser.filter_purpose = None;
                             browser.filter_instrument = None;
+                            browser.filter_favorites = false;
                             browser.search.clear();
                         }
                     }
@@ -631,6 +679,7 @@ pub fn draw_preset_browser_overlay(
             list_ui.spacing_mut().item_spacing.y = 0.0;
 
             let mut delete_user_name: Option<String> = None;
+            let mut toggle_fav_name: Option<String> = None;
             let mut close_after_load = false;
             let row_w = (list_inner.width() - 10.0 * scale).max(160.0 * scale);
 
@@ -645,6 +694,9 @@ pub fn draw_preset_browser_overlay(
                         .user_presets
                         .iter()
                         .filter(|up| {
+                            if browser.filter_favorites && !browser.favorites.contains(&up.name) {
+                                return false;
+                            }
                             if let Some(fe) = browser.filter_engine {
                                 if up.snapshot.engine != fe {
                                     return false;
@@ -777,6 +829,28 @@ pub fn draw_preset_browser_overlay(
                             accent_color(ec, 240),
                         );
 
+                        let is_fav = browser.favorites.contains(&up.name);
+                        let star_rect = Rect::from_center_size(
+                            egui::pos2(rrect.max.x - 32.0 * scale, rrect.center().y),
+                            egui::vec2(16.0 * scale, 16.0 * scale),
+                        );
+                        let star_resp = ui.interact(
+                            star_rect,
+                            egui::Id::new(("pb_ufav", &up.name)),
+                            Sense::click(),
+                        );
+                        let sh = ui.ctx().animate_bool_with_time(
+                            star_resp.id.with("h"),
+                            star_resp.hovered() || is_fav,
+                            anim_time(ui.ctx(), 0.12),
+                        );
+                        paint_star_icon(
+                            &p,
+                            star_rect.center(),
+                            (5.0 + sh * 0.8) * scale,
+                            is_fav,
+                            lerp_color(palette.text_muted, Color32::from_rgb(244, 194, 68), sh),
+                        );
                         let drect = Rect::from_center_size(
                             egui::pos2(rrect.max.x - 14.0 * scale, rrect.center().y),
                             egui::vec2(16.0 * scale, 16.0 * scale),
@@ -805,17 +879,22 @@ pub fn draw_preset_browser_overlay(
                             font_control(scale),
                             crate::ui::theme::lerp_color(palette.text_muted, Color32::WHITE, dh),
                         );
-                        if dresp.clicked() {
+                        if star_resp.clicked() {
+                            toggle_fav_name = Some(up.name.clone());
+                        } else if dresp.clicked() {
                             delete_user_name = Some(up.name.clone());
                         } else if rresp.clicked() {
-                            apply_full_snapshot(&up.name, &up.snapshot, params, rack_bridge, setter);
+                            apply_full_snapshot(&up.name, &up.snapshot, params, rack_bridge, mod_bridge, setter);
                         } else if rresp.double_clicked() {
-                            apply_full_snapshot(&up.name, &up.snapshot, params, rack_bridge, setter);
+                            apply_full_snapshot(&up.name, &up.snapshot, params, rack_bridge, mod_bridge, setter);
                             close_after_load = true;
                         }
                     }
 
                     for (idx, fp) in ALL_PRESETS.iter().enumerate() {
+                        if browser.filter_favorites && !browser.favorites.contains(fp.name) {
+                            continue;
+                        }
                         if let Some(fe) = browser.filter_engine {
                             if fp.engine != fe {
                                 continue;
@@ -915,8 +994,30 @@ pub fn draw_preset_browser_overlay(
                             font_desc(scale),
                             palette.text_secondary,
                         );
+                        let is_fav = browser.favorites.contains(fp.name);
+                        let f_star_rect = Rect::from_center_size(
+                            egui::pos2(rrect.max.x - 16.0 * scale, b_rect.center().y),
+                            egui::vec2(16.0 * scale, 16.0 * scale),
+                        );
+                        let f_star_resp = ui.interact(
+                            f_star_rect,
+                            egui::Id::new(("pb_ffav", idx)),
+                            Sense::click(),
+                        );
+                        let fsh = ui.ctx().animate_bool_with_time(
+                            f_star_resp.id.with("h"),
+                            f_star_resp.hovered() || is_fav,
+                            anim_time(ui.ctx(), 0.12),
+                        );
+                        paint_star_icon(
+                            &p,
+                            f_star_rect.center(),
+                            (4.8 + fsh * 0.8) * scale,
+                            is_fav,
+                            lerp_color(palette.text_muted, Color32::from_rgb(244, 194, 68), fsh),
+                        );
                         p.text(
-                            egui::pos2(rrect.max.x - 14.0 * scale, b_rect.center().y),
+                            egui::pos2(rrect.max.x - 30.0 * scale, b_rect.center().y),
                             egui::Align2::RIGHT_CENTER,
                             format!(
                                 "{} · {}",
@@ -934,16 +1035,26 @@ pub fn draw_preset_browser_overlay(
                             accent_color(ec, 240),
                         );
 
-                        if rresp.clicked() {
+                        if f_star_resp.clicked() {
+                            toggle_fav_name = Some(fp.name.to_string());
+                        } else if rresp.clicked() {
                             apply_full_preset(idx, params, rack_bridge, setter);
                         }
-                        if rresp.double_clicked() {
+                        if !f_star_resp.clicked() && rresp.double_clicked() {
                             apply_full_preset(idx, params, rack_bridge, setter);
                             close_after_load = true;
                         }
                     }
                 });
 
+            if let Some(fnm) = toggle_fav_name {
+                let now_fav = toggle_favorite_preset(&fnm);
+                if now_fav {
+                    browser.favorites.insert(fnm);
+                } else {
+                    browser.favorites.remove(&fnm);
+                }
+            }
             if let Some(dn) = delete_user_name {
                 delete_user_full_preset(&dn);
                 browser.user_dirty = true;

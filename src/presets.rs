@@ -11,7 +11,8 @@ use crate::dsp::post::{
     shaper_slot_preset, DelayParams, FurnaceParams, GrainDelayParams, ModSpaceParams, ReverbParams,
     ShaperParams,
 };
-use crate::dsp::rack::{FxKind, FxSlotConfig, FxSlotParams, RackBridge};
+use crate::dsp::mod_matrix::ModMatrixBridge;
+use crate::dsp::rack::{sync_rack_to_host_params, FxKind, FxSlotConfig, FxSlotParams, RackBridge};
 use crate::params::*;
 use crate::telemetry::SHAPER_POINTS;
 use crate::ui::user_store::FullPluginSnapshot;
@@ -1265,6 +1266,7 @@ pub fn apply_full_preset(
 
     let new_slots = (preset.build_rack)(rack_bridge);
     rack_bridge.replace_all(new_slots);
+    sync_rack_to_host_params(rack_bridge, params, setter);
     if let Ok(mut j) = params.fx_rack_json.lock() {
         *j = rack_bridge.serialize_json();
     }
@@ -1277,6 +1279,7 @@ pub fn apply_full_preset(
 pub fn capture_full_snapshot(
     params: &OfvGrainParams,
     rack_bridge: &RackBridge,
+    mod_bridge: &ModMatrixBridge,
 ) -> FullPluginSnapshot {
     FullPluginSnapshot {
         engine: params.engine.value(),
@@ -1287,6 +1290,17 @@ pub fn capture_full_snapshot(
         grain_mix: params.grain_mix.value(),
         post_mix: params.post_mix.value(),
         output_db: params.output_db.value(),
+        master_bypass: params.master_bypass.value(),
+        fx_rack_bypass: params.fx_rack_bypass.value(),
+        soft_clip: params.soft_clip.value(),
+        oversampling: params.oversampling.value(),
+        macros: [
+            params.macro_1.value(),
+            params.macro_2.value(),
+            params.macro_3.value(),
+            params.macro_4.value(),
+        ],
+        mod_routes: mod_bridge.snapshot_routes(),
 
         grain_env_preset: params.grain_env_preset.value(),
         grain_env_attack: params.grain_env_attack.value(),
@@ -1337,6 +1351,7 @@ pub fn apply_full_snapshot(
     snap: &FullPluginSnapshot,
     params: &OfvGrainParams,
     rack_bridge: &RackBridge,
+    mod_bridge: &ModMatrixBridge,
     setter: &ParamSetter,
 ) {
     set_e(setter, &params.engine, snap.engine);
@@ -1347,6 +1362,14 @@ pub fn apply_full_snapshot(
     set_f(setter, &params.grain_mix, snap.grain_mix);
     set_f(setter, &params.post_mix, snap.post_mix);
     set_f(setter, &params.output_db, snap.output_db);
+    set_b(setter, &params.master_bypass, snap.master_bypass);
+    set_b(setter, &params.fx_rack_bypass, snap.fx_rack_bypass);
+    set_f(setter, &params.soft_clip, snap.soft_clip);
+    set_e(setter, &params.oversampling, snap.oversampling);
+    set_f(setter, &params.macro_1, snap.macros[0]);
+    set_f(setter, &params.macro_2, snap.macros[1]);
+    set_f(setter, &params.macro_3, snap.macros[2]);
+    set_f(setter, &params.macro_4, snap.macros[3]);
 
     set_e(setter, &params.grain_env_preset, snap.grain_env_preset);
     set_f(setter, &params.grain_env_attack, snap.grain_env_attack);
@@ -1389,8 +1412,13 @@ pub fn apply_full_snapshot(
     set_f(setter, &params.stretch_width, snap.stretch_width);
 
     rack_bridge.replace_all(snap.fx_slots.clone());
+    sync_rack_to_host_params(rack_bridge, params, setter);
     if let Ok(mut j) = params.fx_rack_json.lock() {
         *j = rack_bridge.serialize_json();
+    }
+    mod_bridge.replace_all(snap.mod_routes.clone());
+    if let Ok(mut mj) = params.mod_matrix_json.lock() {
+        *mj = mod_bridge.serialize_json();
     }
     if let Ok(mut n) = params.active_preset_name.lock() {
         *n = name.to_string();

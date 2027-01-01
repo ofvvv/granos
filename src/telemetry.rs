@@ -69,6 +69,12 @@ pub struct UiTelemetry {
     pub vocoder_bands: [AtomicF32; 40],
     pub dyn_band_gr: [AtomicF32; 3],
 
+    /// Envelope follower, master soft clipper glow, and live host-automated FX slot values.
+    pub env_follow_val: AtomicF32,
+    pub soft_clip_activity: AtomicF32,
+    pub fx_live_norm: [[AtomicF32; 10]; 8],
+    pub fx_live_rev: AtomicU32,
+
     pub latency_samples: AtomicU32,
     pub sample_rate: AtomicF32,
     pub is_frozen: AtomicBool,
@@ -134,6 +140,11 @@ impl UiTelemetry {
             aux_active_mask: AtomicU32::new(0),
             vocoder_bands: std::array::from_fn(|_| AtomicF32::new(0.0)),
             dyn_band_gr: std::array::from_fn(|_| AtomicF32::new(0.0)),
+
+            env_follow_val: AtomicF32::new(0.0),
+            soft_clip_activity: AtomicF32::new(0.0),
+            fx_live_norm: std::array::from_fn(|_| std::array::from_fn(|_| AtomicF32::new(0.5))),
+            fx_live_rev: AtomicU32::new(0),
 
             latency_samples: AtomicU32::new(0),
             sample_rate: AtomicF32::new(44100.0),

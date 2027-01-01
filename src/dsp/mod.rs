@@ -4,6 +4,8 @@ pub mod databend;
 pub mod eq5;
 pub mod fx_extra;
 pub mod midi;
+pub mod mod_matrix;
+pub mod oversampling;
 pub mod post;
 pub mod quantic;
 pub mod rack;

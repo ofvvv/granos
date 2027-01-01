@@ -2,13 +2,13 @@
 //! and full-state user plugin presets stored under `%APPDATA%\OFV Audio\ofv_grain`.
 
 use crate::dsp::eq5::Eq5Params;
+use crate::dsp::mod_matrix::ModRoute;
 use crate::dsp::rack::{FxKind, FxSlotConfig, FxSlotParams};
-use crate::params::{
-    EngineMode, GrainEnvPreset, PitchScale, SyncDiv,
-};
+use crate::params::{EngineMode, GrainEnvPreset, OversamplingMode, PitchScale, SyncDiv};
 use crate::presets::{PresetInstrument, PresetPurpose};
 use crate::ui::i18n::UiLang;
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 use std::fs;
 use std::path::PathBuf;
 
@@ -85,6 +85,8 @@ pub struct UserPrefs {
     pub ui_lang: UiLang,
     #[serde(default)]
     pub reduce_motion: bool,
+    #[serde(default)]
+    pub favorite_presets: Vec<String>,
 }
 
 impl Default for UserPrefs {
@@ -94,6 +96,7 @@ impl Default for UserPrefs {
             ui_dark: DEFAULT_UI_DARK,
             ui_lang: UiLang::En,
             reduce_motion: false,
+            favorite_presets: Vec::new(),
         }
     }
 }
@@ -160,6 +163,27 @@ pub fn save_user_reduce_motion(reduce: bool) {
     let mut prefs = load_saved_prefs();
     prefs.reduce_motion = reduce;
     write_prefs(&prefs);
+}
+
+pub fn load_favorite_presets() -> HashSet<String> {
+    load_saved_prefs()
+        .favorite_presets
+        .into_iter()
+        .collect()
+}
+
+/// Toggle favorite state for a preset name. Returns the new `is_favorite` state.
+pub fn toggle_favorite_preset(name: &str) -> bool {
+    let mut prefs = load_saved_prefs();
+    if let Some(pos) = prefs.favorite_presets.iter().position(|n| n == name) {
+        prefs.favorite_presets.remove(pos);
+        write_prefs(&prefs);
+        false
+    } else {
+        prefs.favorite_presets.push(name.to_string());
+        write_prefs(&prefs);
+        true
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -239,6 +263,18 @@ pub struct FullPluginSnapshot {
     pub grain_mix: f32,
     pub post_mix: f32,
     pub output_db: f32,
+    #[serde(default)]
+    pub master_bypass: bool,
+    #[serde(default)]
+    pub fx_rack_bypass: bool,
+    #[serde(default)]
+    pub soft_clip: f32,
+    #[serde(default)]
+    pub oversampling: OversamplingMode,
+    #[serde(default)]
+    pub macros: [f32; 4],
+    #[serde(default)]
+    pub mod_routes: Vec<ModRoute>,
 
     pub grain_env_preset: GrainEnvPreset,
     pub grain_env_attack: f32,

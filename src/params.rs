@@ -477,6 +477,94 @@ fn stretch_factor_formatter() -> Arc<dyn Fn(f32) -> String + Send + Sync> {
     })
 }
 
+#[derive(Enum, PartialEq, Eq, Clone, Copy, Debug, Default, Serialize, Deserialize)]
+pub enum OversamplingMode {
+    #[default]
+    #[id = "1x"]
+    #[name = "1x"]
+    Off1x,
+    #[id = "2x"]
+    #[name = "2x"]
+    X2,
+    #[id = "4x"]
+    #[name = "4x"]
+    X4,
+}
+
+/// Nested DAW-automatable parameter mirror for one dynamic FX rack slot (0..7).
+#[derive(Params)]
+pub struct FxSlotAutoParams {
+    #[id = "on"]
+    pub enabled: BoolParam,
+    #[id = "mix"]
+    pub mix: FloatParam,
+    #[id = "p0"]
+    pub p0: FloatParam,
+    #[id = "p1"]
+    pub p1: FloatParam,
+    #[id = "p2"]
+    pub p2: FloatParam,
+    #[id = "p3"]
+    pub p3: FloatParam,
+    #[id = "p4"]
+    pub p4: FloatParam,
+    #[id = "p5"]
+    pub p5: FloatParam,
+    #[id = "p6"]
+    pub p6: FloatParam,
+    #[id = "p7"]
+    pub p7: FloatParam,
+}
+
+impl FxSlotAutoParams {
+    pub fn new(slot_1based: usize) -> Self {
+        let mk = |idx: usize| {
+            FloatParam::new(
+                &format!("FX {slot_1based} P{idx}"),
+                0.5,
+                FloatRange::Linear { min: 0.0, max: 1.0 },
+            )
+            .with_smoother(SmoothingStyle::Linear(10.0))
+            .with_value_to_string(pct_formatter())
+            .with_string_to_value(pct_parser())
+        };
+        Self {
+            enabled: BoolParam::new(&format!("FX {slot_1based} On"), true),
+            mix: FloatParam::new(
+                &format!("FX {slot_1based} Mix"),
+                0.5,
+                FloatRange::Linear { min: 0.0, max: 1.0 },
+            )
+            .with_smoother(SmoothingStyle::Linear(10.0))
+            .with_value_to_string(pct_formatter())
+            .with_string_to_value(pct_parser()),
+            p0: mk(1),
+            p1: mk(2),
+            p2: mk(3),
+            p3: mk(4),
+            p4: mk(5),
+            p5: mk(6),
+            p6: mk(7),
+            p7: mk(8),
+        }
+    }
+
+    #[inline]
+    pub fn param_by_idx(&self, k: usize) -> Option<&FloatParam> {
+        match k {
+            0 => Some(&self.p0),
+            1 => Some(&self.p1),
+            2 => Some(&self.p2),
+            3 => Some(&self.p3),
+            4 => Some(&self.p4),
+            5 => Some(&self.p5),
+            6 => Some(&self.p6),
+            7 => Some(&self.p7),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Params)]
 pub struct OfvGrainParams {
     #[persist = "editor-state"]
@@ -501,6 +589,10 @@ pub struct OfvGrainParams {
     #[persist = "fx-rack-json"]
     pub fx_rack_json: Mutex<String>,
 
+    /// Persisted JSON for the universal modulation matrix routes.
+    #[persist = "mod-matrix-json"]
+    pub mod_matrix_json: Mutex<String>,
+
     // ===== GLOBAL =====
     #[id = "engine"]
     pub engine: EnumParam<EngineMode>,
@@ -518,6 +610,30 @@ pub struct OfvGrainParams {
     #[id = "stretch_freeze"]
     pub stretch_freeze: BoolParam,
 
+    #[id = "master_bypass"]
+    pub master_bypass: BoolParam,
+
+    #[id = "fx_rack_bypass"]
+    pub fx_rack_bypass: BoolParam,
+
+    #[id = "oversampling"]
+    pub oversampling: EnumParam<OversamplingMode>,
+
+    #[id = "soft_clip"]
+    pub soft_clip: FloatParam,
+
+    #[id = "macro_1"]
+    pub macro_1: FloatParam,
+
+    #[id = "macro_2"]
+    pub macro_2: FloatParam,
+
+    #[id = "macro_3"]
+    pub macro_3: FloatParam,
+
+    #[id = "macro_4"]
+    pub macro_4: FloatParam,
+
     /// Independent Wet/Dry for the granular / stretch engine ONLY
     #[id = "mix"]
     pub grain_mix: FloatParam,
@@ -528,6 +644,24 @@ pub struct OfvGrainParams {
 
     #[id = "output_db"]
     pub output_db: FloatParam,
+
+    // ===== 8 DAW-AUTOMATABLE DYNAMIC FX SLOT MIRRORS =====
+    #[nested(id_prefix = "fx1", group = "FX 1")]
+    pub fx_s0: FxSlotAutoParams,
+    #[nested(id_prefix = "fx2", group = "FX 2")]
+    pub fx_s1: FxSlotAutoParams,
+    #[nested(id_prefix = "fx3", group = "FX 3")]
+    pub fx_s2: FxSlotAutoParams,
+    #[nested(id_prefix = "fx4", group = "FX 4")]
+    pub fx_s3: FxSlotAutoParams,
+    #[nested(id_prefix = "fx5", group = "FX 5")]
+    pub fx_s4: FxSlotAutoParams,
+    #[nested(id_prefix = "fx6", group = "FX 6")]
+    pub fx_s5: FxSlotAutoParams,
+    #[nested(id_prefix = "fx7", group = "FX 7")]
+    pub fx_s6: FxSlotAutoParams,
+    #[nested(id_prefix = "fx8", group = "FX 8")]
+    pub fx_s7: FxSlotAutoParams,
 
     // ===== SHARED GRAPHICAL GRAIN ENVELOPE (CLOUD & QUANTIC) =====
     #[id = "grain_env_preset"]
@@ -652,6 +786,7 @@ impl Default for OfvGrainParams {
             preset_idx_stretch: Mutex::new(0),
             active_preset_name: Mutex::new("00. Init Cloud".to_string()),
             fx_rack_json: Mutex::new(String::new()),
+            mod_matrix_json: Mutex::new(String::new()),
 
             // Global
             engine: EnumParam::new("Engine", EngineMode::Cloud),
@@ -662,6 +797,29 @@ impl Default for OfvGrainParams {
             freeze: BoolParam::new("Cloud Freeze", false),
             quantic_freeze: BoolParam::new("Quantic Freeze", false),
             stretch_freeze: BoolParam::new("Stretch Freeze", false),
+            master_bypass: BoolParam::new("Master Bypass", false),
+            fx_rack_bypass: BoolParam::new("FX Rack Bypass", false),
+            oversampling: EnumParam::new("Oversampling", OversamplingMode::Off1x),
+            soft_clip: FloatParam::new("Soft Clip", 0.0, FloatRange::Linear { min: 0.0, max: 1.0 })
+                .with_smoother(SmoothingStyle::Linear(10.0))
+                .with_value_to_string(pct_formatter())
+                .with_string_to_value(pct_parser()),
+            macro_1: FloatParam::new("Macro 1", 0.0, FloatRange::Linear { min: 0.0, max: 1.0 })
+                .with_smoother(SmoothingStyle::Linear(10.0))
+                .with_value_to_string(pct_formatter())
+                .with_string_to_value(pct_parser()),
+            macro_2: FloatParam::new("Macro 2", 0.0, FloatRange::Linear { min: 0.0, max: 1.0 })
+                .with_smoother(SmoothingStyle::Linear(10.0))
+                .with_value_to_string(pct_formatter())
+                .with_string_to_value(pct_parser()),
+            macro_3: FloatParam::new("Macro 3", 0.0, FloatRange::Linear { min: 0.0, max: 1.0 })
+                .with_smoother(SmoothingStyle::Linear(10.0))
+                .with_value_to_string(pct_formatter())
+                .with_string_to_value(pct_parser()),
+            macro_4: FloatParam::new("Macro 4", 0.0, FloatRange::Linear { min: 0.0, max: 1.0 })
+                .with_smoother(SmoothingStyle::Linear(10.0))
+                .with_value_to_string(pct_formatter())
+                .with_string_to_value(pct_parser()),
             grain_mix: FloatParam::new("Grain Mix", 0.50, FloatRange::Linear { min: 0.0, max: 1.0 })
                 .with_smoother(SmoothingStyle::Linear(12.0))
                 .with_value_to_string(pct_formatter())
@@ -673,6 +831,15 @@ impl Default for OfvGrainParams {
             output_db: FloatParam::new("Output", 0.0, FloatRange::Linear { min: -24.0, max: 12.0 })
                 .with_smoother(SmoothingStyle::Linear(10.0))
                 .with_value_to_string(db_formatter()),
+
+            fx_s0: FxSlotAutoParams::new(1),
+            fx_s1: FxSlotAutoParams::new(2),
+            fx_s2: FxSlotAutoParams::new(3),
+            fx_s3: FxSlotAutoParams::new(4),
+            fx_s4: FxSlotAutoParams::new(5),
+            fx_s5: FxSlotAutoParams::new(6),
+            fx_s6: FxSlotAutoParams::new(7),
+            fx_s7: FxSlotAutoParams::new(8),
 
             // Shared graphical grain envelope
             grain_env_preset: EnumParam::new("Grain Env", GrainEnvPreset::Hann),
@@ -831,6 +998,31 @@ impl OfvGrainParams {
         };
         if let Ok(mut g) = m.lock() {
             *g = idx;
+        }
+    }
+
+    #[inline]
+    pub fn fx_slot_auto(&self, idx: usize) -> Option<&FxSlotAutoParams> {
+        match idx {
+            0 => Some(&self.fx_s0),
+            1 => Some(&self.fx_s1),
+            2 => Some(&self.fx_s2),
+            3 => Some(&self.fx_s3),
+            4 => Some(&self.fx_s4),
+            5 => Some(&self.fx_s5),
+            6 => Some(&self.fx_s6),
+            7 => Some(&self.fx_s7),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    pub fn macro_param(&self, idx: usize) -> &FloatParam {
+        match idx {
+            0 => &self.macro_1,
+            1 => &self.macro_2,
+            2 => &self.macro_3,
+            _ => &self.macro_4,
         }
     }
 }

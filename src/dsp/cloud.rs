@@ -47,6 +47,7 @@ impl Default for Grain {
     }
 }
 
+#[derive(Clone, Copy)]
 pub struct CloudParamsSnapshot {
     pub max_grains: usize,
     pub size_ms: f32,

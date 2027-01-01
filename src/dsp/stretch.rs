@@ -14,6 +14,7 @@ pub const STRETCH_FFT_SIZE: usize = 16384;
 pub const STRETCH_HOP_SIZE: usize = STRETCH_FFT_SIZE / 2;
 pub const STRETCH_BINS: usize = STRETCH_FFT_SIZE / 2 + 1;
 
+#[derive(Clone, Copy)]
 pub struct StretchParamsSnapshot {
     pub factor: f32,
     pub position: f32,

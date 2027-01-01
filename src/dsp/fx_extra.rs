@@ -6,13 +6,14 @@
 //! 5. `PitchFreqFx`   — Pitch/formant/hard-tune/robot + 16th-order Hilbert SSB shifter + ring mod
 
 use crate::dsp::midi::{midi_note_to_hz, MidiState, MAX_MIDI_VOICES};
+use crate::dsp::oversampling::StereoOversampler;
 use crate::dsp::{
     hermite, semitones_to_ratio, soft_limit, sync_div_to_seconds, wrap_buffer_pos_f32,
     wrap_buffer_pos_f64, DcBlocker, FastRng, OnePoleLp, SvfStereo,
 };
 use crate::params::{
-    DynamicsMode, MorphFilterType, PitchFreqMode, ResonatorChord, ResonatorMode, SyncDiv,
-    VocoderCarSrc, VocoderCarrier, VocoderDist, VocoderModSrc, VocoderOrder,
+    DynamicsMode, MorphFilterType, OversamplingMode, PitchFreqMode, ResonatorChord, ResonatorMode,
+    SyncDiv, VocoderCarSrc, VocoderCarrier, VocoderDist, VocoderModSrc, VocoderOrder,
 };
 use crate::telemetry::UiTelemetry;
 use serde::{Deserialize, Serialize};
@@ -1602,6 +1603,7 @@ pub struct PitchFreqFx {
     ssb_phase_l: f32,
     ssb_phase_r: f32,
     ring_phase: f32,
+    os: StereoOversampler,
 }
 
 impl PitchFreqFx {
@@ -1628,6 +1630,7 @@ impl PitchFreqFx {
             ssb_phase_l: 0.0,
             ssb_phase_r: 0.0,
             ring_phase: 0.0,
+            os: StereoOversampler::new(),
         };
         fx.update_formant_bank(0.0);
         fx
@@ -1662,6 +1665,7 @@ impl PitchFreqFx {
         self.ssb_phase_l = 0.0;
         self.ssb_phase_r = 0.0;
         self.ring_phase = 0.0;
+        self.os.reset();
     }
 
     fn update_formant_bank(&mut self, formant_st: f32) {
@@ -1703,6 +1707,18 @@ impl PitchFreqFx {
         r: f32,
         p: &PitchFreqParams,
         midi: &MidiState,
+    ) -> (f32, f32) {
+        self.process_sample_os(l, r, p, midi, OversamplingMode::Off1x)
+    }
+
+    #[inline]
+    pub fn process_sample_os(
+        &mut self,
+        l: f32,
+        r: f32,
+        p: &PitchFreqParams,
+        midi: &MidiState,
+        os_mode: OversamplingMode,
     ) -> (f32, f32) {
         let in_l = flush_denorm(l);
         let in_r = flush_denorm(r);
@@ -1823,13 +1839,20 @@ impl PitchFreqFx {
             xr = xr * (1.0 - ring_mix) + (xr * c_r) * ring_mix;
         }
 
-        // Warm asymmetric tube Drive stage
+        // Warm asymmetric tube Drive stage (with optional 1x/2x/4x oversampling)
         let drv = p.drive.clamp(0.0, 1.0);
         if drv > 0.005 {
             let g = 1.0 + drv * 4.5;
             let comp = 1.0 / (1.0 + drv * 0.95);
-            xl = ((xl * g + drv * 0.08).tanh() - (drv * 0.08).tanh()) * comp;
-            xr = ((xr * g + drv * 0.08).tanh() - (drv * 0.08).tanh()) * comp;
+            let bias = (drv * 0.08).tanh();
+            let (dl, dr) = self.os.process(os_mode, xl, xr, |sl, sr| {
+                (
+                    ((sl * g + drv * 0.08).tanh() - bias) * comp,
+                    ((sr * g + drv * 0.08).tanh() - bias) * comp,
+                )
+            });
+            xl = dl;
+            xr = dr;
         }
 
         (flush_denorm(xl).clamp(-3.0, 3.0), flush_denorm(xr).clamp(-3.0, 3.0))

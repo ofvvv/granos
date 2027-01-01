@@ -1,9 +1,12 @@
+use crate::dsp::oversampling::StereoOversampler;
 use crate::dsp::{
     hann_window, hermite, semitones_to_ratio, shaper_rate_to_beats, soft_limit,
     sync_div_to_seconds, wrap_buffer_pos_f32, wrap_buffer_pos_f64, DcBlocker, FastRng, OnePoleLp,
     SvfStereo, TiltFilter,
 };
-use crate::params::{FurnaceBand, FurnaceMode, ModMode, ShaperRate, ShaperTarget, SyncDiv};
+use crate::params::{
+    FurnaceBand, FurnaceMode, ModMode, OversamplingMode, ShaperRate, ShaperTarget, SyncDiv,
+};
 use crate::telemetry::{UiTelemetry, SHAPER_POINTS};
 use serde::{Deserialize, Serialize};
 use std::f32::consts::{FRAC_PI_2, PI, TAU};
@@ -428,6 +431,7 @@ pub struct FurnaceFx {
     slew_l: f32,
     slew_r: f32,
     tilt: TiltFilter,
+    os: StereoOversampler,
 }
 
 impl FurnaceFx {
@@ -445,6 +449,7 @@ impl FurnaceFx {
             slew_l: 0.0,
             slew_r: 0.0,
             tilt,
+            os: StereoOversampler::new(),
         }
     }
 
@@ -463,6 +468,7 @@ impl FurnaceFx {
         self.slew_l = 0.0;
         self.slew_r = 0.0;
         self.tilt.reset();
+        self.os.reset();
     }
 
     #[inline]
@@ -471,6 +477,18 @@ impl FurnaceFx {
         l: f32,
         r: f32,
         p: &FurnaceParams,
+        telemetry: &UiTelemetry,
+    ) -> (f32, f32) {
+        self.process_sample_os(l, r, p, OversamplingMode::Off1x, telemetry)
+    }
+
+    #[inline]
+    pub fn process_sample_os(
+        &mut self,
+        l: f32,
+        r: f32,
+        p: &FurnaceParams,
+        os_mode: OversamplingMode,
         telemetry: &UiTelemetry,
     ) -> (f32, f32) {
         let fb = p.feedback.clamp(0.0, 0.72);
@@ -507,10 +525,15 @@ impl FurnaceFx {
             self.slew_r += (tgt_r - self.slew_r).clamp(-max_slew, max_slew);
             (self.slew_l, self.slew_r)
         } else {
-            (
-                eval_furnace_curve(proc_l, p.mode, p.drive, p.bias),
-                eval_furnace_curve(proc_r, p.mode, p.drive, p.bias),
-            )
+            let mode = p.mode;
+            let drive = p.drive;
+            let bias = p.bias;
+            self.os.process(os_mode, proc_l, proc_r, |sl, sr| {
+                (
+                    eval_furnace_curve(sl, mode, drive, bias),
+                    eval_furnace_curve(sr, mode, drive, bias),
+                )
+            })
         };
 
         let hc_c = 1.0 - (-TAU * p.hicut.clamp(1200.0, 18000.0) / self.sample_rate).exp();
