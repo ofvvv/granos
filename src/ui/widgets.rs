@@ -1144,7 +1144,7 @@ fn ofv_knob_readout_mod_inner<P: Param>(
                     const SPEED_TARGETS: &[f32] =
                         &[-2.0, -1.5, -1.0, -0.5, -0.25, 0.0, 0.25, 0.5, 1.0, 1.5, 2.0];
                     let raw_spd = -2.0 + next_raw * 4.0;
-                    let snapped = apply_magnetic_targets_snap(raw_spd, SPEED_TARGETS, 0.045);
+                    let snapped = apply_magnetic_targets_snap(raw_spd, SPEED_TARGETS, 0.065);
                     ((snapped + 2.0) / 4.0).clamp(0.0, 1.0)
                 } else if pitch_snap && !fine {
                     let hi_st = parse_knob_numeric_input(&param.normalized_value_to_string(1.0, false))
@@ -2201,28 +2201,25 @@ impl MorphVisual {
             let k = (vw.powf(0.55) + if hov { 0.35 } else { 0.0 }).clamp(0.0, 1.0);
             lerp_color(palette.text_muted, accent_color(vrgb, 255), k)
         };
-        let pc = (w_c * 100.0).round() as i32;
-        let ps = (w_s * 100.0).round() as i32;
-        let pq = (100 - pc - ps).max(0);
-        let lbl_font = font_micro(scale * 0.84);
+        let lbl_font = font_micro(scale * 0.86);
         painter.text(
             lbl_c_rect.center(),
             egui::Align2::CENTER_CENTER,
-            format!("CLD {pc}%"),
+            "CLOUD",
             lbl_font.clone(),
             lbl_col(cloud_rgb, w_c, resp_c.hovered()),
         );
         painter.text(
             egui::pos2(lbl_q_rect.min.x + 1.0 * scale, lbl_q_rect.center().y),
             egui::Align2::LEFT_CENTER,
-            format!("QNT {pq}%"),
+            "QUANTIC",
             lbl_font.clone(),
             lbl_col(quantic_rgb, w_q, resp_q.hovered()),
         );
         painter.text(
             egui::pos2(lbl_s_rect.max.x - 1.0 * scale, lbl_s_rect.center().y),
             egui::Align2::RIGHT_CENTER,
-            format!("STR {ps}%"),
+            "STRETCH",
             lbl_font,
             lbl_col(stretch_rgb, w_s, resp_s.hovered()),
         );
@@ -3499,9 +3496,10 @@ pub fn ofv_capture_bar(
             Stroke::new((0.8 * scale).max(0.6), palette.border),
         );
 
-        // High-resolution crisp waveform with Morph-Triangle-resolution Bayer 4x4 dither overlay
+        // High-resolution auto-normalized waveform (loudest peaks always fill full height)
+        // with fine Morph-Triangle-resolution Bayer 4x4 halftone dither overlay.
         let wf_rgb = if is_rec { rec_rgb } else { accent };
-        let max_half = (inner.height() * 0.46).max(2.5);
+        let max_half = (inner.height() * 0.48).max(2.5);
         let col_fill = accent_color(wf_rgb, 148);
         let col_crest = accent_color(wf_rgb, 245);
         let col_dither_hi = Color32::from_rgba_unmultiplied(
@@ -3513,6 +3511,10 @@ pub fn ofv_capture_bar(
         let col_dither_shadow = accent_color(wf_rgb, 210);
 
         if has_audio {
+            let max_peak = (0..CAPTURE_PEAKS)
+                .map(|i| recorder.peaks[i].load(Ordering::Relaxed))
+                .fold(0.0_f32, f32::max);
+            let inv_peak = 1.0 / max_peak.max(0.008);
             let reduce = is_reduce_motion(ui.ctx());
             let step = (1.25 * scale).max(1.0);
             let cols = ((inner.width() / step).ceil() as usize).max(1);
@@ -3532,10 +3534,11 @@ pub fn ofv_capture_bar(
                 let frac = f - i0 as f32;
                 let a0 = recorder.peaks[i0].load(Ordering::Relaxed);
                 let a1 = recorder.peaks[i1].load(Ordering::Relaxed);
-                let amp = (a0 + (a1 - a0) * frac).clamp(0.0, 1.0);
-                if amp < 0.005 {
+                let raw_amp = (a0 + (a1 - a0) * frac).clamp(0.0, 1.0);
+                if raw_amp < 0.0005 {
                     continue;
                 }
+                let amp = (raw_amp * inv_peak).clamp(0.0, 1.0);
                 let half_h = (amp * max_half).max(0.8);
                 let w_col = step.min(inner.max.x - px_x);
                 push_solid_quad(
@@ -3577,7 +3580,7 @@ pub fn ofv_capture_bar(
             let dcols = ((inner.width() / dcell).floor() as usize).max(1);
             let drows = ((inner.height() / dcell).floor() as usize).max(1);
             let dmid_row = (drows - 1) as f32 * 0.5;
-            let dmax_half = (dmid_row - 0.25).max(1.5);
+            let dmax_half = (dmid_row - 0.1).max(1.5);
             let mut dither_mesh = egui::Mesh::default();
             for cx in 0..dcols {
                 let u = cx as f32 / (dcols - 1).max(1) as f32;
@@ -3585,14 +3588,15 @@ pub fn ofv_capture_bar(
                 let i0 = (f as usize).min(CAPTURE_PEAKS - 1);
                 let i1 = (i0 + 1).min(CAPTURE_PEAKS - 1);
                 let frac = f - i0 as f32;
-                let amp = (recorder.peaks[i0].load(Ordering::Relaxed)
+                let raw_amp = (recorder.peaks[i0].load(Ordering::Relaxed)
                     + (recorder.peaks[i1].load(Ordering::Relaxed)
                         - recorder.peaks[i0].load(Ordering::Relaxed))
                         * frac)
                     .clamp(0.0, 1.0);
-                if amp < 0.015 {
+                if raw_amp < 0.001 {
                     continue;
                 }
+                let amp = (raw_amp * inv_peak).clamp(0.0, 1.0);
                 let half_h = (amp * dmax_half).max(0.8);
                 let shimmer = if is_rec && !reduce {
                     0.08 * (cx as f32 * 0.16 - time * 5.2).sin()

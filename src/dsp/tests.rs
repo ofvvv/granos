@@ -1771,11 +1771,13 @@ fn speed_knob_magnetic_snap_hits_musical_targets() {
     const TARGETS: &[f32] = &[-2.0, -1.5, -1.0, -0.5, -0.25, 0.0, 0.25, 0.5, 1.0, 1.5, 2.0];
 
     for &t in TARGETS {
-        assert_eq!(apply_magnetic_targets_snap(t + 0.03, TARGETS, 0.045), t);
-        assert_eq!(apply_magnetic_targets_snap(t - 0.03, TARGETS, 0.045), t);
+        assert_eq!(apply_magnetic_targets_snap(t + 0.055, TARGETS, 0.065), t);
+        assert_eq!(apply_magnetic_targets_snap(t - 0.055, TARGETS, 0.065), t);
     }
-    let free = apply_magnetic_targets_snap(0.73, TARGETS, 0.045);
+    let free = apply_magnetic_targets_snap(0.73, TARGETS, 0.065);
     assert!((free - 0.73).abs() < 1e-6);
+    let free_neg = apply_magnetic_targets_snap(-0.73, TARGETS, 0.065);
+    assert!((free_neg + 0.73).abs() < 1e-6);
 }
 
 #[test]

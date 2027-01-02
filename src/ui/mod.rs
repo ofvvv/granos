@@ -35,9 +35,9 @@ use crate::ui::surface::{
     paint_square_h_dither_fade, paint_square_radial_dither, DitherSurfacePainter,
 };
 use crate::ui::theme::{
-    accent_color, accent_for_theme, clear_hover_hint, configure_visuals, font_brand, font_control,
-    font_micro, font_section, get_hover_hint, lerp_color, set_hover_hint, ThemePalette, UiTab,
-    ENGINE_KNOB_GAP, KNOB_SLOT_H, KNOB_SLOT_W, OUTER_MARGIN,
+    accent_color, accent_for_theme, clear_hover_hint, configure_visuals, desaturate_accent,
+    font_brand, font_control, font_micro, font_section, get_hover_hint, lerp_color,
+    set_hover_hint, ThemePalette, UiTab, ENGINE_KNOB_GAP, KNOB_SLOT_H, KNOB_SLOT_W, OUTER_MARGIN,
 };
 use crate::ui::waveform::WaveformVisual;
 use crate::ui::widgets::{
@@ -89,6 +89,7 @@ pub struct EditorState {
     pub undo_history: UndoHistory,
     pub marquee_key: String,
     pub marquee_start_time: f64,
+    pub prev_redo_chord_down: bool,
     pub mod_drag_source: Option<ModSource>,
     pub mod_learn_source: Option<ModSource>,
     pub mod_hovered_source: Option<ModSource>,
@@ -132,6 +133,7 @@ impl Default for EditorState {
             undo_history: UndoHistory::new(),
             marquee_key: String::new(),
             marquee_start_time: 0.0,
+            prev_redo_chord_down: false,
             mod_drag_source: None,
             mod_learn_source: None,
             mod_hovered_source: None,
@@ -273,7 +275,7 @@ pub fn draw_ui(
         state.mod_learn_source = None;
     }
 
-    // Undo / Redo keyboard shortcuts (Ctrl+Z, Ctrl+Shift+Z, Ctrl+Y) using non-repeat Key events
+    // Undo / Redo keyboard shortcuts (Ctrl+Z / Cmd+Z, Ctrl+Shift+Z / Cmd+Shift+Z, Ctrl+Y / Cmd+Y)
     let mut trigger_undo = false;
     let mut trigger_redo = false;
     if !ctx.wants_keyboard_input() {
@@ -287,7 +289,7 @@ pub fn draw_ui(
                     ..
                 } = ev
                 {
-                    let cmd = modifiers.ctrl || modifiers.command;
+                    let cmd = modifiers.command || modifiers.ctrl || modifiers.mac_cmd;
                     if cmd && *key == egui::Key::Z {
                         if modifiers.shift {
                             trigger_redo = true;
@@ -300,6 +302,37 @@ pub fn draw_ui(
                 }
             }
         });
+
+        // Windows fallback when the host DAW intercepts Ctrl+Shift+Z before egui receives Key::Z
+        #[cfg(target_os = "windows")]
+        {
+            #[link(name = "user32")]
+            extern "system" {
+                fn GetAsyncKeyState(vkey: i32) -> i16;
+            }
+            const VK_SHIFT: i32 = 0x10;
+            const VK_CONTROL: i32 = 0x11;
+            const VK_Y: i32 = 0x59;
+            const VK_Z: i32 = 0x5A;
+            let hovering_ui = ctx.input(|i| i.pointer.hover_pos().is_some());
+            if hovering_ui {
+                let (ctrl_d, shift_d, z_d, y_d) = unsafe {
+                    (
+                        (GetAsyncKeyState(VK_CONTROL) as u16 & 0x8000) != 0,
+                        (GetAsyncKeyState(VK_SHIFT) as u16 & 0x8000) != 0,
+                        (GetAsyncKeyState(VK_Z) as u16 & 0x8000) != 0,
+                        (GetAsyncKeyState(VK_Y) as u16 & 0x8000) != 0,
+                    )
+                };
+                let redo_chord = (ctrl_d && shift_d && z_d) || (ctrl_d && y_d);
+                if redo_chord && !state.prev_redo_chord_down && !trigger_redo {
+                    trigger_redo = true;
+                }
+                state.prev_redo_chord_down = redo_chord;
+            } else {
+                state.prev_redo_chord_down = false;
+            }
+        }
     }
 
     let now = ctx.input(|i| i.time);
@@ -605,8 +638,8 @@ pub fn draw_ui(
             }
             hdr_ui.add_space(6.0 * s);
 
-            // Bordered Engine Selector group — clearly separates VIEWING (selected border/fill)
-            // vs SOUNDING (live activity dot + subtle weight fill bar along bottom edge).
+            // Bordered Engine Selector group — illuminates each mode strictly by its live Morph weight
+            // (0% = completely monochrome gray; higher % = richer engine color; underline marks viewed tab).
             let mut active_tab_rect: Option<Rect> = None;
             for (mode, label, hint, weight) in [
                 (
@@ -642,62 +675,75 @@ pub fn draw_ui(
             ] {
                 let active = active_engine == mode;
                 let mode_col = accent_for_theme(engine_to_tab(mode).accent_rgb(), is_dark);
-                let resp = ofv_pill_button(
-                    &mut hdr_ui,
-                    &mut state.dither_surface,
-                    label,
-                    active,
-                    mode_col,
-                    &palette,
-                    26.0,
-                    s,
-                    true,
-                );
-                let act_t = ctx.animate_bool_with_time(
-                    resp.id.with("snd_act"),
-                    weight > 0.01,
-                    anim_time(ctx, 0.16),
-                );
+                let font = font_control(s);
+                let galley = hdr_ui
+                    .painter()
+                    .layout_no_wrap(label.to_string(), font.clone(), palette.text_primary);
+                let width = (galley.size().x + 16.0 * s).max(26.0 * s);
+                let (rect, resp) =
+                    hdr_ui.allocate_exact_size(egui::vec2(width, 26.0 * s), Sense::click());
+
                 let wt = ctx.animate_value_with_time(
                     resp.id.with("snd_w"),
                     weight.clamp(0.0, 1.0),
+                    anim_time(ctx, 0.14),
+                );
+                let hover_t = ctx.animate_bool_with_time(
+                    resp.id.with("h"),
+                    resp.hovered(),
                     anim_time(ctx, 0.12),
                 );
-                if act_t > 0.02 {
-                    let tp = hdr_ui.painter();
-                    let bar_w = (resp.rect.width() - 6.0 * s) * wt;
-                    if bar_w > 1.0 {
-                        tp.rect_filled(
-                            Rect::from_min_size(
-                                egui::pos2(resp.rect.min.x + 3.0 * s, resp.rect.max.y - 3.0 * s),
-                                egui::vec2(bar_w, 2.0 * s),
-                            ),
-                            1.0 * s,
-                            if active {
-                                Color32::from_rgba_unmultiplied(255, 255, 255, (act_t * 210.0) as u8)
-                            } else {
-                                accent_color(mode_col, (act_t * 240.0) as u8)
-                            },
-                        );
-                    }
-                    let dot_c = egui::pos2(resp.rect.max.x - 5.0 * s, resp.rect.min.y + 5.0 * s);
-                    tp.circle_filled(
-                        dot_c,
-                        (1.8 + wt * 0.9) * act_t * s,
-                        if active {
-                            Color32::from_rgba_unmultiplied(255, 255, 255, (act_t * 235.0) as u8)
-                        } else {
-                            accent_color(mode_col, (act_t * 255.0) as u8)
-                        },
-                    );
-                }
+                let press_t = ctx.animate_bool_with_time(
+                    resp.id.with("p"),
+                    resp.is_pointer_button_down_on(),
+                    anim_time(ctx, 0.06),
+                );
+
+                // Completely gray at 0%; progressively richer engine color as % climbs to 100%
+                let lit_rgb = desaturate_accent(mode_col, wt, is_dark);
+                let idle_fill = lerp_color(palette.well_fill, palette.bg_elevated, hover_t * 0.65);
+                let lit_fill = lerp_color(
+                    idle_fill,
+                    accent_color(lit_rgb, 238),
+                    (wt * 0.96).clamp(0.0, 1.0),
+                );
+                let stroke_col = if wt > 0.02 {
+                    lerp_color(palette.border_strong, accent_color(lit_rgb, 255), wt.powf(0.65))
+                } else {
+                    lerp_color(palette.border, palette.border_strong, hover_t.max(if active { 0.7 } else { 0.0 }))
+                };
+                let text_col = if wt > 0.42 {
+                    Color32::WHITE
+                } else if wt > 0.02 {
+                    lerp_color(palette.text_secondary, Color32::WHITE, wt / 0.42)
+                } else {
+                    lerp_color(palette.text_muted, palette.text_primary, hover_t.max(if active { 0.55 } else { 0.0 }))
+                };
+
+                let draw_rect = rect.translate(egui::vec2(0.0, press_t * 0.9 * s));
+                let tp = hdr_ui.painter();
+                tp.rect_filled(draw_rect, 2.5 * s, lit_fill);
+                tp.rect_stroke(
+                    draw_rect,
+                    2.5 * s,
+                    egui::Stroke::new(1.0 * s, stroke_col),
+                    egui::StrokeKind::Inside,
+                );
+                tp.text(
+                    draw_rect.center(),
+                    egui::Align2::CENTER_CENTER,
+                    label,
+                    font,
+                    text_col,
+                );
+
                 if resp.hovered() {
                     let pct = (weight * 100.0).round() as i32;
                     let w_hint = format!("{hint} ({pct}%)");
                     set_hover_hint(ctx, label, &w_hint);
                 }
                 if active {
-                    active_tab_rect = Some(resp.rect);
+                    active_tab_rect = Some(rect);
                 }
                 if resp.clicked() {
                     setter.begin_set_parameter(&params.engine);
@@ -827,27 +873,27 @@ pub fn draw_ui(
                 apply_full_preset(next, params, rack_bridge, setter);
             }
 
-            // Compact vector Undo / Redo buttons (Ctrl+Z / Ctrl+Shift+Z)
+            // Compact vector Undo / Redo buttons (Ctrl+Z / Ctrl+Shift+Z on Win/Linux, Cmd on macOS)
             let can_u = state.undo_history.can_undo();
             let can_r = state.undo_history.can_redo();
             let ub = ofv_undo_redo_button(&mut hdr_ui, &mut state.dither_surface, false, can_u, accent, &palette, 24.0, s);
             if ub.hovered() {
-                set_hover_hint(
-                    ctx,
-                    tr(lang, "UNDO", "DESHACER"),
-                    tr(lang, "Undo last change (Ctrl+Z)", "Deshace el último cambio (Ctrl+Z)"),
-                );
+                #[cfg(target_os = "macos")]
+                let u_hint = tr(lang, "Undo last change (Cmd+Z)", "Deshace el último cambio (Cmd+Z)");
+                #[cfg(not(target_os = "macos"))]
+                let u_hint = tr(lang, "Undo last change (Ctrl+Z)", "Deshace el último cambio (Ctrl+Z)");
+                set_hover_hint(ctx, tr(lang, "UNDO", "DESHACER"), u_hint);
             }
             if ub.clicked() && can_u {
                 trigger_undo = true;
             }
             let rb = ofv_undo_redo_button(&mut hdr_ui, &mut state.dither_surface, true, can_r, accent, &palette, 24.0, s);
             if rb.hovered() {
-                set_hover_hint(
-                    ctx,
-                    tr(lang, "REDO", "REHACER"),
-                    tr(lang, "Redo change (Ctrl+Shift+Z / Ctrl+Y)", "Rehace el cambio (Ctrl+Shift+Z / Ctrl+Y)"),
-                );
+                #[cfg(target_os = "macos")]
+                let r_hint = tr(lang, "Redo change (Cmd+Shift+Z / Cmd+Y)", "Rehace el cambio (Cmd+Shift+Z / Cmd+Y)");
+                #[cfg(not(target_os = "macos"))]
+                let r_hint = tr(lang, "Redo change (Ctrl+Shift+Z / Ctrl+Y)", "Rehace el cambio (Ctrl+Shift+Z / Ctrl+Y)");
+                set_hover_hint(ctx, tr(lang, "REDO", "REHACER"), r_hint);
             }
             if rb.clicked() && can_r {
                 trigger_redo = true;
