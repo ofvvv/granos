@@ -83,6 +83,10 @@ fn default_morph_b() -> f32 {
     1.0
 }
 
+fn default_auto_update() -> bool {
+    true
+}
+
 fn default_env_attack() -> f32 {
     0.50
 }
@@ -97,6 +101,10 @@ pub struct UserPrefs {
     pub ui_lang: UiLang,
     #[serde(default)]
     pub reduce_motion: bool,
+    #[serde(default = "default_auto_update")]
+    pub auto_update: bool,
+    #[serde(default)]
+    pub last_update_check_unix: u64,
     #[serde(default)]
     pub favorite_presets: Vec<String>,
 }
@@ -108,6 +116,8 @@ impl Default for UserPrefs {
             ui_dark: DEFAULT_UI_DARK,
             ui_lang: UiLang::En,
             reduce_motion: false,
+            auto_update: true,
+            last_update_check_unix: 0,
             favorite_presets: Vec::new(),
         }
     }
@@ -175,6 +185,30 @@ pub fn save_user_reduce_motion(reduce: bool) {
     let mut prefs = load_saved_prefs();
     prefs.reduce_motion = reduce;
     write_prefs(&prefs);
+}
+
+pub fn load_saved_auto_update() -> bool {
+    load_saved_prefs().auto_update
+}
+
+pub fn save_user_auto_update(enabled: bool) {
+    let mut prefs = load_saved_prefs();
+    prefs.auto_update = enabled;
+    write_prefs(&prefs);
+}
+
+pub fn load_last_update_check_unix() -> u64 {
+    load_saved_prefs().last_update_check_unix
+}
+
+pub fn save_last_update_check_unix(ts: u64) {
+    let mut prefs = load_saved_prefs();
+    prefs.last_update_check_unix = ts;
+    write_prefs(&prefs);
+}
+
+pub fn updates_cache_dir() -> PathBuf {
+    user_data_dir().join("updates")
 }
 
 pub fn load_favorite_presets() -> HashSet<String> {

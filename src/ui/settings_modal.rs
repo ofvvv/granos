@@ -1,11 +1,12 @@
-//! Compact centered Bayer-bordered Settings modal opened by clicking `grano`.
-//! Provides Language switching (EN / ES), Reduce Animations toggle, and a
-//! reverse-relief (debossed) metallic `made by ofv` engraving directly on the surface.
+//! Compact centered Bayer-bordered Settings modal opened by clicking `granos`.
+//! Provides Language switching (EN / ES), Reduce Animations toggle, GitHub Auto-Update
+//! controls (enabled by default), and a reverse-relief (debossed) metallic `made by ofv` engraving.
 
 use crate::ui::i18n::{anim_time, set_reduce_motion, set_ui_lang, tr, UiLang};
 use crate::ui::surface::DitherSurfacePainter;
 use crate::ui::theme::{font_brand, font_control, font_heading, font_micro, font_section, ThemePalette};
-use crate::ui::user_store::{save_user_lang, save_user_reduce_motion};
+use crate::ui::updater::{global_updater, UpdateStatus, CURRENT_VERSION};
+use crate::ui::user_store::{save_user_auto_update, save_user_lang, save_user_reduce_motion};
 use crate::ui::widgets::ofv_pill_button;
 use nih_plug_egui::egui::{self, Color32, Pos2, Rect, Sense};
 
@@ -36,7 +37,6 @@ fn paint_debossed_metallic_signature(
         )
     };
 
-    // 1. Top-left dark inner groove shadow (creates sunken reverse-relief depth)
     painter.text(
         Pos2::new(center.x - 0.75 * scale, center.y - 0.85 * scale),
         egui::Align2::CENTER_CENTER,
@@ -44,7 +44,6 @@ fn paint_debossed_metallic_signature(
         font.clone(),
         groove_shadow,
     );
-    // 2. Bottom-right sharp metallic specular rim highlight
     painter.text(
         Pos2::new(center.x + 0.75 * scale, center.y + 0.90 * scale),
         egui::Align2::CENTER_CENTER,
@@ -52,7 +51,6 @@ fn paint_debossed_metallic_signature(
         font.clone(),
         spec_rim,
     );
-    // 3. Subtle cool silver inner metallic sheen
     painter.text(
         Pos2::new(center.x, center.y + 0.25 * scale),
         egui::Align2::CENTER_CENTER,
@@ -60,7 +58,6 @@ fn paint_debossed_metallic_signature(
         font.clone(),
         metal_sheen,
     );
-    // 4. Engraved brushed-steel core
     painter.text(center, egui::Align2::CENTER_CENTER, text, font, metal_core);
 }
 
@@ -71,6 +68,7 @@ pub fn draw_settings_modal(
     open: &mut bool,
     lang: &mut UiLang,
     reduce_motion: &mut bool,
+    auto_update: &mut bool,
     dither_surface: &mut DitherSurfacePainter,
     accent: [f32; 3],
     palette: &ThemePalette,
@@ -90,8 +88,8 @@ pub fn draw_settings_modal(
         return;
     }
 
-    let modal_w = 328.0 * scale;
-    let modal_h = 232.0 * scale;
+    let modal_w = 356.0 * scale;
+    let modal_h = 332.0 * scale;
     let slide_y = (1.0 - open_t) * 10.0 * scale;
     let modal_rect = Rect::from_center_size(
         egui::pos2(full_rect.center().x, full_rect.center().y + slide_y),
@@ -104,6 +102,14 @@ pub fn draw_settings_modal(
         palette.surface_fill.b(),
         (palette.surface_fill.a() as f32 * open_t) as u8,
     );
+
+    let update_status = global_updater().status();
+    if matches!(
+        update_status,
+        UpdateStatus::Checking | UpdateStatus::Downloading { .. }
+    ) {
+        ctx.request_repaint_after(std::time::Duration::from_millis(120));
+    }
 
     egui::Area::new(egui::Id::new("ofv_settings_modal"))
         .order(egui::Order::Foreground)
@@ -140,12 +146,18 @@ pub fn draw_settings_modal(
 
             let cur_lang = *lang;
 
-            // Row 1: Header
+            // Row 1: Header + version tag
             mui.horizontal(|ui| {
                 ui.label(
                     egui::RichText::new(tr(cur_lang, "SETTINGS", "CONFIGURACIÓN"))
                         .font(font_heading(scale))
                         .color(palette.text_primary),
+                );
+                ui.add_space(6.0 * scale);
+                ui.label(
+                    egui::RichText::new(format!("v{CURRENT_VERSION}"))
+                        .font(font_micro(scale))
+                        .color(palette.text_muted),
                 );
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ofv_pill_button(
@@ -224,7 +236,7 @@ pub fn draw_settings_modal(
                     }
                 });
             });
-            mui.add_space(18.0 * scale);
+            mui.add_space(16.0 * scale);
 
             // Row 3: Reduce Animations toggle
             mui.horizontal(|ui| {
@@ -288,6 +300,188 @@ pub fn draw_settings_modal(
                         set_reduce_motion(ctx, false);
                     }
                 });
+            });
+            mui.add_space(16.0 * scale);
+
+            // Row 4: Automatic GitHub Updates toggle (default ON)
+            mui.horizontal(|ui| {
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 2.0 * scale;
+                    ui.label(
+                        egui::RichText::new(tr(
+                            cur_lang,
+                            "AUTO-UPDATE",
+                            "ACTUALIZACIÓN AUTO",
+                        ))
+                        .font(font_section(scale))
+                        .color(palette.text_primary),
+                    );
+                    ui.label(
+                        egui::RichText::new(tr(
+                            cur_lang,
+                            "Download & install from GitHub",
+                            "Descarga e instala desde GitHub",
+                        ))
+                        .font(font_micro(scale))
+                        .color(palette.text_muted),
+                    );
+                });
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0 * scale;
+                    let on_lbl = tr(cur_lang, "ON", "SÍ");
+                    let off_lbl = tr(cur_lang, "OFF", "NO");
+                    if ofv_pill_button(
+                        ui,
+                        dither_surface,
+                        on_lbl,
+                        *auto_update,
+                        accent,
+                        palette,
+                        22.0,
+                        scale,
+                        false,
+                    )
+                    .clicked()
+                    {
+                        *auto_update = true;
+                        save_user_auto_update(true);
+                        global_updater().check_now(true);
+                    }
+                    if ofv_pill_button(
+                        ui,
+                        dither_surface,
+                        off_lbl,
+                        !*auto_update,
+                        accent,
+                        palette,
+                        22.0,
+                        scale,
+                        false,
+                    )
+                    .clicked()
+                    {
+                        *auto_update = false;
+                        save_user_auto_update(false);
+                        global_updater().cancel_scheduled_on_exit();
+                    }
+                });
+            });
+            mui.add_space(12.0 * scale);
+
+            // Row 5: Live Update Status Well + Action Button (`CHECK` / `INSTALL`)
+            let well_h = 34.0 * scale;
+            let (well_rect, _) =
+                mui.allocate_exact_size(egui::vec2(inner.width(), well_h), Sense::hover());
+            mui.painter()
+                .rect_filled(well_rect, 3.0 * scale, palette.well_fill);
+
+            let (status_txt, is_ready_action) = match &update_status {
+                UpdateStatus::Idle => (
+                    tr(
+                        cur_lang,
+                        "Checks GitHub every 6h",
+                        "Revisa GitHub cada 6h",
+                    )
+                    .to_string(),
+                    false,
+                ),
+                UpdateStatus::Checking => (
+                    tr(cur_lang, "Checking for updates...", "Buscando actualizaciones...")
+                        .to_string(),
+                    false,
+                ),
+                UpdateStatus::UpToDate => (
+                    format!(
+                        "{} (v{CURRENT_VERSION})",
+                        tr(cur_lang, "Up to date", "Al día")
+                    ),
+                    false,
+                ),
+                UpdateStatus::Downloading { version } => (
+                    format!(
+                        "{} {version}...",
+                        tr(cur_lang, "Downloading", "Descargando")
+                    ),
+                    false,
+                ),
+                UpdateStatus::ReadyToInstall { version, .. } => (
+                    format!(
+                        "{version} · {}",
+                        tr(cur_lang, "Ready to install", "Lista para instalar")
+                    ),
+                    true,
+                ),
+                UpdateStatus::ScheduledOnExit { version, .. } => (
+                    format!(
+                        "{version} · {}",
+                        tr(cur_lang, "Installs on DAW exit", "Al cerrar el DAW")
+                    ),
+                    true,
+                ),
+                UpdateStatus::LaunchedInstaller { version } => (
+                    format!(
+                        "{} {version}",
+                        tr(cur_lang, "Installer opened:", "Instalador abierto:")
+                    ),
+                    false,
+                ),
+                UpdateStatus::Error(err) => (
+                    format!(
+                        "{}: {err}",
+                        tr(cur_lang, "Update check failed", "Error al buscar")
+                    ),
+                    false,
+                ),
+            };
+
+            let well_inner = well_rect.shrink2(egui::vec2(10.0 * scale, 4.0 * scale));
+            let mut wui = ui.new_child(
+                egui::UiBuilder::new()
+                    .max_rect(well_inner)
+                    .layout(egui::Layout::left_to_right(egui::Align::Center)),
+            );
+            let btn_lbl = if is_ready_action {
+                tr(cur_lang, "INSTALL", "INSTALAR")
+            } else {
+                tr(cur_lang, "CHECK", "BUSCAR")
+            };
+            let text_max_w = (well_inner.width() - 78.0 * scale).max(60.0 * scale);
+            wui.add_sized(
+                egui::vec2(text_max_w, well_inner.height()),
+                egui::Label::new(
+                    egui::RichText::new(status_txt)
+                        .font(font_micro(scale))
+                        .color(if is_ready_action {
+                            palette.text_primary
+                        } else {
+                            palette.text_secondary
+                        }),
+                )
+                .truncate(),
+            );
+            wui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let busy = matches!(
+                    update_status,
+                    UpdateStatus::Checking | UpdateStatus::Downloading { .. }
+                );
+                let resp = ofv_pill_button(
+                    ui,
+                    dither_surface,
+                    btn_lbl,
+                    is_ready_action,
+                    accent,
+                    palette,
+                    22.0,
+                    scale,
+                    busy,
+                );
+                if resp.clicked() && !busy {
+                    if is_ready_action {
+                        global_updater().install_now();
+                    } else {
+                        global_updater().check_now(*auto_update);
+                    }
+                }
             });
 
             // Subtle hint line + debossed metallic `made by ofv` directly on modal surface

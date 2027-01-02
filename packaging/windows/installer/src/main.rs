@@ -21,6 +21,8 @@ const MB_ICONINFORMATION: u32 = 0x0000_0040;
 const MB_ICONERROR: u32 = 0x0000_0010;
 const IDOK: i32 = 1;
 const SW_SHOWNORMAL: i32 = 1;
+const SYNCHRONIZE: u32 = 0x0010_0000;
+const WAIT_INFINITE: u32 = 0xFFFF_FFFF;
 
 #[link(name = "user32")]
 extern "system" {
@@ -37,6 +39,13 @@ extern "system" {
         dir: *const u16,
         n_show: i32,
     ) -> isize;
+}
+
+#[link(name = "kernel32")]
+extern "system" {
+    fn OpenProcess(desired_access: u32, inherit_handle: i32, process_id: u32) -> *mut core::ffi::c_void;
+    fn WaitForSingleObject(handle: *mut core::ffi::c_void, milliseconds: u32) -> u32;
+    fn CloseHandle(handle: *mut core::ffi::c_void) -> i32;
 }
 
 fn wide(s: &str) -> Vec<u16> {
@@ -63,13 +72,17 @@ fn can_write_dir(dir: &Path) -> bool {
     }
 }
 
-fn relaunch_elevated() -> bool {
+fn relaunch_elevated(auto_update: bool) -> bool {
     let Ok(exe) = std::env::current_exe() else {
         return false;
     };
     let op = wide("runas");
     let file = wide(&exe.to_string_lossy());
-    let params = wide("--elevated");
+    let params = if auto_update {
+        wide("--elevated --auto-update")
+    } else {
+        wide("--elevated")
+    };
     let res = unsafe {
         ShellExecuteW(
             ptr::null_mut(),
@@ -81,6 +94,51 @@ fn relaunch_elevated() -> bool {
         )
     };
     res > 32
+}
+
+fn wait_for_process_exit(pid: u32) {
+    if pid == 0 {
+        return;
+    }
+    unsafe {
+        let handle = OpenProcess(SYNCHRONIZE, 0, pid);
+        if !handle.is_null() {
+            let _ = WaitForSingleObject(handle, WAIT_INFINITE);
+            let _ = CloseHandle(handle);
+        }
+    }
+    std::thread::sleep(std::time::Duration::from_millis(600));
+}
+
+fn is_auto_update_disabled_in_prefs() -> bool {
+    let Ok(appdata) = std::env::var("APPDATA") else {
+        return false;
+    };
+    let prefs = Path::new(&appdata)
+        .join("OFV Audio")
+        .join("ofv_grain")
+        .join("prefs.json");
+    let Ok(raw) = fs::read_to_string(prefs) else {
+        return false;
+    };
+    let compact: String = raw.chars().filter(|c| !c.is_whitespace()).collect();
+    compact.contains("\"auto_update\":false")
+}
+
+fn install_all_with_retries(retries: usize) -> io::Result<()> {
+    let mut last_err = None;
+    for attempt in 0..=retries {
+        match install_all() {
+            Ok(()) => return Ok(()),
+            Err(err) => {
+                last_err = Some(err);
+                if attempt < retries {
+                    std::thread::sleep(std::time::Duration::from_millis(500));
+                }
+            }
+        }
+    }
+    Err(last_err.unwrap_or_else(|| io::Error::new(io::ErrorKind::Other, "Install failed")))
 }
 
 fn install_all() -> io::Result<()> {
@@ -109,10 +167,31 @@ fn install_all() -> io::Result<()> {
 }
 
 fn main() {
-    let elevated = std::env::args().any(|a| a == "--elevated");
+    let args: Vec<String> = std::env::args().collect();
+    let elevated = args.iter().any(|a| a == "--elevated");
+    let mut auto_update = args.iter().any(|a| a == "--auto-update");
+    let mut wait_pid: Option<u32> = None;
+    for i in 0..args.len() {
+        if args[i] == "--wait-pid" {
+            if let Some(val) = args.get(i + 1) {
+                wait_pid = val.parse::<u32>().ok();
+            }
+        }
+    }
+
     let title = "granos by ofv — Installer / Instalador (Windows x64)";
 
     if !elevated {
+        if let Some(pid) = wait_pid {
+            wait_for_process_exit(pid);
+            if is_auto_update_disabled_in_prefs() {
+                return;
+            }
+            auto_update = true;
+        }
+    }
+
+    if !elevated && !auto_update {
         let prompt = "This will install granos by ofv v0.3.0 (VST3 + CLAP) into:\n\
             • C:\\Program Files\\Common Files\\VST3\\granos.vst3\n\
             • C:\\Program Files\\Common Files\\CLAP\\granos.clap\n\n\
@@ -124,7 +203,7 @@ fn main() {
     }
 
     if !elevated && !can_write_dir(Path::new(VST3_DIR)) {
-        if relaunch_elevated() {
+        if relaunch_elevated(auto_update) {
             return;
         }
         msgbox(
@@ -136,16 +215,19 @@ fn main() {
         return;
     }
 
-    match install_all() {
+    let retries = if auto_update { 6 } else { 0 };
+    match install_all_with_retries(retries) {
         Ok(()) => {
-            msgbox(
-                title,
-                "granos by ofv v0.3.0 installed successfully!\n\
-                Rescan plugins in your DAW to use it.\n\n\
-                ¡granos by ofv v0.3.0 instalado correctamente!\n\
-                Vuelve a escanear plugins en tu DAW.",
-                MB_OK | MB_ICONINFORMATION,
-            );
+            if !auto_update {
+                msgbox(
+                    title,
+                    "granos by ofv v0.3.0 installed successfully!\n\
+                    Rescan plugins in your DAW to use it.\n\n\
+                    ¡granos by ofv v0.3.0 instalado correctamente!\n\
+                    Vuelve a escanear plugins en tu DAW.",
+                    MB_OK | MB_ICONINFORMATION,
+                );
+            }
         }
         Err(err) => {
             let msg = format!(

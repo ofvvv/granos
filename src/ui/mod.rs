@@ -9,6 +9,7 @@ pub mod rack_ui;
 pub mod settings_modal;
 pub mod surface;
 pub mod theme;
+pub mod updater;
 pub mod user_store;
 pub mod waveform;
 pub mod widgets;
@@ -63,6 +64,8 @@ pub struct EditorState {
     pub preset_browser: PresetBrowserState,
     pub ui_lang: UiLang,
     pub reduce_motion: bool,
+    pub auto_update: bool,
+    pub update_check_kicked: bool,
     pub settings_open: bool,
     pub last_style_key: (bool, u32, [u8; 3]),
     pub last_hover_hint: Option<(String, String)>,
@@ -108,6 +111,8 @@ impl Default for EditorState {
             preset_browser: PresetBrowserState::default(),
             ui_lang: crate::ui::user_store::load_saved_lang(),
             reduce_motion: crate::ui::user_store::load_saved_reduce_motion(),
+            auto_update: crate::ui::user_store::load_saved_auto_update(),
+            update_check_kicked: false,
             settings_open: false,
             last_style_key: (false, 0, [0, 0, 0]),
             last_hover_hint: None,
@@ -185,6 +190,12 @@ pub fn draw_ui(
 ) {
     if drag_drop::is_drag_in_progress() {
         return;
+    }
+
+    // Kick off non-blocking background update check once per UI session (disabled in tests).
+    if !state.update_check_kicked {
+        state.update_check_kicked = true;
+        crate::ui::updater::global_updater().maybe_start_auto_check(state.auto_update);
     }
 
     // Ensure Stretch ring buffer matches the user-selected 12s..5m length (allocates off audio thread!)
@@ -1144,9 +1155,26 @@ pub fn draw_ui(
                 trigger_redo = true;
             }
 
-            // Expanded Contextual Hover Info Strip filling all space right up to INIT,
+            // Expanded Contextual Hover Info Strip filling all space right up to the update pill / INIT,
             // with smooth 2s-pause ping-pong marquee scrolling whenever descriptions overflow.
-            let right_cluster_w = 144.0 * s;
+            let update_status = crate::ui::updater::global_updater().status();
+            let update_pill = match &update_status {
+                crate::ui::updater::UpdateStatus::Downloading { version } => {
+                    Some((format!("↓ {version}"), false, version.clone()))
+                }
+                crate::ui::updater::UpdateStatus::ReadyToInstall { version, .. } => {
+                    Some((format!("↑ {version}"), true, version.clone()))
+                }
+                crate::ui::updater::UpdateStatus::ScheduledOnExit { version, .. } => {
+                    Some((format!("↑ {version}"), true, version.clone()))
+                }
+                _ => None,
+            };
+            let right_cluster_w = if update_pill.is_some() {
+                222.0 * s
+            } else {
+                144.0 * s
+            };
             let info_w = (rect_header.max.x - hdr_ui.cursor().left() - right_cluster_w - 8.0 * s)
                 .max(40.0 * s);
             if info_w > 70.0 * s {
@@ -1332,6 +1360,64 @@ pub fn draw_ui(
                         .record_if_changed(&active_preset_name, pre_snap);
                     reset_to_init(params, rack_bridge, mod_bridge, setter);
                     state.waveform_vis.stretch_zoom_reset();
+                }
+
+                if let Some((pill_lbl, is_ready, ver)) = update_pill {
+                    let upd_btn = ofv_pill_button(
+                        ui,
+                        &mut state.dither_surface,
+                        &pill_lbl,
+                        is_ready,
+                        accent,
+                        &palette,
+                        24.0,
+                        s,
+                        false,
+                    );
+                    if upd_btn.hovered() {
+                        match &update_status {
+                            crate::ui::updater::UpdateStatus::ScheduledOnExit { .. } => {
+                                let desc = match lang {
+                                    UiLang::En => format!("{ver} downloaded · Installs when you close your DAW (click to install now)"),
+                                    UiLang::Es => format!("{ver} descargada · Se instalará al cerrar el DAW (clic para instalar ahora)"),
+                                };
+                                set_hover_hint(
+                                    ctx,
+                                    tr(lang, "UPDATE READY", "ACTUALIZACIÓN LISTA"),
+                                    &desc,
+                                );
+                            }
+                            crate::ui::updater::UpdateStatus::ReadyToInstall { .. } => {
+                                let desc = match lang {
+                                    UiLang::En => format!("{ver} ready · Click to launch installer"),
+                                    UiLang::Es => format!("{ver} lista · Clic para abrir el instalador"),
+                                };
+                                set_hover_hint(
+                                    ctx,
+                                    tr(lang, "UPDATE READY", "ACTUALIZACIÓN LISTA"),
+                                    &desc,
+                                );
+                            }
+                            _ => {
+                                let desc = match lang {
+                                    UiLang::En => format!("Downloading update {ver} in background..."),
+                                    UiLang::Es => format!("Descargando actualización {ver} en segundo plano..."),
+                                };
+                                set_hover_hint(
+                                    ctx,
+                                    tr(lang, "UPDATING", "ACTUALIZANDO"),
+                                    &desc,
+                                );
+                            }
+                        }
+                    }
+                    if upd_btn.clicked() {
+                        if is_ready {
+                            crate::ui::updater::global_updater().install_now();
+                        } else {
+                            state.settings_open = true;
+                        }
+                    }
                 }
             });
 
@@ -2025,6 +2111,7 @@ pub fn draw_ui(
         &mut state.settings_open,
         &mut state.ui_lang,
         &mut state.reduce_motion,
+        &mut state.auto_update,
         &mut state.dither_surface,
         accent,
         &palette,
@@ -2640,6 +2727,8 @@ mod tests {
         assert_eq!(def.ui_scale, 1.25);
         assert_eq!(def.ui_lang, UiLang::En);
         assert!(!def.reduce_motion);
+        assert!(def.auto_update);
+        assert_eq!(def.last_update_check_unix, 0);
 
         let legacy: crate::ui::user_store::UserPrefs =
             serde_json::from_str(r#"{"ui_scale": 1.5}"#).expect("legacy prefs parse");
@@ -2647,14 +2736,16 @@ mod tests {
         assert_eq!(legacy.ui_scale, 1.5);
         assert_eq!(legacy.ui_lang, UiLang::En);
         assert!(!legacy.reduce_motion);
+        assert!(legacy.auto_update);
 
         let full: crate::ui::user_store::UserPrefs = serde_json::from_str(
-            r#"{"ui_scale": 1.25, "ui_dark": true, "ui_lang": "Es", "reduce_motion": true}"#,
+            r#"{"ui_scale": 1.25, "ui_dark": true, "ui_lang": "Es", "reduce_motion": true, "auto_update": false}"#,
         )
         .expect("full prefs parse");
         assert!(full.ui_dark);
         assert_eq!(full.ui_lang, UiLang::Es);
         assert!(full.reduce_motion);
+        assert!(!full.auto_update);
     }
 
     #[test]
