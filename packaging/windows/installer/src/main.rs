@@ -110,14 +110,14 @@ fn install_all() -> io::Result<()> {
 
 fn main() {
     let elevated = std::env::args().any(|a| a == "--elevated");
-    let title = "granos — Installer / Instalador (Windows x64)";
+    let title = "granos by ofv — Installer / Instalador (Windows x64)";
 
     if !elevated {
-        let prompt = "This will install granos v0.1.0 (VST3 + CLAP) into:\n\
+        let prompt = "This will install granos by ofv v0.2.0 (VST3 + CLAP) into:\n\
             • C:\\Program Files\\Common Files\\VST3\\granos.vst3\n\
             • C:\\Program Files\\Common Files\\CLAP\\granos.clap\n\n\
-            Close FL Studio / Ableton Live before continuing.\n\
-            Cierra FL Studio / Ableton Live antes de continuar.";
+            Close your DAW before continuing.\n\
+            Cierra tu DAW antes de continuar.";
         if msgbox(title, prompt, MB_OKCANCEL | MB_ICONINFORMATION) != IDOK {
             return;
         }
@@ -140,18 +140,18 @@ fn main() {
         Ok(()) => {
             msgbox(
                 title,
-                "granos v0.1.0 installed successfully!\n\
-                Rescan plugins in FL Studio or Ableton Live to use it.\n\n\
-                ¡granos v0.1.0 instalado correctamente!\n\
-                Vuelve a escanear plugins en FL Studio o Ableton Live.",
+                "granos by ofv v0.2.0 installed successfully!\n\
+                Rescan plugins in your DAW to use it.\n\n\
+                ¡granos by ofv v0.2.0 instalado correctamente!\n\
+                Vuelve a escanear plugins en tu DAW.",
                 MB_OK | MB_ICONINFORMATION,
             );
         }
         Err(err) => {
             let msg = format!(
-                "Could not install granos ({err}).\n\
-                Make sure FL Studio / Ableton Live is closed and try again.\n\n\
-                No se pudo instalar granos. Cierra FL Studio / Ableton Live e inténtalo de nuevo."
+                "Could not install granos by ofv ({err}).\n\
+                Make sure your DAW is closed and try again.\n\n\
+                No se pudo instalar granos by ofv. Cierra tu DAW e inténtalo de nuevo."
             );
             msgbox(title, &msg, MB_OK | MB_ICONERROR);
         }

@@ -1,4 +1,7 @@
 /target/
+/dist/
+packaging/windows/installer/target/
+packaging/windows/*.exe
 **/*.rs.bk
 *.log
 *.dmp

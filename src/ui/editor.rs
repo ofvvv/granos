@@ -220,8 +220,8 @@ where
         let (unscaled_width, unscaled_height) = self.window_state.size();
         let scaling_factor = self.scaling_factor.load();
 
-        // Bridge Win32 keyboard focus for egui TextEdit widgets inside FL Studio.
-        // baseview never calls SetFocus on WM_LBUTTONDOWN, so typing is swallowed by the DAW.
+        // Bridge Win32 keyboard focus for egui TextEdit widgets inside embedded DAW hosts.
+        // baseview never calls SetFocus on WM_LBUTTONDOWN, so typing can be swallowed by the host.
         let child_hwnd = Arc::new(AtomicUsize::new(0));
         let prev_focus = Arc::new(AtomicUsize::new(0));
         let had_kbd_focus = Arc::new(AtomicBool::new(false));

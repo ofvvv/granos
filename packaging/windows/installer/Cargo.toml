@@ -1,12 +1,12 @@
 [workspace]
 
 [package]
-name = "granos_installer"
-version = "0.1.0"
+name = "granos_by_ofv_installer"
+version = "0.2.0"
 edition = "2021"
 
 [[bin]]
-name = "granos-windows-x64-installer"
+name = "granos-by-ofv-windows-x64-installer"
 path = "src/main.rs"
 
 [profile.release]

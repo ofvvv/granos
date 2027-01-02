@@ -19,7 +19,7 @@ if [[ -z "$VERSION" ]]; then
   echo "ERROR: Could not extract version from Cargo.toml" >&2
   exit 1
 fi
-echo "==> Building granos v${VERSION} for macOS ARM64 (Apple Silicon)"
+echo "==> Building granos by ofv v${VERSION} for macOS ARM64 (Apple Silicon)"
 
 export MACOSX_DEPLOYMENT_TARGET=11.0
 cargo xtask bundle ofv_grain --release
@@ -225,14 +225,14 @@ body { font-family: -apple-system, sans-serif; font-size: 13px; color: #222; }
 h2 { margin-bottom: 6px; }
 </style></head>
 <body>
-<h2>granos v${VERSION} (macOS Apple Silicon / ARM64)</h2>
-<p><strong>Español:</strong> Este instalador instala <b>granos</b> (VST3 y CLAP) para Macs con Apple Silicon (M1/M2/M3/M4), compatible con <b>Ableton Live</b> y <b>FL Studio</b>.</p>
+<h2>granos by ofv v${VERSION} (macOS Apple Silicon / ARM64)</h2>
+<p><strong>Español:</strong> Este instalador instala <b>granos by ofv</b> (VST3 y CLAP) para Macs con Apple Silicon (M1/M2/M3/M4).</p>
 <ul>
   <li>VST3: <code>/Library/Audio/Plug-Ins/VST3/granos.vst3</code></li>
   <li>CLAP: <code>/Library/Audio/Plug-Ins/CLAP/granos.clap</code></li>
 </ul>
 <hr>
-<p><strong>English:</strong> This installer places <b>granos</b> (VST3 and CLAP) for Apple Silicon Macs (M1/M2/M3/M4), ready for <b>Ableton Live</b> and <b>FL Studio</b>.</p>
+<p><strong>English:</strong> This installer places <b>granos by ofv</b> (VST3 and CLAP) for Apple Silicon Macs (M1/M2/M3/M4).</p>
 </body>
 </html>
 EOF
@@ -246,16 +246,8 @@ h2 { margin-bottom: 6px; }
 </style></head>
 <body>
 <h2>Instalación completada / Installation Complete</h2>
-<p><strong>Español:</strong></p>
-<ul>
-  <li><b>Ableton Live:</b> Settings → Plug-Ins → activa <i>Use VST3 Plug-In System Folders</i> y pulsa <i>Rescan</i>.</li>
-  <li><b>FL Studio:</b> Options → Manage plugins → pulsa <i>Find installed plugins</i> y busca <b>granos</b>.</li>
-</ul>
-<p><strong>English:</strong></p>
-<ul>
-  <li><b>Ableton Live:</b> Settings → Plug-Ins → enable <i>Use VST3 Plug-In System Folders</i> and click <i>Rescan</i>.</li>
-  <li><b>FL Studio:</b> Options → Manage plugins → click <i>Find installed plugins</i> and search for <b>granos</b>.</li>
-</ul>
+<p><strong>Español:</strong> Abre tu DAW y vuelve a escanear los plugins VST3/CLAP para cargar <b>granos</b>.</p>
+<p><strong>English:</strong> Open your DAW and rescan VST3/CLAP plugins to load <b>granos</b>.</p>
 </body>
 </html>
 EOF
@@ -264,7 +256,7 @@ DIST_XML="$WORK_DIR/Distribution.xml"
 cat > "$DIST_XML" <<EOF
 <?xml version="1.0" encoding="utf-8"?>
 <installer-gui-script minSpecVersion="2">
-  <title>granos ${VERSION} (macOS ARM64)</title>
+  <title>granos by ofv ${VERSION} (macOS ARM64)</title>
   <options customize="always" require-scripts="false" hostArchitectures="arm64"/>
   <volume-check>
     <allowed-os-versions>
@@ -277,7 +269,7 @@ cat > "$DIST_XML" <<EOF
     <line choice="choice_vst3"/>
     <line choice="choice_clap"/>
   </choices-outline>
-  <choice id="choice_vst3" visible="true" title="VST3 (Ableton Live / FL Studio)" description="Installs granos.vst3 to /Library/Audio/Plug-Ins/VST3">
+  <choice id="choice_vst3" visible="true" title="VST3" description="Installs granos.vst3 to /Library/Audio/Plug-Ins/VST3">
     <pkg-ref id="com.ofvaudio.granos.vst3.pkg"/>
   </choice>
   <choice id="choice_clap" visible="true" title="CLAP" description="Installs granos.clap to /Library/Audio/Plug-Ins/CLAP">
@@ -288,7 +280,7 @@ cat > "$DIST_XML" <<EOF
 </installer-gui-script>
 EOF
 
-FINAL_PKG="$DIST_DIR/granos-v${VERSION}-macos-arm64.pkg"
+FINAL_PKG="$DIST_DIR/granos-by-ofv-v${VERSION}-macos-arm64.pkg"
 productbuild \
   --distribution "$DIST_XML" \
   --package-path "$WORK_DIR" \

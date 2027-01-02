@@ -4,11 +4,11 @@ resolver = "2"
 
 [package]
 name = "ofv_grain"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
-authors = ["OFV Audio"]
+authors = ["ofv"]
 license = "GPL-3.0-or-later"
-description = "Multi-engine real-time granular, spectral stretch, and modular FX rack plugin"
+description = "granos by ofv — real-time zero-latency multi-engine granular synthesis, spectral time-stretch, and modular FX rack (VST3 / CLAP)"
 
 [lib]
 crate-type = ["cdylib", "lib"]

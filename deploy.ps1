@@ -1,4 +1,4 @@
-﻿# OFV Grain — Build, test and auto-deploy VST3 to FL Studio
+﻿# granos by ofv — Build, test and auto-deploy VST3 to the system plugin folder
 $ErrorActionPreference = "Stop"
 Set-Location $PSScriptRoot
 
@@ -14,4 +14,4 @@ if ($LASTEXITCODE -ne 0) {
     throw "cargo xtask deploy failed (exit code $LASTEXITCODE)"
 }
 
-Write-Host "==> Done! Reload or scan OFV Grain in FL Studio." -ForegroundColor Green
+Write-Host "==> Done! Rescan plugins in your DAW to load granos." -ForegroundColor Green

@@ -619,16 +619,16 @@ pub fn draw_ui(
                 brand_resp.hovered() || state.settings_open,
                 anim_time(ctx, 0.14),
             );
-            // Subtle breathing dithered glow behind the `granos` logo
+            // Crisp white breathing dithered glow behind the `granos` logo
             let glow_p = if state.reduce_motion {
                 0.5
             } else {
                 0.5 + 0.5 * (now as f32 * 1.6).sin()
             };
             let logo_glow_r = (16.0 + brand_h * 7.0 + glow_p * 2.5) * s;
-            let logo_glow_a = ((if is_dark { 64.0 } else { 48.0 }) + brand_h * 54.0 + glow_p * 14.0)
-                .clamp(0.0, 210.0) as u8;
-            let logo_glow_col = accent_color(accent, logo_glow_a);
+            let logo_glow_a = ((if is_dark { 82.0 } else { 120.0 }) + brand_h * 60.0 + glow_p * 18.0)
+                .clamp(0.0, 235.0) as u8;
+            let logo_glow_col = Color32::from_rgba_unmultiplied(255, 255, 255, logo_glow_a);
             let logo_gp = ui.painter();
             paint_square_radial_dither(
                 logo_gp,
@@ -741,18 +741,24 @@ pub fn draw_ui(
                     anim_time(ctx, 0.06),
                 );
 
-                // Completely gray at 0%; progressively richer engine color as % climbs to 100%
-                let lit_rgb = desaturate_accent(mode_col, wt, is_dark);
+                // Completely gray at 0%; unmistakable active color floor above 0%, richer toward 100%
+                let color_k = if wt > 0.01 {
+                    (0.52 + 0.48 * wt.powf(0.60)).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                let fill_k = if wt > 0.01 {
+                    (0.62 + 0.38 * wt.powf(0.65)).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                let lit_rgb = desaturate_accent(mode_col, color_k, is_dark);
                 let idle_fill = lerp_color(palette.well_fill, palette.bg_elevated, hover_t * 0.65);
-                let lit_fill = lerp_color(
-                    idle_fill,
-                    accent_color(lit_rgb, 238),
-                    (wt * 0.96).clamp(0.0, 1.0),
-                );
-                let text_col = if wt > 0.42 {
+                let lit_fill = lerp_color(idle_fill, accent_color(lit_rgb, 240), fill_k);
+                let text_col = if wt > 0.08 {
                     Color32::WHITE
-                } else if wt > 0.02 {
-                    lerp_color(palette.text_secondary, Color32::WHITE, wt / 0.42)
+                } else if wt > 0.01 {
+                    lerp_color(palette.text_secondary, Color32::WHITE, wt / 0.08)
                 } else {
                     lerp_color(
                         palette.text_muted,
@@ -2159,7 +2165,7 @@ mod tests {
         unsafe fn raw_end_set_parameter(&self, _param: ParamPtr) {}
         fn get_state(&self) -> PluginState {
             PluginState {
-                version: "0.1.0".to_string(),
+                version: "0.2.0".to_string(),
                 params: BTreeMap::new(),
                 fields: BTreeMap::new(),
             }

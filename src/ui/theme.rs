@@ -166,7 +166,7 @@ pub fn sans(size: f32) -> egui::FontId {
 }
 
 // Strict typographic scale tokens:
-// - Instrument Serif Italic exclusively for the `ofv grain` brand mark
+// - Instrument Serif Italic exclusively for the `granos` brand mark
 // - Crisp JetBrains Mono across ALL controls, knob labels, values, headers & browser text
 //   matching the exact style of `CLOUD / QUANTIC / STRETCH` and section overlines.
 #[inline]

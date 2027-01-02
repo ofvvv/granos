@@ -6,7 +6,7 @@ on:
       release_tag:
         description: "GitHub Release tag to publish"
         required: false
-        default: "v0.1.0-macos-arm64"
+        default: "v0.2.0"
   push:
     tags:
       - "v*"
@@ -38,7 +38,7 @@ jobs:
       - name: Upload installer artifact
         uses: actions/upload-artifact@v4
         with:
-          name: granos-macos-arm64-pkg
+          name: granos-by-ofv-macos-arm64-pkg
           path: dist/*
 
       - name: Publish GitHub Release
@@ -52,29 +52,20 @@ jobs:
           fi
           NOTES_FILE="$(mktemp)"
           cat > "$NOTES_FILE" <<'NOTES'
-          ## granos — macOS Apple Silicon (ARM64) Installer
+          ## granos by ofv — macOS Apple Silicon (ARM64) Installer
 
-          Incluye / Includes:
-          - **VST3**: `/Library/Audio/Plug-Ins/VST3/granos.vst3` (compatible con **Ableton Live** y **FL Studio** en Apple Silicon M1/M2/M3/M4)
+          Includes:
+          - **VST3**: `/Library/Audio/Plug-Ins/VST3/granos.vst3`
           - **CLAP**: `/Library/Audio/Plug-Ins/CLAP/granos.clap`
-          - macOS 11.0 Big Sur o superior (Apple Silicon `arm64`)
+          - macOS 11.0+ (Apple Silicon `arm64`)
 
-          ### Instalación / Install (macOS Gatekeeper)
-          Este instalador usa firma ad-hoc (sin Apple Developer ID de pago). Al abrirlo por primera vez:
-          1. Haz **clic derecho → Abrir** sobre `granos-v0.1.0-macos-arm64.pkg` (o ve a **Ajustes del Sistema → Privacidad y Seguridad → Abrir de todos modos**).
-          2. Completa el instalador: el script `postinstall` elimina automáticamente el atributo de cuarentena de los plugins instalados para que **Ableton Live** y **FL Studio** los carguen sin avisos.
-          3. Escanea plugins VST3 en tu DAW:
-             - **Ableton Live**: Settings → Plug-Ins → *Use VST3 Plug-In System Folders* → *Rescan*
-             - **FL Studio**: Options → Manage plugins → *Find installed plugins*
-
-          ---
-          This installer is ad-hoc signed (no paid Apple Developer ID). On first open, **Right-Click → Open** (or **System Settings → Privacy & Security → Open Anyway**). The installer's `postinstall` automatically clears quarantine on the installed `.vst3` and `.clap` bundles so Ableton Live and FL Studio load `granos` cleanly.
+          This installer is ad-hoc signed. On first open, **Right-Click → Open** (or **System Settings → Privacy & Security → Open Anyway**). The `postinstall` script clears quarantine on the installed bundles automatically. Rescan plugins in your DAW afterwards.
           NOTES
 
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release upload "$TAG" dist/* --clobber
           else
             gh release create "$TAG" dist/* \
-              --title "granos ${TAG}" \
+              --title "granos by ofv ${TAG}" \
               --notes-file "$NOTES_FILE"
           fi

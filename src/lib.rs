@@ -131,7 +131,7 @@ impl Default for OfvGrain {
 
 impl Plugin for OfvGrain {
     const NAME: &'static str = "granos";
-    const VENDOR: &'static str = "OFV Audio";
+    const VENDOR: &'static str = "ofv";
     const URL: &'static str = "https://github.com/ofvvv/granos";
     const EMAIL: &'static str = "dev@ofvaudio.local";
     const VERSION: &'static str = env!("CARGO_PKG_VERSION");

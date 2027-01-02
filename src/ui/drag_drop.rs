@@ -829,7 +829,7 @@ mod imp {
 
         // Critical: revoke `baseview`'s buggy IDropTarget (`*(*medium.u).hGlobal()` crash!)
         // before entering DoDragDrop so hovering our own plugin window can never corrupt memory
-        // or freeze FL Studio inside OLE's modal loop.
+        // or freeze the host inside OLE's modal loop.
         if !hwnd.is_null() {
             let _ = RevokeDragDrop(hwnd);
         }

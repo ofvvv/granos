@@ -86,7 +86,7 @@ fn install_vst3_windows() {
         if let Err(err) = fs::remove_dir_all(&dst) {
             eprintln!(
                 "[deploy] AVISO: No se pudo reemplazar {} ({err}).\n\
-                 Probablemente FL Studio tiene cargado el plugin. Cierra FL Studio (o quita la instancia) y vuelve a ejecutar `cargo xtask deploy`.",
+                 Probably your DAW still has the plugin loaded. Close it (or remove the instance) and re-run `cargo xtask deploy`.",
                 dst.display()
             );
             return;
@@ -100,7 +100,7 @@ fn install_vst3_windows() {
         Err(err) => {
             eprintln!(
                 "[deploy] AVISO: Error copiando {} -> {} ({err}).\n\
-                 Cierra FL Studio si el archivo está en uso o verifica permisos de la carpeta VST3.",
+                 Close your DAW if the file is in use or check VST3 folder permissions.",
                 src.display(),
                 dst.display()
             );

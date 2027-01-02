@@ -7,7 +7,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-pub const MAX_CAPTURE_SECS: u32 = 300; // 5 minutes max (Edison-style expanding buffer)
+pub const MAX_CAPTURE_SECS: u32 = 300; // 5 minutes max (auto-expanding buffer)
 pub const CAPTURE_PEAKS: usize = 384;
 const RING_CAPACITY: usize = 65_536; // ~512 KB fixed lock-free SPSC transfer queue
 
@@ -34,7 +34,7 @@ pub fn captures_dir() -> PathBuf {
     std::env::temp_dir().join("ofv_grain_captures")
 }
 
-/// Lock-free real-time stereo output recorder for Edison-style expanding capture (up to 5 min)
+/// Lock-free real-time stereo output recorder for auto-expanding capture (up to 5 min)
 /// & drag-to-playlist 24-bit WAV export. Audio thread only performs a non-blocking push into
 /// a fixed SPSC `ArrayQueue`; UI thread lazily grows `storage` and rescales `peaks`.
 pub struct CaptureRecorder {
@@ -144,7 +144,7 @@ impl CaptureRecorder {
     }
 
     /// UI-thread drain: pulls queued audio frames into lazily grown stereo storage
-    /// and rescales `peaks` across `0..recorded_frames` (Edison-style expanding waveform).
+    /// and rescales `peaks` across `0..recorded_frames` (auto-expanding waveform).
     pub fn drain_into_storage(&self) {
         let max_frames = self.target_frames.load(Ordering::Relaxed).max(1);
         let mut st = self.storage.lock();

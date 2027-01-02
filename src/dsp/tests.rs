@@ -519,7 +519,7 @@ fn shaper_all_modes_including_halftime_and_bands_are_stable() {
 }
 
 #[test]
-fn ableton_and_daw_variable_buffers_and_sample_rates() {
+fn daw_variable_buffers_and_sample_rates() {
     use crate::OfvGrain;
     use nih_plug::prelude::Plugin;
 
@@ -1732,7 +1732,7 @@ fn cloud_single_grain_never_drops_to_zero() {
 }
 
 #[test]
-fn recorder_edison_expanding_up_to_5min_and_exports_wav() {
+fn recorder_auto_expanding_up_to_5min_and_exports_wav() {
     let sr = 44100.0;
     let rec = CaptureRecorder::new(sr);
     assert_eq!(rec.duration_secs(), 300);
@@ -1753,7 +1753,7 @@ fn recorder_edison_expanding_up_to_5min_and_exports_wav() {
         .count();
     assert!(
         active_peaks > crate::dsp::recorder::CAPTURE_PEAKS / 2,
-        "Expected Edison-style expanding waveform to span across bar, got {active_peaks} active peaks"
+        "Expected auto-expanding waveform to span across bar, got {active_peaks} active peaks"
     );
 
     rec.stop_recording();
