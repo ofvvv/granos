@@ -186,6 +186,7 @@ pub struct ResonatorFx {
     disp_stages: [Biquad2Stereo; DISP_STAGES],
     last_disp_freq: f32,
     last_disp_pinch: f32,
+    first_sample: bool,
     comb_l: [Vec<f32>; RES_VOICES],
     comb_r: [Vec<f32>; RES_VOICES],
     comb_len: usize,
@@ -206,6 +207,7 @@ impl ResonatorFx {
             disp_stages: [Biquad2Stereo::default(); DISP_STAGES],
             last_disp_freq: -1.0,
             last_disp_pinch: -1.0,
+            first_sample: true,
             comb_l: std::array::from_fn(|_| vec![0.0; comb_len]),
             comb_r: std::array::from_fn(|_| vec![0.0; comb_len]),
             comb_len,
@@ -242,6 +244,7 @@ impl ResonatorFx {
             self.modal_svf[v].reset();
         }
         self.comb_write = 0;
+        self.first_sample = true;
         self.dc.reset();
     }
 
@@ -275,6 +278,10 @@ impl ResonatorFx {
         // Stage 1: Cascaded all-pass phase dispersion
         let use_disp = matches!(p.mode, ResonatorMode::DisperseOnly | ResonatorMode::Hybrid);
         let (dl, dr) = if use_disp && p.disp_amt > 0.002 {
+            if self.first_sample {
+                self.last_disp_freq = -1.0;
+                self.first_sample = false;
+            }
             self.update_disp_coeffs(p.disp_freq, p.disp_pinch);
             let f_stages = (p.disp_amt.clamp(0.0, 1.0) * DISP_STAGES as f32).clamp(0.0, DISP_STAGES as f32);
             let full = (f_stages as usize).min(DISP_STAGES);
@@ -436,6 +443,9 @@ pub struct MorphFilterFx {
     comb_r: Vec<f32>,
     comb_write: usize,
     comb_len: usize,
+    smooth_fc: f32,
+    smooth_morph: f32,
+    first_sample: bool,
     tel_ctr: u32,
 }
 
@@ -454,6 +464,9 @@ impl MorphFilterFx {
             comb_r: vec![0.0; comb_len],
             comb_write: 0,
             comb_len,
+            smooth_fc: 1200.0,
+            smooth_morph: 0.35,
+            first_sample: true,
             tel_ctr: 0,
         }
     }
@@ -476,6 +489,7 @@ impl MorphFilterFx {
         self.comb_l.fill(0.0);
         self.comb_r.fill(0.0);
         self.comb_write = 0;
+        self.first_sample = true;
         self.tel_ctr = 0;
     }
 
@@ -508,11 +522,22 @@ impl MorphFilterFx {
         self.lfo_phase = (self.lfo_phase + 1.0 / (lfo_sec * self.sample_rate)) % 1.0;
         let lfo = (self.lfo_phase * TAU).sin();
 
-        // Octave-scaled cutoff modulation
+        // Octave-scaled cutoff modulation (snaps cleanly on first sample — zero startup sweep)
         let oct = p.env_amt.clamp(-1.0, 1.0) * (self.env * 2.2).clamp(0.0, 1.5) * 3.2
             + p.lfo_depth.clamp(0.0, 1.0) * lfo * 2.4;
-        let mod_fc = (p.cutoff.clamp(40.0, 18000.0) * 2.0_f32.powf(oct))
+        let target_fc = (p.cutoff.clamp(40.0, 18000.0) * 2.0_f32.powf(oct))
             .clamp(40.0, (self.sample_rate * 0.44).min(18000.0));
+        let target_morph = p.morph.clamp(0.0, 1.0);
+        if self.first_sample {
+            self.smooth_fc = target_fc;
+            self.smooth_morph = target_morph;
+            self.first_sample = false;
+        } else {
+            let fc_c = 1.0 - (-1.0 / (0.008 * self.sample_rate)).exp();
+            self.smooth_fc += fc_c * (target_fc - self.smooth_fc);
+            self.smooth_morph += fc_c * (target_morph - self.smooth_morph);
+        }
+        let mod_fc = self.smooth_fc;
 
         self.tel_ctr = self.tel_ctr.wrapping_add(1);
         if (self.tel_ctr & 31) == 0 {
@@ -529,7 +554,7 @@ impl MorphFilterFx {
         let xr = (in_r * gain).tanh() * comp;
 
         let res = p.resonance.clamp(0.0, 0.93);
-        let morph = p.morph.clamp(0.0, 1.0);
+        let morph = self.smooth_morph;
 
         let (ol, or) = match p.mode {
             MorphFilterType::LpBpHp => {
@@ -705,14 +730,14 @@ impl Default for VocoderParams {
             mod_src: VocoderModSrc::Main,
             car_src: VocoderCarSrc::Internal,
             ext_carrier: false,
-            bands: 32.0,
-            bandwidth: 0.50,
-            formant: 0.0,
-            hold: 0.15,
-            release: 0.26,
-            unvoiced: 0.38,
-            unison: 0.35,
-            stereo_width: 0.72,
+            bands: 24.0,
+            bandwidth: 0.55,
+            formant: 2.5,
+            hold: 0.12,
+            release: 0.24,
+            unvoiced: 0.35,
+            unison: 0.55,
+            stereo_width: 0.85,
             freeze: false,
             band_gains: default_voc_band_gains(),
         }
@@ -1101,7 +1126,12 @@ impl VocoderFx {
             VocoderOrder::Sharp3x => 3u8,
         };
         let is_spectral = p.carrier == VocoderCarrier::Spectral;
-        let band_scale = 3.8 * (n_bands as f32).sqrt();
+        let order_makeup = match p.order {
+            VocoderOrder::Soft1x => 1.0_f32,
+            VocoderOrder::Crisp2x => 1.75_f32,
+            VocoderOrder::Sharp3x => 2.75_f32,
+        };
+        let band_scale = 5.6 * (n_bands as f32).sqrt() * order_makeup;
 
         let mut out_l = 0.0_f32;
         let mut out_r = 0.0_f32;
@@ -1180,9 +1210,9 @@ impl VocoderFx {
             out_r += uh_r * blend;
         }
 
-        let norm = (3.4 / (n_bands as f32).sqrt()).clamp(0.45, 1.35);
-        out_l = flush_denorm(out_l * norm).clamp(-3.0, 3.0);
-        out_r = flush_denorm(out_r * norm).clamp(-3.0, 3.0);
+        let norm = (5.4 / (n_bands as f32).sqrt()).clamp(0.95, 2.35);
+        out_l = soft_limit(flush_denorm(out_l * norm)).0;
+        out_r = soft_limit(flush_denorm(out_r * norm)).0;
 
         self.tel_ctr = self.tel_ctr.wrapping_add(1);
         if (self.tel_ctr & 31) == 0 {
@@ -1203,6 +1233,14 @@ impl VocoderFx {
 // 4. 3-BAND LINKWITZ-RILEY (LR4) UPWARD / DOWNWARD DYNAMICS ("OVER-TOP")
 // =========================================================================
 
+pub fn default_dyn_dn_thresh() -> [f32; 3] {
+    [-22.0, -18.0, -20.0]
+}
+
+pub fn default_dyn_up_thresh() -> [f32; 3] {
+    [-30.0, -28.0, -30.0]
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct DynamicsParams {
     pub mode: DynamicsMode,
@@ -1214,20 +1252,26 @@ pub struct DynamicsParams {
     pub mid_gain: f32,
     pub high_gain: f32,
     pub punch: f32,
+    #[serde(default = "default_dyn_dn_thresh")]
+    pub band_dn_thresh: [f32; 3],
+    #[serde(default = "default_dyn_up_thresh")]
+    pub band_up_thresh: [f32; 3],
 }
 
 impl Default for DynamicsParams {
     fn default() -> Self {
         Self {
             mode: DynamicsMode::OverTop,
-            depth: 0.75,
-            time: 0.45,
-            upward: 0.75,
-            downward: 0.75,
-            low_gain: 1.5,
-            mid_gain: 0.0,
+            depth: 0.80,
+            time: 0.35,
+            upward: 0.72,
+            downward: 0.78,
+            low_gain: 2.0,
+            mid_gain: 1.5,
             high_gain: 2.5,
             punch: 0.0,
+            band_dn_thresh: default_dyn_dn_thresh(),
+            band_up_thresh: default_dyn_up_thresh(),
         }
     }
 }
@@ -1347,78 +1391,163 @@ impl DynamicsFx {
             10.0_f32.powf(p.high_gain.clamp(-12.0, 12.0) * 0.05),
         ];
 
-        // Mode-specific thresholds, ratios & ballistics
-        let time_scale = (0.18 + p.time.clamp(0.0, 1.0).powf(1.5) * 3.8).clamp(0.18, 4.0);
-        let (up_thresh_db, dn_thresh_db, up_strength, dn_strength, att_base, rel_base) =
-            match p.mode {
-                DynamicsMode::OverTop => (
-                    [-26.0, -24.0, -28.0],
-                    [-14.0, -14.0, -16.0],
-                    0.78 * p.upward.clamp(0.0, 1.0),
-                    0.82 * p.downward.clamp(0.0, 1.0),
-                    0.004,
-                    0.075,
-                ),
-                DynamicsMode::Clean3B => (
-                    [-34.0, -32.0, -35.0],
-                    [-12.0, -12.0, -12.0],
-                    0.42 * p.upward.clamp(0.0, 1.0),
-                    0.55 * p.downward.clamp(0.0, 1.0),
-                    0.012,
-                    0.120,
-                ),
-                DynamicsMode::Transient => (
-                    [-40.0, -40.0, -40.0],
-                    [-6.0, -6.0, -6.0],
-                    0.0,
-                    0.25 * p.downward.clamp(0.0, 1.0),
-                    0.005,
-                    0.095,
-                ),
-                DynamicsMode::Glue => (
-                    [-48.0, -48.0, -48.0],
-                    [-16.0, -16.0, -16.0],
-                    0.0,
-                    0.68 * p.downward.clamp(0.0, 1.0),
-                    0.018,
-                    0.160,
-                ),
-            };
-
-        let att_c = 1.0 - (-1.0 / (att_base * time_scale * self.sample_rate)).exp();
-        let rel_c = 1.0 - (-1.0 / (rel_base * time_scale * self.sample_rate)).exp();
+        // Mode-specific authentic thresholds, ratios, soft knees & ballistics
+        let time_n = p.time.clamp(0.0, 1.0);
+        let time_scale = (0.18 + time_n.powf(1.4) * 3.2).clamp(0.18, 3.4);
+        let att_ms = match p.mode {
+            DynamicsMode::OverTop => (1.5 + time_n * 23.5) * 0.001,
+            DynamicsMode::Opto => (9.0 + time_n * 11.0) * 0.001,
+            DynamicsMode::Glue => (3.0 + time_n * 27.0) * 0.001,
+            DynamicsMode::Clean3B => (6.0 + time_n * 28.0) * 0.001,
+            DynamicsMode::Transient => 0.005 * time_scale,
+        };
+        let rel_ms = match p.mode {
+            DynamicsMode::OverTop => (60.0 + time_n * 220.0) * 0.001,
+            DynamicsMode::Opto => (450.0 + time_n * 450.0) * 0.001,
+            DynamicsMode::Glue => (90.0 + time_n * 310.0) * 0.001,
+            DynamicsMode::Clean3B => (85.0 + time_n * 240.0) * 0.001,
+            DynamicsMode::Transient => 0.095 * time_scale,
+        };
+        let att_c = 1.0 - (-1.0 / (att_ms * self.sample_rate)).exp();
+        let rel_c = 1.0 - (-1.0 / (rel_ms * self.sample_rate)).exp();
+        let opto_fast_rel_c = 1.0 - (-1.0 / (0.060 * self.sample_rate)).exp();
         let fast_att = 1.0 - (-1.0 / (0.002 * self.sample_rate)).exp();
         let fast_rel = 1.0 - (-1.0 / (0.040 * self.sample_rate)).exp();
         let slow_att = 1.0 - (-1.0 / (0.035 * self.sample_rate)).exp();
         let slow_rel = 1.0 - (-1.0 / (0.180 * self.sample_rate)).exp();
 
-        let mut tel_gr = [0.0_f32; 3];
+        let dn_amt = p.downward.clamp(0.0, 1.0);
+        let up_amt = p.upward.clamp(0.0, 1.0);
+        let depth = p.depth.clamp(0.0, 1.0);
         let punch = p.punch.clamp(-1.0, 1.0);
 
+        let mut tel_in = [0.0_f32; 3];
+        let mut tel_gr = [0.0_f32; 3];
+
         for b in 0..3 {
-            let (bl, br) = bands[b];
-            // Stereo-linked max-channel detector
-            let det = bl.abs().max(br.abs());
-            let c = if det > self.env[b] { att_c } else { rel_c };
+            let (mut bl, mut br) = bands[b];
+            // Stereo-linked detector (Glue gently reduces sub weight to avoid pumping)
+            let raw_det = bl.abs().max(br.abs());
+            let det = if p.mode == DynamicsMode::Glue && b == 0 {
+                raw_det * 0.55
+            } else {
+                raw_det
+            };
+
+            let c = if det > self.env[b] {
+                att_c
+            } else if p.mode == DynamicsMode::Opto {
+                // Program-dependent dual-stage optical release: fast first ~50%, slow tail
+                let rel_mix = ((self.env[b] * 2.4).clamp(0.0, 1.0)).powf(0.7);
+                opto_fast_rel_c * rel_mix + rel_c * (1.0 - rel_mix)
+            } else {
+                rel_c
+            };
             self.env[b] = flush_denorm(self.env[b] + c * (det - self.env[b]));
 
-            let fc = if det > self.env_fast[b] { fast_att } else { fast_rel };
-            let sc = if det > self.env_slow[b] { slow_att } else { slow_rel };
-            self.env_fast[b] = flush_denorm(self.env_fast[b] + fc * (det - self.env_fast[b]));
-            self.env_slow[b] = flush_denorm(self.env_slow[b] + sc * (det - self.env_slow[b]));
+            let fc = if raw_det > self.env_fast[b] { fast_att } else { fast_rel };
+            let sc = if raw_det > self.env_slow[b] { slow_att } else { slow_rel };
+            self.env_fast[b] = flush_denorm(self.env_fast[b] + fc * (raw_det - self.env_fast[b]));
+            self.env_slow[b] = flush_denorm(self.env_slow[b] + sc * (raw_det - self.env_slow[b]));
 
             let e = self.env[b];
+            let db = if e > 1e-4 {
+                (20.0 * e.log10()).clamp(-60.0, 12.0)
+            } else {
+                -60.0
+            };
+            tel_in[b] = ((db + 60.0) / 60.0).clamp(0.0, 1.0);
+
+            let dn_thr = p.band_dn_thresh[b].clamp(-48.0, 0.0);
+            let up_thr = p.band_up_thresh[b].clamp(-60.0, (dn_thr - 3.0).max(-60.0));
+
             let mut gain_db = 0.0_f32;
-            // Strict -65 dB floor gate so silence never lifts noise floor
-            if e > 0.00056 {
-                let db = (20.0 * e.log10()).clamp(-65.0, 12.0);
-                if db > dn_thresh_db[b] && dn_strength > 0.001 {
-                    gain_db -= (db - dn_thresh_db[b]) * dn_strength;
-                } else if db < up_thresh_db[b] && up_strength > 0.001 {
-                    let lift = (up_thresh_db[b] - db) * up_strength;
-                    // Smooth taper near -65 dB gate
-                    let gate_fade = ((db + 65.0) / 14.0).clamp(0.0, 1.0);
-                    gain_db += (lift * gate_fade).min(18.0);
+            match p.mode {
+                DynamicsMode::OverTop => {
+                    // Steep downward hyper-compression (4:1 -> inf:1) with 3 dB soft knee
+                    let dn_slope = 0.75 + dn_amt * 0.25;
+                    let dn_over = db - dn_thr;
+                    if dn_over > -1.5 && dn_amt > 0.005 {
+                        let k = if dn_over < 1.5 {
+                            ((dn_over + 1.5) * (dn_over + 1.5)) / 6.0
+                        } else {
+                            dn_over
+                        };
+                        gain_db -= k * dn_slope * dn_amt;
+                    }
+                    // Aggressive upward lift (1:2 -> 1:5) gated smoothly above -58 dB noise floor
+                    if db > -58.0 && db < up_thr && up_amt > 0.005 {
+                        let ratio_slope = 0.50 + up_amt * 0.30; // up to 1:5 upward
+                        let lift = (up_thr - db) * ratio_slope * (0.45 + up_amt * 0.85);
+                        let gate_fade = ((db + 58.0) / 10.0).clamp(0.0, 1.0);
+                        gain_db += (lift * gate_fade).min(18.0);
+                    }
+                    // Presence auto-makeup proportional to active squash
+                    gain_db += dn_amt * 2.4;
+                }
+                DynamicsMode::Opto => {
+                    // Smooth optical electro-luminescent leveling: 10 dB soft knee + 3.5:1..10:1
+                    let slope = 0.714 + dn_amt * 0.186;
+                    let over = db - dn_thr;
+                    if over > -5.0 && dn_amt > 0.005 {
+                        let k = if over < 5.0 {
+                            ((over + 5.0) * (over + 5.0)) / 20.0
+                        } else {
+                            over
+                        };
+                        gain_db -= k * slope * (0.55 + dn_amt * 0.65);
+                    }
+                    // Classic optical auto makeup + subtle 2nd-harmonic tube warmth
+                    gain_db += dn_amt * 3.8;
+                    let warm = 0.035 * depth;
+                    bl = bl + warm * bl * bl;
+                    br = br + warm * br * br;
+                }
+                DynamicsMode::Glue => {
+                    // Punchy VCA bus compression: 2:1..10:1 with crisp 4 dB knee
+                    let slope = 0.50 + dn_amt * 0.40;
+                    let over = db - dn_thr;
+                    if over > -2.0 && dn_amt > 0.005 {
+                        let k = if over < 2.0 {
+                            ((over + 2.0) * (over + 2.0)) / 8.0
+                        } else {
+                            over
+                        };
+                        gain_db -= k * slope * (0.45 + dn_amt * 0.65);
+                    }
+                    gain_db += dn_amt * 2.8;
+                }
+                DynamicsMode::Clean3B => {
+                    // Transparent 3-band mastering leveling with 6 dB knee
+                    let over = db - dn_thr;
+                    if over > -3.0 && dn_amt > 0.005 {
+                        let k = if over < 3.0 {
+                            ((over + 3.0) * (over + 3.0)) / 12.0
+                        } else {
+                            over
+                        };
+                        gain_db -= k * 0.65 * dn_amt;
+                    }
+                    if db > -58.0 && db < up_thr && up_amt > 0.005 {
+                        let lift = (up_thr - db) * 0.45 * up_amt;
+                        let gate_fade = ((db + 58.0) / 12.0).clamp(0.0, 1.0);
+                        gain_db += (lift * gate_fade).min(12.0);
+                    }
+                }
+                DynamicsMode::Transient => {
+                    // Dual-envelope per-band transient shaper: downward = attack, upward = sustain
+                    if self.env_slow[b] > 0.0005 {
+                        let diff = ((self.env_fast[b] - self.env_slow[b])
+                            / (self.env_slow[b] + 0.012))
+                            .clamp(-1.0, 1.5);
+                        let atk_db = (dn_amt - 0.5) * 24.0;
+                        let sus_db = (up_amt - 0.5) * 24.0;
+                        if diff >= 0.0 {
+                            gain_db += diff * atk_db;
+                        } else {
+                            gain_db += (-diff) * sus_db * 0.65;
+                        }
+                    }
                 }
             }
 
@@ -1428,23 +1557,29 @@ impl DynamicsFx {
                 gain_db += diff * punch * 9.0;
             }
 
-            gain_db = gain_db.clamp(-24.0, 18.0);
+            gain_db = gain_db.clamp(-24.0, 24.0);
             let target_g = 10.0_f32.powf(gain_db * 0.05) * makeups[b];
-            self.gain_smooth[b] = flush_denorm(self.gain_smooth[b] * 0.94 + target_g * 0.06);
+            self.gain_smooth[b] = flush_denorm(self.gain_smooth[b] * 0.90 + target_g * 0.10);
 
             bands[b] = (bl * self.gain_smooth[b], br * self.gain_smooth[b]);
-            tel_gr[b] = (gain_db / 18.0).clamp(-1.0, 1.0);
+            tel_gr[b] = (gain_db / 24.0).clamp(-1.0, 1.0);
         }
 
-        let wet_l = bands[0].0 + bands[1].0 + bands[2].0;
-        let wet_r = bands[0].1 + bands[1].1 + bands[2].1;
-        let depth = p.depth.clamp(0.0, 1.0);
+        let (mut wet_l, mut wet_r) = (
+            bands[0].0 + bands[1].0 + bands[2].0,
+            bands[0].1 + bands[1].1 + bands[2].1,
+        );
+        if p.mode == DynamicsMode::Glue {
+            wet_l = soft_limit(wet_l).0;
+            wet_r = soft_limit(wet_r).0;
+        }
         let out_l = flush_denorm(in_l * (1.0 - depth) + wet_l * depth).clamp(-4.0, 4.0);
         let out_r = flush_denorm(in_r * (1.0 - depth) + wet_r * depth).clamp(-4.0, 4.0);
 
         self.tel_ctr = self.tel_ctr.wrapping_add(1);
         if (self.tel_ctr & 31) == 0 {
             for b in 0..3 {
+                telemetry.store_dyn_band_in(b, tel_in[b]);
                 telemetry.store_dyn_band_gr(b, tel_gr[b]);
             }
         }
@@ -1471,14 +1606,14 @@ pub struct PitchFreqParams {
 impl Default for PitchFreqParams {
     fn default() -> Self {
         Self {
-            mode: PitchFreqMode::Transpose,
+            mode: PitchFreqMode::Hybrid,
             pitch_st: 0.0,
-            formant_st: 0.0,
+            formant_st: -3.5,
             link: false,
-            freq_hz: 0.0,
+            freq_hz: 14.0,
             ring_amt: 0.0,
-            drive: 0.25,
-            stereo_shift: 0.35,
+            drive: 0.28,
+            stereo_shift: 0.55,
         }
     }
 }

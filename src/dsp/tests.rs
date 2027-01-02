@@ -601,7 +601,7 @@ fn fx_default_mix_is_50_and_delay_100_wet_has_zero_dry_bleed() {
     use crate::params::SyncDiv;
 
     for kind in FxKind::ALL {
-        assert!((kind.default_mix() - 0.50).abs() < 1e-6);
+        assert!((kind.default_mix() - 1.0).abs() < 1e-6);
     }
 
     let sr = 44100.0;
@@ -1015,6 +1015,7 @@ fn all_5_new_fx_dsp_and_polyphonic_midi_vocoder_are_stable() {
         mid_gain: 0.0,
         high_gain: 0.0,
         punch: 0.0,
+        ..Default::default()
     };
     let mut max_sil = 0.0_f32;
     for _ in 0..2000 {
@@ -1374,25 +1375,24 @@ fn fx_auto_instant_response_no_smoother_lag() {
     bridge.add_slot(FxKind::Furnace, true);
     let did = engine.sync_commands(&bridge);
     assert!(did, "sync_commands should report true when commands were drained");
-    engine.apply_host_automation(&params, &mut last_host, true, &tel);
-    let rev0 = tel.fx_live_rev.load(Ordering::Relaxed);
+    engine.apply_host_automation(&bridge, &params, &mut last_host, true, &tel);
+    let rev0 = tel.fx_live_rev[0].load(Ordering::Relaxed);
 
-    // Simulate instant DAW automation jump on FX 1 Mix from 0.20 -> 0.50 (must settle in ONE call, zero smoother lag!)
+    // Simulate instant DAW automation jump on FX 1 Mix from 0.20 -> 1.0 (default) in ONE block, zero smoother lag!
     last_host[0][1] = 0.20;
-    engine.apply_host_automation(&params, &mut last_host, false, &tel);
-    let rev1 = tel.fx_live_rev.load(Ordering::Relaxed);
-    assert!(rev1 > rev0, "Expected fx_live_rev bump on host automation");
+    engine.apply_host_automation(&bridge, &params, &mut last_host, false, &tel);
+    let rev1 = tel.fx_live_rev[0].load(Ordering::Relaxed);
+    assert!(rev1 > rev0, "Expected fx_live_rev[0] bump on host automation");
     let got_mix = tel.fx_live_norm[0][1].load(Ordering::Relaxed);
     assert!(
-        (got_mix - 0.50).abs() < 1e-3,
-        "Expected instant FX mix 0.50 in 1 block with zero smoother lag, got {got_mix}"
+        (got_mix - 1.0).abs() < 1e-3,
+        "Expected instant FX mix 1.0 in 1 block with zero smoother lag, got {got_mix}"
     );
-    // Also confirm baseline synced immediately so repeated blocks never echo
-    assert!((last_host[0][1] - 0.50).abs() < 1e-6);
+    assert!((last_host[0][1] - 1.0).abs() < 1e-6);
 
     // Next block with unchanged value must NOT re-bump fx_live_rev (no drag-fight echo!)
-    engine.apply_host_automation(&params, &mut last_host, false, &tel);
-    assert_eq!(tel.fx_live_rev.load(Ordering::Relaxed), rev1);
+    engine.apply_host_automation(&bridge, &params, &mut last_host, false, &tel);
+    assert_eq!(tel.fx_live_rev[0].load(Ordering::Relaxed), rev1);
 }
 
 #[test]
@@ -1822,4 +1822,213 @@ fn undo_history_preserves_redo_on_sync_and_host_undo() {
     // Host reverts state back to snap1
     hist.record_if_changed("With Delay", snap1);
     assert!(hist.can_redo(), "Host-initiated Ctrl+Z must preserve Redo stack!");
+}
+
+#[test]
+fn fx_rack_masked_host_mirror_never_resets_other_slots() {
+    let sr = 44100.0;
+    let bridge = RackBridge::new(sr);
+    let mut s0 = bridge.add_slot(FxKind::Furnace, true);
+    let mut s1 = bridge.add_slot(FxKind::ModSpace, true);
+    s0.mix = 0.85;
+    s1.mix = 0.72;
+    if let crate::dsp::rack::FxSlotParams::ModSpace(ref mut mp) = s1.params {
+        mp.depth = 0.91;
+    }
+    bridge.update_slot(&s0);
+    bridge.update_slot(&s1);
+
+    // Mirror ONLY slot 0 field k=2 (p0 / drive) — dirty bit = 1 << 2
+    let mut fake_norms = [0.0_f32; 10];
+    fake_norms[2] = 0.33;
+    assert!(bridge.mirror_ui_from_host_masked(0, &fake_norms, 1 << 2));
+
+    let after = bridge.snapshot_ui_slots();
+    assert!(after[0].enabled, "Untouched slot 0 enabled must stay true");
+    assert!((after[0].mix - 0.85).abs() < 1e-4, "Untouched slot 0 mix must stay 0.85");
+    assert!(after[1].enabled, "Untouched slot 1 enabled must stay true");
+    assert!((after[1].mix - 0.72).abs() < 1e-4, "Untouched slot 1 mix must stay 0.72");
+    if let crate::dsp::rack::FxSlotParams::ModSpace(ref mp) = after[1].params {
+        assert!((mp.depth - 0.91).abs() < 1e-4, "Untouched slot 1 depth must stay 0.91");
+    } else {
+        panic!("Slot 1 should remain ModSpace");
+    }
+    // Verify 100% wet default on newly created cards
+    assert!((FxKind::Delay.default_mix() - 1.0).abs() < 1e-6);
+    assert!((FxKind::Furnace.default_mix() - 1.0).abs() < 1e-6);
+    assert!((FxKind::Vocoder.default_mix() - 1.0).abs() < 1e-6);
+}
+
+#[test]
+fn startup_fade_in_prevents_frequency_sweep_and_clamps() {
+    use crate::dsp::post::{DelayFx, DelayParams};
+    use crate::params::SyncDiv;
+
+    let sr = 44100.0;
+    let mut dly = DelayFx::new(sr);
+    let tel = UiTelemetry::new();
+    let dp = DelayParams {
+        sync: SyncDiv::D1_2,
+        hz_mode: false,
+        rate_hz: 1.0,
+        time_ms: 900.0,
+        feedback: 0.4,
+        pingpong: 0.5,
+        damp: 0.2,
+        wow: 0.0,
+        duck: 0.0,
+    };
+    // First call after reset snaps delay time immediately without ramping from 250ms -> 1000ms
+    let (l, r) = dly.process_sample(0.5, -0.5, &dp, 120.0, 0, &tel);
+    assert!(l.is_finite() && r.is_finite());
+    assert!((tel.load_slot_delay_sec(0) - 1.0).abs() < 0.02);
+
+    // Grain Mix default must be 100% wet
+    let params = crate::params::OfvGrainParams::default();
+    assert!((params.grain_mix.value() - 1.0).abs() < 1e-6);
+    assert!((params.fx_s0.mix.value() - 1.0).abs() < 1e-6);
+}
+
+#[test]
+fn dynamics_overtop_and_opto_produce_audible_compression() {
+    use crate::dsp::fx_extra::{DynamicsFx, DynamicsParams};
+    use crate::params::DynamicsMode;
+
+    let sr = 44100.0;
+    let tel = UiTelemetry::new();
+
+    // Over-Top lifts quiet signal (-36 dB) and compresses loud signal (-2 dB)
+    let mut fx_ot = DynamicsFx::new(sr);
+    let p_ot = DynamicsParams::default();
+    let quiet = 0.0158_f32;
+    let mut q_peak = 0.0_f32;
+    for i in 0..16000 {
+        let s = (TAU * 500.0 * i as f32 / sr).sin() * quiet;
+        let (l, _) = fx_ot.process_sample(s, s, &p_ot, &tel);
+        if i > 10000 {
+            q_peak = q_peak.max(l.abs());
+        }
+    }
+    assert!(q_peak > quiet * 1.4, "Over-Top must lift quiet audio: in={quiet:.4} out={q_peak:.4}");
+
+    // Opto produces smooth audible leveling distinct from dry input
+    let mut fx_opto = DynamicsFx::new(sr);
+    let p_opto = DynamicsParams {
+        mode: DynamicsMode::Opto,
+        depth: 1.0,
+        downward: 0.85,
+        time: 0.40,
+        low_gain: 0.0,
+        mid_gain: 0.0,
+        high_gain: 0.0,
+        ..Default::default()
+    };
+    let loud = 0.85_f32;
+    let mut l_peak = 0.0_f32;
+    for i in 0..16000 {
+        let s = (TAU * 1000.0 * i as f32 / sr).sin() * loud;
+        let (l, _) = fx_opto.process_sample(s, s, &p_opto, &tel);
+        if i > 10000 {
+            l_peak = l_peak.max(l.abs());
+        }
+    }
+    assert!(l_peak < loud * 0.78 && l_peak > 0.05, "Opto must smoothly compress loud audio: out={l_peak:.4}");
+
+    // Lowering band threshold must noticeably increase compression
+    let mut fx_thr = DynamicsFx::new(sr);
+    let p_low_thr = DynamicsParams {
+        band_dn_thresh: [-40.0, -40.0, -40.0],
+        ..p_opto.clone()
+    };
+    let mut thr_peak = 0.0_f32;
+    for i in 0..16000 {
+        let s = (TAU * 1000.0 * i as f32 / sr).sin() * loud;
+        let (l, _) = fx_thr.process_sample(s, s, &p_low_thr, &tel);
+        if i > 10000 {
+            thr_peak = thr_peak.max(l.abs());
+        }
+    }
+    assert!(thr_peak < l_peak, "Lower threshold must compress more: thr={thr_peak:.4} vs norm={l_peak:.4}");
+}
+
+#[test]
+fn furnace_erosion_sine_and_noise_are_finite_and_audible() {
+    use crate::dsp::post::{FurnaceFx, FurnaceParams};
+    use crate::params::FurnaceMode;
+
+    let sr = 44100.0;
+    let tel = UiTelemetry::new();
+    let def_f = FurnaceParams::default();
+    assert!((def_f.drive - 0.10).abs() < 1e-6, "Furnace default drive must be 10%");
+
+    let run = |mode: FurnaceMode, drive: f32, freq: f32| -> (f32, Vec<f32>) {
+        let mut fx = FurnaceFx::new(sr);
+        let p = FurnaceParams {
+            mode,
+            drive,
+            erosion_freq: freq,
+            ..Default::default()
+        };
+        let mut rms = 0.0_f32;
+        let mut out = Vec::with_capacity(3840);
+        for i in 0..4096 {
+            let x = (TAU * 220.0 * i as f32 / sr).sin() * 0.5;
+            let (l, r) = fx.process_sample(x, x, &p, &tel);
+            assert!(l.is_finite() && r.is_finite());
+            if i > 256 {
+                rms += l * l;
+                out.push(l);
+            }
+        }
+        ((rms / 3840.0).sqrt(), out)
+    };
+    let mean_abs_diff = |a: &[f32], b: &[f32]| -> f32 {
+        a.iter().zip(b.iter()).map(|(x, y)| (x - y).abs()).sum::<f32>() / a.len().max(1) as f32
+    };
+
+    let (_, s_ref) = run(FurnaceMode::ErosionSine, 0.0, 2800.0);
+    let (r_sine_lo, s_lo) = run(FurnaceMode::ErosionSine, 0.10, 2800.0);
+    let (r_sine_hi, s_hi) = run(FurnaceMode::ErosionSine, 0.70, 8200.0);
+    let (_, n_ref) = run(FurnaceMode::ErosionNoise, 0.0, 4200.0);
+    let (r_noise_lo, n_lo) = run(FurnaceMode::ErosionNoise, 0.10, 4200.0);
+    let (r_noise_hi, n_hi) = run(FurnaceMode::ErosionNoise, 0.70, 12000.0);
+    let d_sine_lo = mean_abs_diff(&s_lo, &s_ref);
+    let d_sine_hi = mean_abs_diff(&s_hi, &s_ref);
+    let d_noise_lo = mean_abs_diff(&n_lo, &n_ref);
+    let d_noise_hi = mean_abs_diff(&n_hi, &n_ref);
+    assert!(r_sine_lo > 0.08 && r_sine_hi > 0.08 && r_noise_lo > 0.08 && r_noise_hi > 0.08);
+    assert!(d_sine_hi > d_sine_lo && d_noise_hi > d_noise_lo, "d_sine: {d_sine_lo:.4}->{d_sine_hi:.4}, d_noise: {d_noise_lo:.4}->{d_noise_hi:.4}");
+}
+
+#[test]
+fn vocoder_default_is_audible_and_unity_level() {
+    use crate::dsp::fx_extra::{VocoderFx, VocoderParams};
+    use crate::dsp::midi::MidiState;
+
+    let sr = 44100.0;
+    let tel = UiTelemetry::new();
+    let midi = MidiState::default();
+    let aux_zero = [(0.0_f32, 0.0_f32); 4];
+    let mut voc = VocoderFx::new(sr);
+    let vp = VocoderParams::default();
+
+    let mut in_sq = 0.0_f32;
+    let mut out_sq = 0.0_f32;
+    for i in 0..16000 {
+        // Rich harmonic test voice signal
+        let t = i as f32 / sr;
+        let x = ((TAU * 220.0 * t).sin() + 0.5 * (TAU * 440.0 * t).sin() + 0.3 * (TAU * 880.0 * t).sin()) * 0.28;
+        let (l, r) = voc.process_sample(x, x, &aux_zero, &vp, &midi, &tel);
+        assert!(l.is_finite() && r.is_finite());
+        if i > 4000 {
+            in_sq += x * x;
+            out_sq += 0.5 * (l * l + r * r);
+        }
+    }
+    let in_rms = (in_sq / 12000.0).sqrt();
+    let out_rms = (out_sq / 12000.0).sqrt();
+    assert!(
+        out_rms > in_rms * 0.55,
+        "Default Vocoder must be clearly audible near unity: in_rms={in_rms:.4}, out_rms={out_rms:.4}"
+    );
 }

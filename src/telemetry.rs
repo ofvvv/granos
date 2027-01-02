@@ -69,13 +69,15 @@ pub struct UiTelemetry {
     pub sidechain_active: AtomicBool,
     pub aux_active_mask: AtomicU32,
     pub vocoder_bands: [AtomicF32; 40],
+    pub dyn_band_in: [AtomicF32; 3],
     pub dyn_band_gr: [AtomicF32; 3],
 
     /// Envelope follower, master soft clipper glow, and live host-automated FX slot values.
     pub env_follow_val: AtomicF32,
     pub soft_clip_activity: AtomicF32,
     pub fx_live_norm: [[AtomicF32; 10]; 8],
-    pub fx_live_rev: AtomicU32,
+    pub fx_live_rev: [AtomicU32; 8],
+    pub fx_live_dirty_mask: [AtomicU32; 8],
 
     pub latency_samples: AtomicU32,
     pub sample_rate: AtomicF32,
@@ -143,12 +145,14 @@ impl UiTelemetry {
             sidechain_active: AtomicBool::new(false),
             aux_active_mask: AtomicU32::new(0),
             vocoder_bands: std::array::from_fn(|_| AtomicF32::new(0.0)),
+            dyn_band_in: std::array::from_fn(|_| AtomicF32::new(0.0)),
             dyn_band_gr: std::array::from_fn(|_| AtomicF32::new(0.0)),
 
             env_follow_val: AtomicF32::new(0.0),
             soft_clip_activity: AtomicF32::new(0.0),
-            fx_live_norm: std::array::from_fn(|_| std::array::from_fn(|_| AtomicF32::new(0.5))),
-            fx_live_rev: AtomicU32::new(0),
+            fx_live_norm: std::array::from_fn(|_| std::array::from_fn(|_| AtomicF32::new(0.0))),
+            fx_live_rev: std::array::from_fn(|_| AtomicU32::new(0)),
+            fx_live_dirty_mask: std::array::from_fn(|_| AtomicU32::new(0)),
 
             latency_samples: AtomicU32::new(0),
             sample_rate: AtomicF32::new(44100.0),
@@ -243,6 +247,22 @@ impl UiTelemetry {
     pub fn load_vocoder_band(&self, idx: usize) -> f32 {
         if idx < 40 {
             self.vocoder_bands[idx].load(Ordering::Relaxed).clamp(0.0, 1.0)
+        } else {
+            0.0
+        }
+    }
+
+    #[inline]
+    pub fn store_dyn_band_in(&self, band: usize, v: f32) {
+        if band < 3 {
+            self.dyn_band_in[band].store(v.clamp(0.0, 1.0), Ordering::Relaxed);
+        }
+    }
+
+    #[inline]
+    pub fn load_dyn_band_in(&self, band: usize) -> f32 {
+        if band < 3 {
+            self.dyn_band_in[band].load(Ordering::Relaxed).clamp(0.0, 1.0)
         } else {
             0.0
         }

@@ -172,7 +172,7 @@ pub enum ShaperTarget {
     VolFilter,
 }
 
-/// 12 multi-topology distortion / waveshaping algorithms for the Furnace module.
+/// 14 multi-topology distortion / waveshaping & phase-modulation algorithms for the Furnace module.
 #[derive(Enum, PartialEq, Eq, Clone, Copy, Debug, Serialize, Deserialize)]
 pub enum FurnaceMode {
     #[id = "warm_tube"]
@@ -211,6 +211,12 @@ pub enum FurnaceMode {
     #[id = "phase_warp"]
     #[name = "Phase Warp"]
     PhaseWarp,
+    #[id = "erosion_sine"]
+    #[name = "Erosion Sine"]
+    ErosionSine,
+    #[id = "erosion_noise"]
+    #[name = "Erosion Noise"]
+    ErosionNoise,
 }
 
 #[derive(Enum, PartialEq, Eq, Clone, Copy, Debug, Serialize, Deserialize)]
@@ -395,6 +401,9 @@ pub enum DynamicsMode {
     #[id = "over_top"]
     #[name = "Over-Top"]
     OverTop,
+    #[id = "opto"]
+    #[name = "Opto"]
+    Opto,
     #[id = "clean_3b"]
     #[name = "Clean 3B"]
     Clean3B,
@@ -687,7 +696,7 @@ impl FxSlotAutoParams {
             enabled: BoolParam::new(&format!("FX {slot_1based} On"), true),
             mix: FloatParam::new(
                 &format!("FX {slot_1based} Mix"),
-                0.5,
+                1.0,
                 FloatRange::Linear { min: 0.0, max: 1.0 },
             )
             .with_value_to_string(pct_formatter())
@@ -1014,7 +1023,7 @@ impl Default for OfvGrainParams {
                 .with_smoother(SmoothingStyle::Linear(10.0))
                 .with_value_to_string(pct_formatter())
                 .with_string_to_value(pct_parser()),
-            grain_mix: FloatParam::new("Grain Mix", 0.50, FloatRange::Linear { min: 0.0, max: 1.0 })
+            grain_mix: FloatParam::new("Grain Mix", 1.0, FloatRange::Linear { min: 0.0, max: 1.0 })
                 .with_smoother(SmoothingStyle::Linear(12.0))
                 .with_value_to_string(pct_formatter())
                 .with_string_to_value(pct_parser()),

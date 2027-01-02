@@ -619,42 +619,88 @@ pub fn draw_ui(
                 brand_resp.hovered() || state.settings_open,
                 anim_time(ctx, 0.14),
             );
-            // Crisp white breathing dithered glow behind the `granos` logo
-            let glow_p = if state.reduce_motion {
-                0.5
+            if is_dark {
+                // Tight optical white halation hugging the letters (never turns blue on hover)
+                let glow_p = if state.reduce_motion {
+                    0.5
+                } else {
+                    0.5 + 0.5 * (now as f32 * 1.6).sin()
+                };
+                let c = brand_rect.center();
+                let lp = hdr_ui.painter();
+                let inner_a = (22.0 + brand_h * 26.0 + glow_p * 8.0).clamp(0.0, 96.0) as u8;
+                let outer_a = (9.0 + brand_h * 15.0 + glow_p * 4.0).clamp(0.0, 56.0) as u8;
+                let inner_col = Color32::from_rgba_unmultiplied(255, 255, 255, inner_a);
+                let outer_col = Color32::from_rgba_unmultiplied(245, 248, 255, outer_a);
+                let r1 = (1.15 + brand_h * 0.45) * s;
+                let r2 = (2.45 + brand_h * 1.10) * s;
+                lp.rect_filled(
+                    brand_rect.expand2(egui::vec2(2.5 * s, 0.5 * s)),
+                    6.0 * s,
+                    Color32::from_rgba_unmultiplied(255, 255, 255, (7.0 + brand_h * 9.0) as u8),
+                );
+                for k in 0..8 {
+                    let ang = k as f32 * std::f32::consts::FRAC_PI_4;
+                    let (sa, ca) = ang.sin_cos();
+                    lp.text(
+                        egui::pos2(c.x + ca * r2, c.y + sa * r2),
+                        egui::Align2::CENTER_CENTER,
+                        "granos",
+                        brand_font.clone(),
+                        outer_col,
+                    );
+                    lp.text(
+                        egui::pos2(c.x + ca * r1, c.y + sa * r1),
+                        egui::Align2::CENTER_CENTER,
+                        "granos",
+                        brand_font.clone(),
+                        inner_col,
+                    );
+                }
+                lp.text(
+                    c,
+                    egui::Align2::CENTER_CENTER,
+                    "granos",
+                    brand_font,
+                    Color32::from_rgb(248, 250, 255),
+                );
             } else {
-                0.5 + 0.5 * (now as f32 * 1.6).sin()
-            };
-            let logo_glow_r = (16.0 + brand_h * 7.0 + glow_p * 2.5) * s;
-            let logo_glow_a = ((if is_dark { 82.0 } else { 120.0 }) + brand_h * 60.0 + glow_p * 18.0)
-                .clamp(0.0, 235.0) as u8;
-            let logo_glow_col = Color32::from_rgba_unmultiplied(255, 255, 255, logo_glow_a);
-            let logo_gp = ui.painter();
-            paint_square_radial_dither(
-                logo_gp,
-                brand_rect.center() + egui::vec2(-13.0 * s, 0.0),
-                logo_glow_r,
-                logo_glow_col,
-                s,
-            );
-            paint_square_radial_dither(
-                logo_gp,
-                brand_rect.center() + egui::vec2(13.0 * s, 0.0),
-                logo_glow_r,
-                logo_glow_col,
-                s,
-            );
-            hdr_ui.painter().text(
-                brand_rect.center(),
-                egui::Align2::CENTER_CENTER,
-                "granos",
-                brand_font,
-                crate::ui::theme::lerp_color(
-                    palette.text_primary,
-                    accent_color(accent, 255),
-                    brand_h * 0.85,
-                ),
-            );
+                // Keep Light mode `granos` logo styling unchanged
+                let glow_p = if state.reduce_motion {
+                    0.5
+                } else {
+                    0.5 + 0.5 * (now as f32 * 1.6).sin()
+                };
+                let logo_glow_r = (16.0 + brand_h * 7.0 + glow_p * 2.5) * s;
+                let logo_glow_a = (120.0 + brand_h * 60.0 + glow_p * 18.0).clamp(0.0, 235.0) as u8;
+                let logo_glow_col = Color32::from_rgba_unmultiplied(255, 255, 255, logo_glow_a);
+                let logo_gp = ui.painter();
+                paint_square_radial_dither(
+                    logo_gp,
+                    brand_rect.center() + egui::vec2(-13.0 * s, 0.0),
+                    logo_glow_r,
+                    logo_glow_col,
+                    s,
+                );
+                paint_square_radial_dither(
+                    logo_gp,
+                    brand_rect.center() + egui::vec2(13.0 * s, 0.0),
+                    logo_glow_r,
+                    logo_glow_col,
+                    s,
+                );
+                hdr_ui.painter().text(
+                    brand_rect.center(),
+                    egui::Align2::CENTER_CENTER,
+                    "granos",
+                    brand_font,
+                    crate::ui::theme::lerp_color(
+                        palette.text_primary,
+                        accent_color(accent, 255),
+                        brand_h * 0.85,
+                    ),
+                );
+            }
             if brand_resp.clicked() {
                 state.settings_open = !state.settings_open;
                 if state.settings_open {
@@ -1532,6 +1578,78 @@ pub fn draw_ui(
                 state.dither_bg.spawn_card_border_ripple(sp, now);
             }
 
+            // "Frozen in time" distortion veil strictly over the FX Rack when bypassed
+            let fx_frozen_t = ctx.animate_bool_with_time(
+                egui::Id::new("ofv_fx_rack_frozen_vis"),
+                params.fx_rack_bypass.value(),
+                anim_time(ctx, 0.24),
+            );
+            if fx_frozen_t > 0.01 {
+                let fp = ui.painter_at(rect_rack);
+                let veil_col = if is_dark {
+                    Color32::from_rgba_unmultiplied(18, 30, 44, (fx_frozen_t * 158.0) as u8)
+                } else {
+                    Color32::from_rgba_unmultiplied(192, 212, 232, (fx_frozen_t * 168.0) as u8)
+                };
+                fp.rect_filled(rect_rack, 4.0 * s, veil_col);
+
+                // Frozen crystalline scan-bands + subtle chromatic ice-fringe lines
+                let band_step = (14.0 * s).max(8.0);
+                let mut by = rect_rack.min.y + 24.0 * s;
+                let mut bi = 0u32;
+                while by < rect_rack.max.y - 6.0 * s {
+                    let h_band = (if (bi & 3) == 0 { 2.5 } else { 1.0 }) * s;
+                    let shift = ((bi.wrapping_mul(2654435761) >> 24) as f32 / 255.0 - 0.5) * 18.0 * s;
+                    let band_rect = Rect::from_min_size(
+                        egui::pos2(rect_rack.min.x + shift.max(0.0), by),
+                        egui::vec2((rect_rack.width() - shift.abs()).max(12.0), h_band),
+                    );
+                    let line_a = (fx_frozen_t * if (bi & 2) == 0 { 44.0 } else { 20.0 }) as u8;
+                    let line_col = if (bi & 1) == 0 {
+                        Color32::from_rgba_unmultiplied(146, 218, 252, line_a)
+                    } else {
+                        Color32::from_rgba_unmultiplied(238, 246, 255, line_a)
+                    };
+                    fp.rect_filled(band_rect, 0.0, line_col);
+                    by += band_step;
+                    bi += 1;
+                }
+
+                // Centered frosted time-freeze badge
+                let badge_lbl = tr(lang, "FX FROZEN", "FX CONGELADOS");
+                let badge_rect = Rect::from_center_size(
+                    egui::pos2(rect_rack.center().x, rect_rack.min.y + rect_rack.height() * 0.52),
+                    egui::vec2(148.0 * s, 28.0 * s),
+                );
+                let badge_bg = if is_dark {
+                    Color32::from_rgba_unmultiplied(22, 34, 48, (fx_frozen_t * 232.0) as u8)
+                } else {
+                    Color32::from_rgba_unmultiplied(232, 242, 252, (fx_frozen_t * 238.0) as u8)
+                };
+                fp.rect_filled(badge_rect, 4.0 * s, badge_bg);
+                fp.rect_stroke(
+                    badge_rect,
+                    4.0 * s,
+                    egui::Stroke::new(
+                        1.2 * s,
+                        Color32::from_rgba_unmultiplied(136, 206, 248, (fx_frozen_t * 210.0) as u8),
+                    ),
+                    egui::StrokeKind::Inside,
+                );
+                let badge_txt = if is_dark {
+                    Color32::from_rgba_unmultiplied(212, 238, 255, (fx_frozen_t * 255.0) as u8)
+                } else {
+                    Color32::from_rgba_unmultiplied(32, 68, 104, (fx_frozen_t * 255.0) as u8)
+                };
+                fp.text(
+                    badge_rect.center(),
+                    egui::Align2::CENTER_CENTER,
+                    badge_lbl,
+                    font_section(s),
+                    badge_txt,
+                );
+            }
+
             // ===== 6. 3-PANEL MASTER ROW: MACROS | METER | MASTER MIX + SOFT CLIP + BYPASS =====
             let p_mac = ui.painter_at(rect_macros);
             state
@@ -1580,13 +1698,16 @@ pub fn draw_ui(
                     state.mod_learn_source = if env_learn { None } else { Some(env_src) };
                 }
                 let ep = ui.painter();
+                let env_fill_rgb = if is_dark { env_rgb } else { [208.0, 138.0, 26.0] };
                 ep.rect_filled(
                     erect,
                     2.0 * s,
                     if env_learn {
-                        accent_color(env_rgb, 240)
-                    } else {
+                        accent_color(env_fill_rgb, 248)
+                    } else if is_dark {
                         palette.well_fill
+                    } else {
+                        accent_color(env_fill_rgb, 208)
                     },
                 );
                 ep.rect_filled(
@@ -1595,14 +1716,18 @@ pub fn draw_ui(
                         egui::vec2(erect.width() * env_val.clamp(0.0, 1.0), 2.0 * s),
                     ),
                     0.0,
-                    accent_color(env_rgb, 255),
+                    if is_dark {
+                        accent_color(env_rgb, 255)
+                    } else {
+                        Color32::from_rgba_unmultiplied(255, 255, 255, 210)
+                    },
                 );
                 ep.text(
                     erect.center(),
                     egui::Align2::CENTER_CENTER,
                     "ENV ->",
                     font_micro(s * 0.78),
-                    if env_learn {
+                    if env_learn || !is_dark {
                         Color32::WHITE
                     } else {
                         accent_color(env_rgb, 255)
@@ -1644,17 +1769,31 @@ pub fn draw_ui(
                             presp.hovered() || m_learn,
                             anim_time(ctx, 0.12),
                         );
-                        ui.painter().rect_filled(
-                            pr,
-                            2.0 * s,
-                            lerp_color(palette.well_fill, accent_color(m_rgb, 235), mh.max(if m_learn { 1.0 } else { 0.0 })),
-                        );
+                        let m_fill = if is_dark {
+                            lerp_color(
+                                palette.well_fill,
+                                accent_color(m_rgb, 235),
+                                mh.max(if m_learn { 1.0 } else { 0.0 }),
+                            )
+                        } else {
+                            let light_m = [
+                                (m_rgb[0] * 0.80).clamp(0.0, 255.0),
+                                (m_rgb[1] * 0.80).clamp(0.0, 255.0),
+                                (m_rgb[2] * 0.80).clamp(0.0, 255.0),
+                            ];
+                            lerp_color(
+                                accent_color(light_m, 198),
+                                accent_color(light_m, 252),
+                                mh.max(if m_learn { 1.0 } else { 0.0 }),
+                            )
+                        };
+                        ui.painter().rect_filled(pr, 2.0 * s, m_fill);
                         ui.painter().text(
                             pr.center(),
                             egui::Align2::CENTER_CENTER,
                             format!("M{}", mi + 1),
                             font_micro(s * 0.72),
-                            if m_learn || mh > 0.5 {
+                            if m_learn || mh > 0.5 || !is_dark {
                                 Color32::WHITE
                             } else {
                                 accent_color(m_rgb, 245)
@@ -2297,7 +2436,7 @@ mod tests {
                 assert!(l.is_finite() && r.is_finite());
             }
         }
-        assert_eq!(total_fx, 305, "Expected 305 per-FX presets total, got {total_fx}");
+        assert_eq!(total_fx, 309, "Expected 309 per-FX presets total, got {total_fx}");
     }
 
     #[test]

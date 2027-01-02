@@ -21,6 +21,10 @@ const REV_BASE_LENGTHS: [usize; REV_LINES] = [1483, 1787, 2081, 2411, 2791, 3167
 
 // ===== SERIALIZABLE PER-CARD PARAMETER STRUCTS =====
 
+fn default_erosion_freq() -> f32 {
+    2800.0
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct FurnaceParams {
     pub mode: FurnaceMode,
@@ -32,6 +36,8 @@ pub struct FurnaceParams {
     pub feedback: f32,
     pub tone: f32,
     pub width: f32,
+    #[serde(default = "default_erosion_freq")]
+    pub erosion_freq: f32,
 }
 
 impl Default for FurnaceParams {
@@ -39,13 +45,14 @@ impl Default for FurnaceParams {
         Self {
             mode: FurnaceMode::WarmTube,
             band: FurnaceBand::Full,
-            drive: 0.42,
+            drive: 0.10,
             bias: 0.0,
             xover: 360.0,
             hicut: 14000.0,
             feedback: 0.0,
             tone: 0.10,
             width: 1.10,
+            erosion_freq: 2800.0,
         }
     }
 }
@@ -220,20 +227,19 @@ pub struct ShaperParams {
 
 impl Default for ShaperParams {
     fn default() -> Self {
-        let (tc, vc, steps, td, vd, rr) = shaper_slot_preset(0);
         Self {
-            rate: ShaperRate::D1_2,
-            target: ShaperTarget::Volume,
-            depth: 0.72,
-            smooth: 0.22,
-            curve: vc,
+            rate: ShaperRate::Bar1,
+            target: ShaperTarget::HalfTime,
+            depth: 1.0,
+            smooth: 0.25,
+            curve: [1.0; SHAPER_POINTS],
             band: FurnaceBand::Full,
-            res_tone: 0.25,
-            time_curve: tc,
-            steps,
-            time_depth: td,
-            vol_depth: vd,
-            retrig_rate: rr,
+            res_tone: 0.50,
+            time_curve: [1.0; SHAPER_POINTS],
+            steps: [0; SHAPER_POINTS],
+            time_depth: 0.0,
+            vol_depth: 0.0,
+            retrig_rate: 0.50,
             active_slot: 0,
         }
     }
@@ -415,12 +421,18 @@ pub fn eval_furnace_curve(x: f32, mode: FurnaceMode, drive: f32, bias: f32) -> f
         FurnaceMode::PhaseWarp => {
             (biased + (biased * PI * 0.85).sin() * (0.35 + drv * 0.55)).tanh()
         }
+        FurnaceMode::ErosionSine | FurnaceMode::ErosionNoise => {
+            // Preview curve fallback; live Erosion runs as delay-line phase modulation in `FurnaceFx`.
+            (x + (x * PI * 2.0).sin() * (0.12 + drv * 0.35)).clamp(-1.1, 1.1)
+        }
     };
     let comp = 1.0 / (1.0 + drv * 0.65);
     (raw * comp).clamp(-1.2, 1.2)
 }
 
 // ===== 1. FURNACE FX =====
+const EROSION_BUF_LEN: usize = 512;
+
 pub struct FurnaceFx {
     sample_rate: f32,
     xover_l: f32,
@@ -432,6 +444,12 @@ pub struct FurnaceFx {
     slew_r: f32,
     tilt: TiltFilter,
     os: StereoOversampler,
+    ero_buf_l: Vec<f32>,
+    ero_buf_r: Vec<f32>,
+    ero_write: usize,
+    ero_phase: f64,
+    ero_rng: FastRng,
+    ero_noise_svf: SvfStereo,
 }
 
 impl FurnaceFx {
@@ -450,6 +468,12 @@ impl FurnaceFx {
             slew_r: 0.0,
             tilt,
             os: StereoOversampler::new(),
+            ero_buf_l: vec![0.0; EROSION_BUF_LEN],
+            ero_buf_r: vec![0.0; EROSION_BUF_LEN],
+            ero_write: 0,
+            ero_phase: 0.0,
+            ero_rng: FastRng::new(0xE205_10AD_CAFE_4242),
+            ero_noise_svf: SvfStereo::default(),
         }
     }
 
@@ -469,6 +493,11 @@ impl FurnaceFx {
         self.slew_r = 0.0;
         self.tilt.reset();
         self.os.reset();
+        self.ero_buf_l.fill(0.0);
+        self.ero_buf_r.fill(0.0);
+        self.ero_write = 0;
+        self.ero_phase = 0.0;
+        self.ero_noise_svf.reset();
     }
 
     #[inline]
@@ -516,7 +545,58 @@ impl FurnaceFx {
             ),
         };
 
-        let (mut dl, mut dr) = if p.mode == FurnaceMode::SlewGrit {
+        let (mut dl, mut dr) = if p.mode == FurnaceMode::ErosionSine
+            || p.mode == FurnaceMode::ErosionNoise
+        {
+            let mask = EROSION_BUF_LEN - 1;
+            self.ero_buf_l[self.ero_write] = if proc_l.is_finite() { proc_l } else { 0.0 };
+            self.ero_buf_r[self.ero_write] = if proc_r.is_finite() { proc_r } else { 0.0 };
+
+            let freq = p
+                .erosion_freq
+                .clamp(200.0, (self.sample_rate * 0.44).min(18000.0));
+            let drv = p.drive.clamp(0.0, 1.0);
+            let base_d = 96.0_f32;
+            let (mod_l, mod_r) = if p.mode == FurnaceMode::ErosionSine {
+                self.ero_phase = (self.ero_phase + freq as f64 / self.sample_rate as f64).fract();
+                let ph_l = self.ero_phase as f32 * TAU;
+                let ph_r = ph_l + p.bias.clamp(-1.0, 1.0) * 1.15;
+                let exc = drv * (self.sample_rate / freq).clamp(3.0, 55.0) * 0.65;
+                (ph_l.sin() * exc, ph_r.sin() * exc)
+            } else {
+                let nl = self.ero_rng.next_bipolar();
+                let nr = self.ero_rng.next_bipolar();
+                let q = (0.28 + (p.bias * 0.5 + 0.5).clamp(0.0, 1.0) * 0.64).clamp(0.25, 0.92);
+                self.ero_noise_svf.set_params(self.sample_rate, freq, q);
+                let (bl, br) = self.ero_noise_svf.process_bp(nl, nr);
+                let norm = (2.2 + q * 3.0) * 0.55;
+                let exc = drv * 48.0;
+                (
+                    (bl * norm).clamp(-1.5, 1.5) * exc,
+                    (br * norm).clamp(-1.5, 1.5) * exc,
+                )
+            };
+
+            let read_ch = |buf: &[f32], delay_samps: f32| -> f32 {
+                let d = delay_samps.clamp(2.0, (EROSION_BUF_LEN - 4) as f32);
+                let (i0, t) =
+                    wrap_buffer_pos_f32(self.ero_write as f32 - d, EROSION_BUF_LEN);
+                hermite(
+                    buf[i0.wrapping_sub(1) & mask],
+                    buf[i0],
+                    buf[(i0 + 1) & mask],
+                    buf[(i0 + 2) & mask],
+                    t,
+                )
+            };
+            let el = read_ch(&self.ero_buf_l, base_d + mod_l);
+            let er = read_ch(&self.ero_buf_r, base_d + mod_r);
+            self.ero_write = (self.ero_write + 1) & mask;
+            (
+                if el.is_finite() { el } else { 0.0 },
+                if er.is_finite() { er } else { 0.0 },
+            )
+        } else if p.mode == FurnaceMode::SlewGrit {
             let max_slew = 0.03 + (1.0 - p.drive) * 0.45;
             let pre = 1.0 + p.drive * 4.5;
             let tgt_l = (proc_l * pre + p.bias * 0.25).tanh();
@@ -1132,6 +1212,8 @@ pub struct DelayFx {
     lfo_phase: f32,
     duck_env: f32,
     pulse_ctr: f32,
+    smooth_delay_sec: f32,
+    first_sample: bool,
 }
 
 impl DelayFx {
@@ -1148,6 +1230,8 @@ impl DelayFx {
             lfo_phase: 0.0,
             duck_env: 0.0,
             pulse_ctr: 0.0,
+            smooth_delay_sec: 0.25,
+            first_sample: true,
         }
     }
 
@@ -1167,6 +1251,7 @@ impl DelayFx {
         self.lp.reset();
         self.duck_env = 0.0;
         self.pulse_ctr = 0.0;
+        self.first_sample = true;
     }
 
     /// Returns **100% pure wet** delayed signal so the rack's `mix` knob blends
@@ -1181,8 +1266,16 @@ impl DelayFx {
         slot_idx: usize,
         telemetry: &UiTelemetry,
     ) -> (f32, f32) {
-        let delay_sec = effective_delay_seconds(p.sync, p.hz_mode, p.rate_hz, p.time_ms, bpm);
-        telemetry.store_slot_delay_sec(slot_idx, delay_sec);
+        let target_sec = effective_delay_seconds(p.sync, p.hz_mode, p.rate_hz, p.time_ms, bpm);
+        if self.first_sample {
+            self.smooth_delay_sec = target_sec;
+            self.first_sample = false;
+        } else {
+            let sc = 1.0 - (-1.0 / (0.018 * self.sample_rate)).exp();
+            self.smooth_delay_sec += sc * (target_sec - self.smooth_delay_sec);
+        }
+        let delay_sec = self.smooth_delay_sec;
+        telemetry.store_slot_delay_sec(slot_idx, target_sec);
 
         self.lfo_phase = (self.lfo_phase + 0.42 / self.sample_rate) % 1.0;
         let wow = (TAU * self.lfo_phase).sin() * p.wow * 0.0028 * self.sample_rate;

@@ -2,6 +2,20 @@ use crate::dsp::rack::FxKind;
 use crate::ui::theme::ThemePalette;
 use nih_plug_egui::egui::{self, Color32, ColorImage, Rect, TextureHandle, TextureOptions};
 use std::f32::consts::TAU;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+static BG_ENTROPY_CTR: AtomicU64 = AtomicU64::new(1);
+
+fn fresh_bg_seed() -> u32 {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0x9E37_79B9_7F4A_7C15);
+    let ctr = BG_ENTROPY_CTR.fetch_add(1, Ordering::Relaxed);
+    let mixed = nanos ^ ctr.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    ((mixed >> 32) ^ mixed) as u32 | 1
+}
 
 // High-res crisp 4:3 Bayer pixel grid (38% fewer pixels to evaluate/upload for silky 60 FPS host UI).
 const BG_W: usize = 440;
@@ -16,6 +30,21 @@ const BAYER_NORM: [f32; 16] = [
     3.5 / 16.0, 11.5 / 16.0, 1.5 / 16.0, 9.5 / 16.0,
     15.5 / 16.0, 7.5 / 16.0, 13.5 / 16.0, 5.5 / 16.0,
 ];
+
+#[derive(Clone, Copy)]
+struct VortexSpec {
+    cx: f32,
+    cy: f32,
+    drift_rx: f32,
+    drift_ry: f32,
+    drift_spd: f32,
+    drift_ph: f32,
+    inv_scale: f32,
+    twist: f32,
+    arms: f32,
+    spin_dir: f32,
+    weight: f32,
+}
 
 #[derive(Clone, Copy)]
 struct ProceduralGenome {
@@ -33,6 +62,8 @@ struct ProceduralGenome {
     cy2: f32,
     warp: f32,
     speed_dir: f32,
+    vortex_count: usize,
+    vortices: [VortexSpec; 3],
 }
 
 impl ProceduralGenome {
@@ -47,6 +78,46 @@ impl ProceduralGenome {
             layer_b = (layer_a + 1 + (rand() * 6.0) as u8) & 7;
         }
         let angle = rand() * TAU;
+        let roll = rand();
+        let vortex_count = if roll < 0.35 {
+            1
+        } else if roll < 0.80 {
+            2
+        } else {
+            3
+        };
+        let mut vortices = [VortexSpec {
+            cx: 0.5,
+            cy: 0.5,
+            drift_rx: 0.12,
+            drift_ry: 0.12,
+            drift_spd: 0.10,
+            drift_ph: 0.0,
+            inv_scale: 1.8,
+            twist: 2.2,
+            arms: 2.0,
+            spin_dir: 1.0,
+            weight: 0.5,
+        }; 3];
+        for v in vortices.iter_mut().take(vortex_count) {
+            let scale = 0.24 + rand() * 0.62;
+            let twist_mag = 1.1 + rand() * 2.7;
+            let twist_sign = if rand() > 0.5 { 1.0 } else { -1.0 };
+            *v = VortexSpec {
+                // Origin can spawn anywhere on screen OR outside the edges
+                cx: -0.32 + rand() * 1.64,
+                cy: -0.32 + rand() * 1.64,
+                drift_rx: 0.08 + rand() * 0.22,
+                drift_ry: 0.08 + rand() * 0.22,
+                drift_spd: 0.06 + rand() * 0.12,
+                drift_ph: rand() * TAU,
+                inv_scale: 1.0 / scale,
+                twist: twist_mag * twist_sign,
+                arms: 1.0 + (rand() * 3.0).floor(),
+                spin_dir: if rand() > 0.5 { 1.0 } else { -1.0 },
+                weight: 0.45 + rand() * 0.45,
+            };
+        }
         Self {
             layer_a,
             layer_b,
@@ -56,12 +127,14 @@ impl ProceduralGenome {
             cos_a: angle.cos(),
             sin_a: angle.sin(),
             symmetry: 3.0 + (rand() * 5.0).floor(),
-            cx1: 0.20 + rand() * 0.60,
-            cy1: 0.20 + rand() * 0.60,
-            cx2: 0.20 + rand() * 0.60,
-            cy2: 0.20 + rand() * 0.60,
+            cx1: -0.22 + rand() * 1.44,
+            cy1: -0.22 + rand() * 1.44,
+            cx2: -0.22 + rand() * 1.44,
+            cy2: -0.22 + rand() * 1.44,
             warp: 0.65 + rand() * 1.35,
             speed_dir: if rand() > 0.5 { 1.0 } else { -1.0 },
+            vortex_count,
+            vortices,
         }
     }
 }
@@ -208,7 +281,8 @@ impl DitherBackground {
         for (i, v) in sin_lut.iter_mut().enumerate() {
             *v = (i as f32 / LUT_SIZE as f32 * TAU).sin();
         }
-        let g = ProceduralGenome::from_seed(133_742);
+        let seed = fresh_bg_seed();
+        let g = ProceduralGenome::from_seed(seed);
         Self {
             sin_lut,
             texture: None,
@@ -216,7 +290,7 @@ impl DitherBackground {
             target_genome: g,
             prev_genome: g,
             morph_blend: 1.0,
-            last_seed: 133_742,
+            last_seed: seed,
             phase: 0.0,
             last_time: -1.0,
             smooth_bass: 0.0,
@@ -226,7 +300,7 @@ impl DitherBackground {
             last_auto_ripple: -10.0,
             ripples: Vec::with_capacity(10),
             card_ripples: Vec::with_capacity(16),
-            rng_state: 0x1F2E_3D4C,
+            rng_state: seed ^ 0x1F2E_3D4C,
             last_static_key: (0, false, [0, 0, 0], false, 0),
         }
     }
@@ -252,10 +326,17 @@ impl DitherBackground {
         });
     }
 
-    /// Force texture recreation on the next frame (fixes blank/black texture after close/reopen).
+    /// Force texture recreation on the next frame (fixes blank/black texture after close/reopen)
+    /// and re-randomize procedural multi-vortex layout on every plugin editor open.
     pub fn invalidate_texture(&mut self) {
         self.texture = None;
         self.last_time = -1.0;
+        let seed = fresh_bg_seed();
+        let g = ProceduralGenome::from_seed(seed);
+        self.target_genome = g;
+        self.prev_genome = g;
+        self.morph_blend = 1.0;
+        self.last_seed = seed;
     }
 
     #[inline]
@@ -417,6 +498,7 @@ impl DitherBackground {
         treble: f32,
         fx_halos: &[FxHaloSpec],
     ) {
+        let _ = (cloud_accent, quantic_accent);
         let now = ctx.input(|i| i.time);
 
         if reduce_motion {
@@ -611,26 +693,35 @@ impl DitherBackground {
 
             let inv_w = 1.0 / BG_W as f32;
             let inv_h = 1.0 / BG_H as f32;
+            let t_now_v = now as f32;
+
+            // Precompute live drifting multi-vortex centers once per frame (zero extra loop overhead)
+            let mut active_vortices = [(0.0_f32, 0.0_f32, 0.0_f32, 0.0_f32, 0.0_f32, 0.0_f32, 0.0_f32); 3];
+            let v_count = cur_g.vortex_count.min(3);
+            for vi in 0..v_count {
+                let v = cur_g.vortices[vi];
+                let vx = v.cx + self.fast_sin(t_now_v * v.drift_spd + v.drift_ph) * v.drift_rx;
+                let vy = v.cy + self.fast_cos(t_now_v * v.drift_spd * 0.87 + v.drift_ph) * v.drift_ry;
+                let v_ph = self.phase * v.spin_dir + self.smooth_mid * 1.1;
+                active_vortices[vi] = (vx, vy, v.inv_scale, v.twist, v.arms, v_ph, v.weight);
+            }
 
             for y in 0..BG_H {
                 let ny = y as f32 * inv_h;
                 let b_row = (y & 3) << 2;
                 let row_off = y * BG_W;
 
-                // Vertical zone weights:
-                // - ny < 0.44: engine_accent (Blue/Purple/Red)
-                // - 0.42..0.50: morph transition band blending horizontal Cloud -> Quantic gradient
-                // - 0.48..0.90: post_accent (Cyan/Orchid/Coral) for FX Chain + Master strip
-                // - ny > 0.88: subtle crimson pulse when recording
+                // Smooth vertical zone gradient only (phantom mid-ribbon completely removed):
+                // - ny < 0.48: engine_accent (Blue / Purple / Red)
+                // - ny >= 0.56: post_accent (Cyan / Orchid / Coral)
+                // - ny > 0.86: subtle crimson pulse when recording
                 let w_post = smoothstep(0.48, 0.56, ny);
-                let w_morph = smoothstep(0.40, 0.45, ny) * (1.0 - smoothstep(0.48, 0.53, ny));
                 let w_rec = if is_recording {
                     smoothstep(0.86, 0.96, ny) * (0.45 + 0.35 * rec_pulse)
                 } else {
                     0.0
                 };
 
-                // Fast row-level color for non-morph rows
                 let base_zone_rgb = lerp_rgb(engine_accent, post_accent, w_post);
                 let base_zone_rgb = if w_rec > 0.0 {
                     lerp_rgb(base_zone_rgb, rec_rgb, w_rec)
@@ -650,7 +741,6 @@ impl DitherBackground {
                 );
 
                 let has_ripples = !prepared.is_empty();
-                let is_morph_row = w_morph > 0.01;
                 for x in 0..BG_W {
                     let nx = x as f32 * inv_w;
                     let threshold = BAYER_NORM[b_row + (x & 3)];
@@ -658,6 +748,25 @@ impl DitherBackground {
                     let mut sx = nx;
                     let mut sy = ny;
                     let mut ripple_off = 0.0_f32;
+
+                    // Procedural multi-vortex swirl field (bounded cutoff skips far pixels for speed)
+                    if v_count > 0 {
+                        let mut v_sum = 0.0_f32;
+                        for &(vx, vy, inv_sc, twist, arms, v_ph, weight) in &active_vortices[..v_count] {
+                            let dx = (nx - vx) * aspect * inv_sc;
+                            let dy = (ny - vy) * inv_sc;
+                            let r2 = dx * dx + dy * dy;
+                            if r2 < 2.25 {
+                                let r = r2.sqrt();
+                                let fall = (1.0 - r * 0.666).max(0.0);
+                                let theta = dy.atan2(dx);
+                                v_sum += self.fast_sin(theta * arms + r * twist * 3.1 - v_ph)
+                                    * fall
+                                    * weight;
+                            }
+                        }
+                        ripple_off += v_sum * 0.24;
+                    }
 
                     if has_ripples {
                         let mut energy_sum = 0.0_f32;
@@ -1031,14 +1140,6 @@ impl DitherBackground {
                                 (base_f[1] * (1.0 - hi_mix) + z[1] * hi_mix).round() as u8,
                                 (base_f[2] * (1.0 - hi_mix) + z[2] * hi_mix).round() as u8,
                             )
-                        } else if is_morph_row {
-                            let h_rgb = lerp_rgb(cloud_accent, quantic_accent, nx);
-                            let z_rgb = lerp_rgb(base_zone_rgb, h_rgb, w_morph * 0.85);
-                            Color32::from_rgb(
-                                (base_f[0] * (1.0 - hi_mix) + z_rgb[0] * hi_mix).round() as u8,
-                                (base_f[1] * (1.0 - hi_mix) + z_rgb[1] * hi_mix).round() as u8,
-                                (base_f[2] * (1.0 - hi_mix) + z_rgb[2] * hi_mix).round() as u8,
-                            )
                         } else {
                             row_hi_col
                         }
@@ -1049,14 +1150,6 @@ impl DitherBackground {
                                 (mid_f[0] * (1.0 - accent_mix) + z[0] * accent_mix).round() as u8,
                                 (mid_f[1] * (1.0 - accent_mix) + z[1] * accent_mix).round() as u8,
                                 (mid_f[2] * (1.0 - accent_mix) + z[2] * accent_mix).round() as u8,
-                            )
-                        } else if is_morph_row {
-                            let h_rgb = lerp_rgb(cloud_accent, quantic_accent, nx);
-                            let z_rgb = lerp_rgb(base_zone_rgb, h_rgb, w_morph * 0.85);
-                            Color32::from_rgb(
-                                (mid_f[0] * (1.0 - accent_mix) + z_rgb[0] * accent_mix).round() as u8,
-                                (mid_f[1] * (1.0 - accent_mix) + z_rgb[1] * accent_mix).round() as u8,
-                                (mid_f[2] * (1.0 - accent_mix) + z_rgb[2] * accent_mix).round() as u8,
                             )
                         } else {
                             row_acc_col

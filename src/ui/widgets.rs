@@ -2670,15 +2670,37 @@ pub fn ofv_spectral_paint_canvas(
                         fg,
                     );
                     if bresp.hovered() {
-                        set_hover_hint(
-                            ui.ctx(),
-                            tr_ctx(ui.ctx(), "PAINT TOOLS", "HERRAMIENTAS"),
-                            tr_ctx(
-                                ui.ctx(),
-                                "Draw/Erase pixels or stamp Wave, Diagonal, Checker, Full, or Clear",
-                                "Dibuja/borra píxeles o aplica Onda, Diagonal, Tablero, Lleno o Limpiar",
+                        let (title, desc) = match ti {
+                            0 => (
+                                tr_ctx(ui.ctx(), "DRAW TOOL", "DIBUJAR"),
+                                tr_ctx(ui.ctx(), "Paint active frequency bands onto the spectral matrix", "Pinta bandas de frecuencia activas en la matriz espectral"),
                             ),
-                        );
+                            1 => (
+                                tr_ctx(ui.ctx(), "ERASE TOOL", "BORRAR"),
+                                tr_ctx(ui.ctx(), "Erase cells from the spectral paint matrix", "Borra celdas de la matriz de pintura espectral"),
+                            ),
+                            2 => (
+                                tr_ctx(ui.ctx(), "WAVE PATTERN", "PATRÓN ONDA"),
+                                tr_ctx(ui.ctx(), "Stamp a smooth sine-wave spectral mask", "Aplica una máscara espectral en forma de onda"),
+                            ),
+                            3 => (
+                                tr_ctx(ui.ctx(), "DIAGONAL PATTERN", "PATRÓN DIAGONAL"),
+                                tr_ctx(ui.ctx(), "Stamp a rising diagonal spectral sweep", "Aplica un barrido espectral diagonal ascendente"),
+                            ),
+                            4 => (
+                                tr_ctx(ui.ctx(), "CHECKER PATTERN", "PATRÓN TABLERO"),
+                                tr_ctx(ui.ctx(), "Stamp an alternating glitch checkerboard mask", "Aplica una máscara glitch en tablero alternado"),
+                            ),
+                            5 => (
+                                tr_ctx(ui.ctx(), "FILL ALL", "LLENAR TODO"),
+                                tr_ctx(ui.ctx(), "Enable every cell in the spectral paint matrix", "Activa todas las celdas de la matriz espectral"),
+                            ),
+                            _ => (
+                                tr_ctx(ui.ctx(), "CLEAR ALL", "LIMPIAR TODO"),
+                                tr_ctx(ui.ctx(), "Clear every cell in the spectral paint matrix", "Limpia todas las celdas de la matriz espectral"),
+                            ),
+                        };
+                        set_hover_hint(ui.ctx(), title, desc);
                     }
                     if bresp.clicked() {
                         match ti {

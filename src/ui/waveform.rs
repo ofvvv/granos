@@ -47,6 +47,8 @@ pub struct WaveformVisual {
     last_view_start: f32,
     last_view_end: f32,
     last_hover_u: f32,
+    last_hover_vis: f32,
+    smooth_hover_u: f32,
     last_dark: bool,
     stretch_view_start: f32,
     stretch_view_end: f32,
@@ -75,6 +77,8 @@ impl WaveformVisual {
             last_view_start: -1.0,
             last_view_end: -1.0,
             last_hover_u: -2.0,
+            last_hover_vis: 0.0,
+            smooth_hover_u: 0.5,
             last_dark: false,
             stretch_view_start: 0.0,
             stretch_view_end: 1.0,
@@ -333,13 +337,31 @@ impl WaveformVisual {
             anim_time(ui.ctx(), 0.22),
         );
 
-        // Live cursor proximity X along the waveform (mirrors knob proximity dither!)
+        // Live cursor proximity X along the waveform with silky fade-in/out & glide
         let pointer_pos = ui.input(|i| i.pointer.hover_pos().or_else(|| i.pointer.latest_pos()));
-        let hover_u = pointer_pos
+        let raw_hover_u = pointer_pos
             .filter(|p| rect.expand(18.0 * scale).contains(*p))
             .map(|p| ((p.x - inner.min.x) / inner.width().max(1.0)).clamp(0.0, 1.0))
             .unwrap_or(-2.0);
-        let is_hovering = hover_u >= 0.0;
+        let is_hovering = raw_hover_u >= 0.0;
+        let hover_vis = ui.ctx().animate_bool_with_time(
+            egui::Id::new("ofv_wf_prox_vis"),
+            is_hovering,
+            anim_time(ui.ctx(), 0.24),
+        );
+        if is_hovering {
+            if self.last_hover_vis < 0.02 || reduce {
+                self.smooth_hover_u = raw_hover_u;
+            } else {
+                let dt = ui.input(|i| i.stable_dt.clamp(0.001, 0.05));
+                let k = (1.0 - (-dt * 18.0).exp()).clamp(0.08, 0.65);
+                self.smooth_hover_u += (raw_hover_u - self.smooth_hover_u) * k;
+            }
+        }
+        let hover_u = self.smooth_hover_u;
+        if hover_vis > 0.004 && hover_vis < 0.996 {
+            ui.ctx().request_repaint();
+        }
 
         let head_norm = match tab {
             UiTab::Quantic => telemetry
@@ -382,8 +404,9 @@ impl WaveformVisual {
             || (s_hi - self.last_s_end).abs() > 0.002
             || (view_s - self.last_view_start).abs() > 0.001
             || (view_e - self.last_view_end).abs() > 0.001
-            || (hover_u - self.last_hover_u).abs() > 0.008;
-        let periodic_due = (!is_frozen || is_hovering)
+            || (hover_vis - self.last_hover_vis).abs() > 0.004
+            || (hover_vis > 0.004 && (hover_u - self.last_hover_u).abs() > 0.004);
+        let periodic_due = (!is_frozen || is_hovering || hover_vis > 0.004)
             && (self.last_time < 0.0 || (time - self.last_time) >= 0.032);
 
         if self.texture.is_none() || size_changed || state_changed || periodic_due {
@@ -398,6 +421,7 @@ impl WaveformVisual {
             self.last_view_start = view_s;
             self.last_view_end = view_e;
             self.last_hover_u = hover_u;
+            self.last_hover_vis = hover_vis;
             self.last_dark = palette.is_dark;
 
             if size_changed {
@@ -459,10 +483,10 @@ impl WaveformVisual {
                     let d = (u - c_pos).abs().min(1.0 - (u - c_pos).abs());
                     d < 0.085 || (head_norm - u).rem_euclid(1.0) < 0.20
                 };
-                let prox = if is_hovering {
+                let prox = if hover_vis > 0.004 {
                     let du = (u_vis - hover_u).abs();
                     if du < prox_r {
-                        smoothstep(1.0 - du / prox_r)
+                        smoothstep(1.0 - du / prox_r) * hover_vis
                     } else {
                         0.0
                     }

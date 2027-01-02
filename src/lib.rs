@@ -70,6 +70,9 @@ pub struct OfvGrain {
     smooth_g_c: f32,
     smooth_g_q: f32,
     smooth_g_s: f32,
+    startup_mute_remaining: usize,
+    startup_fade_pos: usize,
+    startup_fade_len: usize,
 }
 
 impl Default for OfvGrain {
@@ -125,7 +128,88 @@ impl Default for OfvGrain {
             smooth_g_c: 1.0,
             smooth_g_q: 0.0,
             smooth_g_s: 0.0,
+            startup_mute_remaining: 0,
+            startup_fade_pos: 0,
+            startup_fade_len: 0,
         }
+    }
+}
+
+impl OfvGrain {
+    fn snap_all_smoothers(params: &OfvGrainParams) {
+        macro_rules! snap {
+            ($($field:ident),* $(,)?) => {
+                $(
+                    let v = params.$field.value();
+                    params.$field.smoothed.reset(v);
+                )*
+            };
+        }
+        snap!(
+            engine_morph,
+            engine_morph_b,
+            soft_clip,
+            macro_1,
+            macro_2,
+            macro_3,
+            macro_4,
+            grain_mix,
+            post_mix,
+            output_db,
+            cloud_gain_db,
+            quantic_gain_db,
+            stretch_gain_db,
+            cloud_size_ms,
+            cloud_density,
+            cloud_position,
+            cloud_spray,
+            cloud_pitch,
+            cloud_pitch_spray,
+            cloud_reverse,
+            cloud_spread,
+            cloud_feedback,
+            cloud_tone,
+            quantic_playhead,
+            quantic_speed,
+            quantic_size_ms,
+            quantic_density,
+            quantic_jitter,
+            quantic_pitch,
+            quantic_pitch_jitter,
+            quantic_reverse,
+            quantic_spread,
+            quantic_tone,
+            stretch_start,
+            stretch_end,
+            stretch_factor,
+            stretch_position,
+            stretch_blur,
+            stretch_shift,
+            stretch_shimmer,
+            stretch_gate,
+            stretch_tilt,
+            stretch_width,
+        );
+    }
+
+    fn arm_startup_safety(&mut self) {
+        Self::snap_all_smoothers(&self.params);
+        let (wc, wq, ws, _, _) = compute_3way_morph_weights(
+            self.params.engine_morph.value(),
+            self.params.engine_morph_b.value(),
+        );
+        self.smooth_g_c =
+            smooth_morph_gain(wc) * util::db_to_gain_fast(self.params.cloud_gain_db.value());
+        self.smooth_g_q =
+            smooth_morph_gain(wq) * util::db_to_gain_fast(self.params.quantic_gain_db.value());
+        self.smooth_g_s =
+            smooth_morph_gain(ws) * util::db_to_gain_fast(self.params.stretch_gain_db.value());
+        self.master_bypass_env = if self.params.master_bypass.value() { 1.0 } else { 0.0 };
+        self.rack_bypass_env = if self.params.fx_rack_bypass.value() { 1.0 } else { 0.0 };
+        self.env_follow = 0.0;
+        self.startup_mute_remaining = 64;
+        self.startup_fade_pos = 0;
+        self.startup_fade_len = (0.045 * self.sample_rate).round().max(128.0) as usize;
     }
 }
 
@@ -249,8 +333,14 @@ impl Plugin for OfvGrain {
         }
         self.rack.sync_commands(&self.rack_bridge);
         self.last_rack_rev = self.rack_bridge.revision();
-        self.rack
-            .apply_host_automation(&self.params, &mut self.last_host_fx, true, &self.telemetry);
+        self.rack.arm_host_sync_cooldown(48);
+        self.rack.apply_host_automation(
+            &self.rack_bridge,
+            &self.params,
+            &mut self.last_host_fx,
+            true,
+            &self.telemetry,
+        );
         self.fx_host_synced = true;
         if let Ok(mjson) = self.params.mod_matrix_json.lock() {
             let _ = self.mod_bridge.load_from_json(&mjson);
@@ -271,6 +361,7 @@ impl Plugin for OfvGrain {
         self.telemetry.sample_rate.store(sr, Ordering::Relaxed);
         self.telemetry.latency_samples.store(0, Ordering::Relaxed);
         self.recorder.set_sample_rate(sr);
+        self.arm_startup_safety();
         true
     }
 
@@ -282,19 +373,13 @@ impl Plugin for OfvGrain {
         self.quantic.reset();
         self.stretch.reset();
         self.rack.reset();
+        self.rack.arm_host_sync_cooldown(48);
         self.midi_state.reset();
         self.master_os.reset();
         self.dc_blocker.reset();
-        self.env_follow = 0.0;
         self.telemetry.clear_vis_grains();
         self.xfade_pos = 1.0;
-        let (wc, wq, ws, _, _) = compute_3way_morph_weights(
-            self.params.engine_morph.value(),
-            self.params.engine_morph_b.value(),
-        );
-        self.smooth_g_c = smooth_morph_gain(wc) * util::db_to_gain_fast(self.params.cloud_gain_db.value());
-        self.smooth_g_q = smooth_morph_gain(wq) * util::db_to_gain_fast(self.params.quantic_gain_db.value());
-        self.smooth_g_s = smooth_morph_gain(ws) * util::db_to_gain_fast(self.params.stretch_gain_db.value());
+        self.arm_startup_safety();
     }
 
     fn process(
@@ -326,6 +411,7 @@ impl Plugin for OfvGrain {
             .sync_into(&mut self.mod_routes, &mut self.mod_len, &mut self.last_mod_rev);
         let sync_baseline = rack_changed || !self.fx_host_synced;
         self.rack.apply_host_automation(
+            &self.rack_bridge,
             &self.params,
             &mut self.last_host_fx,
             sync_baseline,
@@ -707,8 +793,29 @@ impl Plugin for OfvGrain {
                 wet_r = 0.0;
             }
             // Click-free global Master Bypass crossfade
-            let out_l = wet_l * (1.0 - self.master_bypass_env) + dry_l * self.master_bypass_env;
-            let out_r = wet_r * (1.0 - self.master_bypass_env) + dry_r * self.master_bypass_env;
+            let mut out_l = wet_l * (1.0 - self.master_bypass_env) + dry_l * self.master_bypass_env;
+            let mut out_r = wet_r * (1.0 - self.master_bypass_env) + dry_r * self.master_bypass_env;
+
+            // Startup mute + 45 ms raised-cosine fade-in guard + hard finite safety clamp
+            if self.startup_mute_remaining > 0 {
+                self.startup_mute_remaining -= 1;
+                out_l = 0.0;
+                out_r = 0.0;
+            } else if self.startup_fade_pos < self.startup_fade_len {
+                let u = self.startup_fade_pos as f32 / self.startup_fade_len.max(1) as f32;
+                let g = 0.5 - 0.5 * (std::f32::consts::PI * u).cos();
+                out_l *= g;
+                out_r *= g;
+                self.startup_fade_pos += 1;
+            }
+            if !out_l.is_finite() {
+                out_l = 0.0;
+            }
+            if !out_r.is_finite() {
+                out_r = 0.0;
+            }
+            out_l = out_l.clamp(-4.0, 4.0);
+            out_r = out_r.clamp(-4.0, 4.0);
             let clip_flag = if out_l.abs() >= 1.0 || out_r.abs() >= 1.0 {
                 1.0
             } else {

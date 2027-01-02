@@ -18,7 +18,7 @@ use atomic_float::AtomicF32;
 use nih_plug::prelude::ParamSetter;
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Mutex;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
@@ -57,22 +57,51 @@ impl FxKind {
         match self {
             FxKind::Databend => "DATABEND",
             FxKind::Furnace => "FURNACE",
-            FxKind::Shaper => "SHAPER",
+            FxKind::Shaper => "GLITCHER",
             FxKind::Reverb => "REVERB",
             FxKind::Delay => "DELAY",
             FxKind::GrainDelay => "GRAIN DLY",
-            FxKind::ModSpace => "MOD / SPACE",
+            FxKind::ModSpace => "SPACER",
             FxKind::Resonator => "RESONATOR",
-            FxKind::MorphFilter => "MORPH FILT",
+            FxKind::MorphFilter => "MORPH",
             FxKind::Vocoder => "VOCODER",
             FxKind::Dynamics => "DYNAMICS",
-            FxKind::PitchFreq => "VOICE / FREQ",
+            FxKind::PitchFreq => "SHIFTER",
+        }
+    }
+
+    pub fn description(self, es: bool) -> &'static str {
+        match (self, es) {
+            (FxKind::Databend, false) => "Spectral paint matrix, telecom codec grit, bitcrush & dropout glitches",
+            (FxKind::Databend, true) => "Matriz de pintura espectral, coloración telecom, bitcrush y fallos digitales",
+            (FxKind::Furnace, false) => "14 distortion & waveshaping topologies plus sine/noise Erosion modulation",
+            (FxKind::Furnace, true) => "14 topologías de distorsión y saturación más modulación Erosion (seno/ruido)",
+            (FxKind::Shaper, false) => "Time-warp, half-time, volume gate & 16-step rhythmic glitch sequencer",
+            (FxKind::Shaper, true) => "Manipulación temporal, half-time, puerta de volumen y secuenciador glitch",
+            (FxKind::Reverb, false) => "8-line feedback delay network reverb with damping, modulation & shimmer",
+            (FxKind::Reverb, true) => "Reverb de red de retardo de 8 líneas con amortiguación, modulación y brillo",
+            (FxKind::Delay, false) => "Synced or free Hz stereo tape & ping-pong delay with wow and ducking",
+            (FxKind::Delay, true) => "Delay estéreo tape y ping-pong en tempo o Hz con wow y ducking",
+            (FxKind::GrainDelay, false) => "Pitch-shifted granular echo cloud with scatter, reverse & stereo spread",
+            (FxKind::GrainDelay, true) => "Nube de ecos granulares con tono, dispersión, reversa y amplitud estéreo",
+            (FxKind::ModSpace, false) => "Stereo chorus, ensemble, flanger, phaser & wide spatial modulation",
+            (FxKind::ModSpace, true) => "Chorus estéreo, ensemble, flanger, phaser y modulación espacial amplia",
+            (FxKind::Resonator, false) => "4-voice tuned comb/modal resonator with 32-stage phase disperser",
+            (FxKind::Resonator, true) => "Resonador comb/modal afinado de 4 voces con dispersor de fase de 32 etapas",
+            (FxKind::MorphFilter, false) => "5-topology morphing stereo filter with drive, envelope & tempo LFO",
+            (FxKind::MorphFilter, true) => "Filtro estéreo morphing de 5 topologías con saturación, envolvente y LFO",
+            (FxKind::Vocoder, false) => "40-band spectral vocoder with internal, whisper, robot & sidechain modes",
+            (FxKind::Vocoder, true) => "Vocoder espectral de 40 bandas con modos interno, susurro, robot y sidechain",
+            (FxKind::Dynamics, false) => "3-band upward/downward hyper-compressor, Opto leveler & transient shaper",
+            (FxKind::Dynamics, true) => "Compresor multibanda ascendente/descendente, Opto y moldeador de transientes",
+            (FxKind::PitchFreq, false) => "Pitch, formant, hard-tune, robot, Hilbert frequency shifter & ring mod",
+            (FxKind::PitchFreq, true) => "Tono, formantes, afinación dura, robot, shifter de frecuencia y ring mod",
         }
     }
 
     pub fn default_mix(self) -> f32 {
-        // Every FX card starts cleanly at 50% dry/wet by default.
-        0.50
+        // Every FX card starts at 100% wet so newly added effects are immediately unmistakable.
+        1.0
     }
 
     pub fn accent_rgb(self) -> [f32; 3] {
@@ -246,7 +275,17 @@ pub fn fx_param_get_norm(params: &FxSlotParams, k: usize) -> Option<f32> {
 
         (FxSlotParams::Furnace(p), 0) => Some(p.drive.clamp(0.0, 1.0)),
         (FxSlotParams::Furnace(p), 1) => Some(lin_to_norm(p.bias, -1.0, 1.0)),
-        (FxSlotParams::Furnace(p), 2) => Some(lin_to_norm(p.feedback, 0.0, 0.72)),
+        (FxSlotParams::Furnace(p), 2) => {
+            if matches!(
+                p.mode,
+                crate::params::FurnaceMode::ErosionSine | crate::params::FurnaceMode::ErosionNoise
+            ) {
+                Some(log_to_norm(p.erosion_freq, 200.0, 18000.0))
+            } else {
+                Some(lin_to_norm(p.feedback, 0.0, 0.72))
+            }
+        }
+        (FxSlotParams::Furnace(p), 3) => Some(lin_to_norm(p.feedback, 0.0, 0.72)),
 
         (FxSlotParams::Delay(p), 0) => Some(lin_to_norm(p.feedback, 0.0, 0.94)),
         (FxSlotParams::Delay(p), 1) => Some(p.pingpong.clamp(0.0, 1.0)),
@@ -340,7 +379,17 @@ pub fn fx_param_set_norm(params: &mut FxSlotParams, k: usize, norm: f32) -> bool
 
         (FxSlotParams::Furnace(p), 0) => p.drive = n,
         (FxSlotParams::Furnace(p), 1) => p.bias = norm_to_lin(n, -1.0, 1.0),
-        (FxSlotParams::Furnace(p), 2) => p.feedback = norm_to_lin(n, 0.0, 0.72),
+        (FxSlotParams::Furnace(p), 2) => {
+            if matches!(
+                p.mode,
+                crate::params::FurnaceMode::ErosionSine | crate::params::FurnaceMode::ErosionNoise
+            ) {
+                p.erosion_freq = norm_to_log(n, 200.0, 18000.0);
+            } else {
+                p.feedback = norm_to_lin(n, 0.0, 0.72);
+            }
+        }
+        (FxSlotParams::Furnace(p), 3) => p.feedback = norm_to_lin(n, 0.0, 0.72),
 
         (FxSlotParams::Delay(p), 0) => p.feedback = norm_to_lin(n, 0.0, 0.94),
         (FxSlotParams::Delay(p), 1) => p.pingpong = n,
@@ -426,6 +475,7 @@ pub fn sync_rack_to_host_params(
     params: &OfvGrainParams,
     setter: &ParamSetter,
 ) {
+    rack_bridge.begin_ui_host_sync();
     let slots = rack_bridge.snapshot_ui_slots();
     for (idx, slot) in slots.iter().take(8).enumerate() {
         let Some(ap) = params.fx_slot_auto(idx) else {
@@ -451,6 +501,7 @@ pub fn sync_rack_to_host_params(
             }
         }
     }
+    rack_bridge.end_ui_host_sync();
 }
 
 pub enum RackCommand {
@@ -497,6 +548,8 @@ pub struct RackBridge {
     next_id: AtomicU64,
     revision: AtomicU64,
     sample_rate: AtomicF32,
+    host_sync_in_progress: AtomicBool,
+    host_sync_gen: AtomicU64,
 }
 
 impl RackBridge {
@@ -508,7 +561,20 @@ impl RackBridge {
             next_id: AtomicU64::new(2),
             revision: AtomicU64::new(1),
             sample_rate: AtomicF32::new(sample_rate.max(8000.0)),
+            host_sync_in_progress: AtomicBool::new(false),
+            host_sync_gen: AtomicU64::new(0),
         }
+    }
+
+    #[inline]
+    pub fn begin_ui_host_sync(&self) {
+        self.host_sync_in_progress.store(true, Ordering::Release);
+    }
+
+    #[inline]
+    pub fn end_ui_host_sync(&self) {
+        self.host_sync_gen.fetch_add(1, Ordering::Release);
+        self.host_sync_in_progress.store(false, Ordering::Release);
     }
 
     #[inline]
@@ -665,17 +731,48 @@ impl RackBridge {
         self.revision.fetch_add(1, Ordering::Release);
     }
 
-    /// Update only the UI mirror from live DAW host automation (does not re-enqueue DSP command).
-    pub fn mirror_ui_from_host(&self, slot_idx: usize, norms: &[f32; 10]) {
-        if let Ok(mut slots) = self.ui_slots.lock() {
-            if let Some(slot) = slots.get_mut(slot_idx) {
-                slot.enabled = norms[0] >= 0.5;
-                slot.mix = norms[1].clamp(0.0, 1.0);
-                for k in 0..8 {
-                    let _ = fx_param_set_norm(&mut slot.params, k, norms[2 + k]);
+    /// Update ONLY the specific masked fields of one UI slot from genuine DAW host automation.
+    /// Never overwrites untouched fields or other slots. Returns `true` if any value changed.
+    pub fn mirror_ui_from_host_masked(
+        &self,
+        slot_idx: usize,
+        norms: &[f32; 10],
+        dirty_mask: u32,
+    ) -> bool {
+        if dirty_mask == 0 {
+            return false;
+        }
+        let Ok(mut slots) = self.ui_slots.lock() else {
+            return false;
+        };
+        let Some(slot) = slots.get_mut(slot_idx) else {
+            return false;
+        };
+        let mut changed = false;
+        if (dirty_mask & (1 << 0)) != 0 {
+            let en = norms[0] >= 0.5;
+            if slot.enabled != en {
+                slot.enabled = en;
+                changed = true;
+            }
+        }
+        if (dirty_mask & (1 << 1)) != 0 {
+            let m = norms[1].clamp(0.0, 1.0);
+            if (slot.mix - m).abs() > 1e-4 {
+                slot.mix = m;
+                changed = true;
+            }
+        }
+        for k in 0..8 {
+            if (dirty_mask & (1 << (2 + k))) != 0 {
+                let target = norms[2 + k].clamp(0.0, 1.0);
+                let prev = fx_param_get_norm(&slot.params, k).unwrap_or(-1.0);
+                if (prev - target).abs() > 1e-4 && fx_param_set_norm(&mut slot.params, k, target) {
+                    changed = true;
                 }
             }
         }
+        changed
     }
 
     pub fn replace_all(&self, configs: Vec<FxSlotConfig>) {
@@ -797,6 +894,9 @@ struct ActiveSlot {
 /// Real-time serial modular FX engine supporting unlimited user-ordered cards.
 pub struct RackEngine {
     slots: Vec<ActiveSlot>,
+    last_host_sync_gen: u64,
+    host_sync_cooldown_blocks: u32,
+    host_initialized: [bool; 8],
 }
 
 impl RackEngine {
@@ -809,7 +909,17 @@ impl RackEngine {
                 ActiveSlot { config, dsp, eq }
             })
             .collect();
-        Self { slots }
+        Self {
+            slots,
+            last_host_sync_gen: 0,
+            host_sync_cooldown_blocks: 0,
+            host_initialized: [false; 8],
+        }
+    }
+
+    pub fn arm_host_sync_cooldown(&mut self, blocks: u32) {
+        self.host_sync_cooldown_blocks = self.host_sync_cooldown_blocks.max(blocks);
+        self.host_initialized = [false; 8];
     }
 
     pub fn set_sample_rate(&mut self, sr: f32) {
@@ -836,64 +946,74 @@ impl RackEngine {
         self.slots.len()
     }
 
-    /// Applies DAW host automation changes from `fx_s0..fx_s7` into live rack slots (zero alloc).
+    /// Applies genuine DAW host automation changes from `fx_s0..fx_s7` into live rack slots (zero alloc).
+    /// Suppresses UI->host echo bursts and DAW project-load bursts with per-slot dirty masks.
     pub fn apply_host_automation(
         &mut self,
+        bridge: &RackBridge,
         params: &OfvGrainParams,
         last_host: &mut [[f32; 10]; 8],
         sync_baseline: bool,
         telemetry: &UiTelemetry,
     ) {
-        let mut any_changed = false;
+        let gen = bridge.host_sync_gen.load(Ordering::Acquire);
+        if gen != self.last_host_sync_gen {
+            self.last_host_sync_gen = gen;
+            self.arm_host_sync_cooldown(24);
+        }
+        let in_ui_sync = bridge.host_sync_in_progress.load(Ordering::Acquire);
+        let in_cooldown = if self.host_sync_cooldown_blocks > 0 {
+            self.host_sync_cooldown_blocks -= 1;
+            true
+        } else {
+            false
+        };
+
         let count = self.slots.len().min(8);
         for s in 0..count {
             let Some(ap) = params.fx_slot_auto(s) else {
                 continue;
             };
-            let cur_en = if ap.enabled.value() { 1.0 } else { 0.0 };
-            let cur_mix = ap.mix.value().clamp(0.0, 1.0);
             let mut cur = [0.0_f32; 10];
-            cur[0] = cur_en;
-            cur[1] = cur_mix;
+            cur[0] = if ap.enabled.value() { 1.0 } else { 0.0 };
+            cur[1] = ap.mix.value().clamp(0.0, 1.0);
             for k in 0..8 {
                 cur[2 + k] = ap.param_by_idx(k).map(|p| p.value().clamp(0.0, 1.0)).unwrap_or(0.5);
             }
-            if sync_baseline {
+            if sync_baseline || in_ui_sync || in_cooldown || !self.host_initialized[s] {
                 last_host[s] = cur;
+                self.host_initialized[s] = true;
                 continue;
             }
             let slot = &mut self.slots[s];
-            let mut slot_dirty = false;
+            let mut changed_mask: u32 = 0;
             if (cur[0] - last_host[s][0]).abs() > 0.25 {
-                slot.config.enabled = cur[0] >= 0.5;
+                let en = cur[0] >= 0.5;
+                slot.config.enabled = en;
                 last_host[s][0] = cur[0];
-                slot_dirty = true;
+                telemetry.fx_live_norm[s][0].store(cur[0], Ordering::Relaxed);
+                changed_mask |= 1 << 0;
             }
             if (cur[1] - last_host[s][1]).abs() > 1e-4 {
                 slot.config.mix = cur[1];
                 last_host[s][1] = cur[1];
-                slot_dirty = true;
+                telemetry.fx_live_norm[s][1].store(cur[1], Ordering::Relaxed);
+                changed_mask |= 1 << 1;
             }
             for k in 0..8 {
                 if (cur[2 + k] - last_host[s][2 + k]).abs() > 1e-4 {
                     if fx_param_set_norm(&mut slot.config.params, k, cur[2 + k]) {
-                        slot_dirty = true;
+                        let nv = fx_param_get_norm(&slot.config.params, k).unwrap_or(cur[2 + k]);
+                        telemetry.fx_live_norm[s][2 + k].store(nv, Ordering::Relaxed);
+                        changed_mask |= 1 << (2 + k);
                     }
                     last_host[s][2 + k] = cur[2 + k];
                 }
             }
-            if slot_dirty {
-                telemetry.fx_live_norm[s][0].store(if slot.config.enabled { 1.0 } else { 0.0 }, Ordering::Relaxed);
-                telemetry.fx_live_norm[s][1].store(slot.config.mix, Ordering::Relaxed);
-                for k in 0..8 {
-                    let nv = fx_param_get_norm(&slot.config.params, k).unwrap_or(0.5);
-                    telemetry.fx_live_norm[s][2 + k].store(nv, Ordering::Relaxed);
-                }
-                any_changed = true;
+            if changed_mask != 0 {
+                telemetry.fx_live_dirty_mask[s].fetch_or(changed_mask, Ordering::AcqRel);
+                telemetry.fx_live_rev[s].fetch_add(1, Ordering::Release);
             }
-        }
-        if any_changed {
-            telemetry.fx_live_rev.fetch_add(1, Ordering::Release);
         }
     }
 

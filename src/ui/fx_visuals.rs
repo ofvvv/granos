@@ -3,7 +3,8 @@
 
 use crate::dsp::eq5::{eval_eq5_response_db, Eq5Params, EQ5_BAND_COUNT};
 use crate::dsp::fx_extra::{
-    MorphFilterParams, PitchFreqParams, ResonatorParams, VocoderParams,
+    default_dyn_dn_thresh, default_dyn_up_thresh, DynamicsParams, MorphFilterParams,
+    PitchFreqParams, ResonatorParams, VocoderParams,
 };
 use crate::dsp::post::{
     eval_furnace_curve, shaper_slot_preset, DelayParams, GrainDelayParams, ModSpaceParams,
@@ -93,13 +94,15 @@ fn fmt_freq(f: f32) -> String {
     }
 }
 
-/// 1. Furnace transfer curve visualizer — visibly morphs from dry `y=x` to distorted curve by `mix`.
+/// 1. Furnace transfer curve & animated Erosion Sine/Noise carrier visualizer.
 #[allow(clippy::too_many_arguments)]
 pub fn draw_furnace_visual(
     ui: &mut egui::Ui,
+    id: egui::Id,
     mode: FurnaceMode,
     drive: f32,
     bias: f32,
+    erosion_freq: f32,
     in_level: f32,
     mix: f32,
     accent: [f32; 3],
@@ -107,89 +110,229 @@ pub fn draw_furnace_visual(
     size: egui::Vec2,
     scale: f32,
 ) {
+    let is_ero = matches!(mode, FurnaceMode::ErosionSine | FurnaceMode::ErosionNoise);
+    let is_ero_noise = mode == FurnaceMode::ErosionNoise;
     let (rect, resp) = ui.allocate_exact_size(size, Sense::hover());
     if resp.hovered() {
-        set_hover_hint(
-            ui.ctx(),
-            "TRANSFER CURVE",
-            tr_ctx(
+        if is_ero {
+            set_hover_hint(
                 ui.ctx(),
-                "Live waveshaper curve blended by card Mix (0% = linear dry line)",
-                "Curva de distorsión en vivo modulada por Mix (0% = línea seca)",
-            ),
-        );
+                if is_ero_noise { "EROSION NOISE" } else { "EROSION SINE" },
+                tr_ctx(
+                    ui.ctx(),
+                    "Phase-modulation carrier centered at Freq (animated by Drive & Mix)",
+                    "Portador de modulación de fase centrado en Freq (animado por Drive y Mix)",
+                ),
+            );
+        } else {
+            set_hover_hint(
+                ui.ctx(),
+                "TRANSFER CURVE",
+                tr_ctx(
+                    ui.ctx(),
+                    "Live waveshaper curve blended by card Mix (0% = linear dry line)",
+                    "Curva de distorsión en vivo modulada por Mix (0% = línea seca)",
+                ),
+            );
+        }
     }
     let painter = ui.painter_at(rect);
     painter.rect_filled(rect, 3.0 * scale, palette.well_fill);
 
+    let ero_t = ui.ctx().animate_bool_with_time(
+        id.with("furn_ero_t"),
+        is_ero,
+        anim_time(ui.ctx(), 0.22),
+    );
+    let noise_t = ui.ctx().animate_bool_with_time(
+        id.with("furn_ero_nt"),
+        is_ero_noise,
+        anim_time(ui.ctx(), 0.18),
+    );
     let m = mix.clamp(0.0, 1.0);
     let c = rect.center();
     let inner = rect.shrink2(egui::vec2(6.0 * scale, 5.0 * scale));
     let iw = inner.width();
     let ih = inner.height() * 0.46;
 
-    // Axes
-    painter.line_segment(
-        [egui::pos2(inner.min.x, c.y), egui::pos2(inner.max.x, c.y)],
-        Stroke::new(scale.max(0.8), palette.border),
-    );
-    painter.line_segment(
-        [egui::pos2(c.x, inner.min.y), egui::pos2(c.x, inner.max.y)],
-        Stroke::new(scale.max(0.8), palette.border),
-    );
+    // Crossfaded waveshaper view
+    if ero_t < 0.99 {
+        let wt = 1.0 - ero_t;
+        painter.line_segment(
+            [egui::pos2(inner.min.x, c.y), egui::pos2(inner.max.x, c.y)],
+            Stroke::new(scale.max(0.8), palette.border),
+        );
+        painter.line_segment(
+            [egui::pos2(c.x, inner.min.y), egui::pos2(c.x, inner.max.y)],
+            Stroke::new(scale.max(0.8), palette.border),
+        );
 
-    // Bayer 4x4 halftone shaded area scaled by mix
-    let cell = (2.0 * scale).round().max(2.0);
-    let cols = ((iw / cell).floor() as usize).max(2);
-    let sz = egui::vec2(cell, cell);
-    let shade_col = accent_color(accent, (22.0 + m * 90.0) as u8);
-    let mut mesh = Mesh::default();
-    for col in 0..cols {
-        let u = col as f32 / (cols - 1) as f32;
-        let x = -1.0 + 2.0 * u;
-        let wet_y = eval_furnace_curve(x, mode, drive, bias).clamp(-1.05, 1.05);
-        let yv = x * (1.0 - m) + wet_y * m;
-        let px = inner.min.x + col as f32 * cell;
-        let py = c.y - yv * ih;
-        let (y0, y1) = if py < c.y { (py, c.y) } else { (c.y, py) };
-        let rows = ((y1 - y0) / cell).floor() as usize;
-        for r in 0..rows {
-            let yy = y0 + r as f32 * cell;
-            let dist_curve = (yy - py).abs() / (y1 - y0).max(1.0);
-            let cov = ((0.10 + (1.0 - dist_curve) * 0.65) * (0.2 + m * 0.8)).clamp(0.0, 0.85);
-            if cov > BAYER_4X4[((r & 3) << 2) + (col & 3)] {
-                push_solid_quad(&mut mesh, Rect::from_min_size(egui::pos2(px, yy), sz), shade_col);
+        let cell = (2.0 * scale).round().max(2.0);
+        let cols = ((iw / cell).floor() as usize).max(2);
+        let sz = egui::vec2(cell, cell);
+        let shade_col = accent_color(accent, ((22.0 + m * 90.0) * wt) as u8);
+        let mut mesh = Mesh::default();
+        for col in 0..cols {
+            let u = col as f32 / (cols - 1) as f32;
+            let x = -1.0 + 2.0 * u;
+            let wet_y = eval_furnace_curve(x, mode, drive, bias).clamp(-1.05, 1.05);
+            let yv = x * (1.0 - m) + wet_y * m;
+            let px = inner.min.x + col as f32 * cell;
+            let py = c.y - yv * ih;
+            let (y0, y1) = if py < c.y { (py, c.y) } else { (c.y, py) };
+            let rows = ((y1 - y0) / cell).floor() as usize;
+            for r in 0..rows {
+                let yy = y0 + r as f32 * cell;
+                let dist_curve = (yy - py).abs() / (y1 - y0).max(1.0);
+                let cov = ((0.10 + (1.0 - dist_curve) * 0.65) * (0.2 + m * 0.8)).clamp(0.0, 0.85);
+                if cov > BAYER_4X4[((r & 3) << 2) + (col & 3)] {
+                    push_solid_quad(&mut mesh, Rect::from_min_size(egui::pos2(px, yy), sz), shade_col);
+                }
             }
         }
-    }
-    if !mesh.indices.is_empty() {
-        painter.add(egui::Shape::mesh(mesh));
+        if !mesh.indices.is_empty() {
+            painter.add(egui::Shape::mesh(mesh));
+        }
+
+        let segs = 44usize;
+        let mut pts = Vec::with_capacity(segs + 1);
+        for i in 0..=segs {
+            let x = -1.0 + 2.0 * (i as f32 / segs as f32);
+            let wet_y = eval_furnace_curve(x, mode, drive, bias).clamp(-1.05, 1.05);
+            let y = x * (1.0 - m) + wet_y * m;
+            pts.push(egui::pos2(inner.min.x + (x * 0.5 + 0.5) * iw, c.y - y * ih));
+        }
+        painter.add(egui::Shape::line(
+            pts,
+            Stroke::new(2.0 * scale, accent_color(accent, ((110.0 + m * 145.0) * wt) as u8)),
+        ));
+
+        let sx = in_level.clamp(0.0, 1.0);
+        let sy = sx * (1.0 - m) + eval_furnace_curve(sx, mode, drive, bias).clamp(-1.05, 1.05) * m;
+        let dot = egui::pos2(inner.min.x + (sx * 0.5 + 0.5) * iw, c.y - sy * ih);
+        paint_square_radial_dither(
+            &painter,
+            dot,
+            (7.0 + m * 7.0) * scale,
+            accent_color(accent, ((60.0 + m * 120.0) * wt) as u8),
+            scale,
+        );
+        painter.circle_filled(
+            dot,
+            2.8 * scale,
+            Color32::from_rgba_unmultiplied(
+                palette.text_primary.r(),
+                palette.text_primary.g(),
+                palette.text_primary.b(),
+                (255.0 * wt) as u8,
+            ),
+        );
     }
 
-    let segs = 44usize;
-    let mut pts = Vec::with_capacity(segs + 1);
-    for i in 0..=segs {
-        let x = -1.0 + 2.0 * (i as f32 / segs as f32);
-        let wet_y = eval_furnace_curve(x, mode, drive, bias).clamp(-1.05, 1.05);
-        let y = x * (1.0 - m) + wet_y * m;
-        pts.push(egui::pos2(inner.min.x + (x * 0.5 + 0.5) * iw, c.y - y * ih));
-    }
-    painter.add(egui::Shape::line(
-        pts,
-        Stroke::new(2.0 * scale, accent_color(accent, (110.0 + m * 145.0) as u8)),
-    ));
+    // Animated Erosion Sine / Noise frequency-band & carrier overlay
+    if ero_t > 0.02 {
+        let time = if is_reduce_motion(ui.ctx()) {
+            0.0
+        } else {
+            ui.input(|i| i.time as f32)
+        };
+        let lo = 200.0_f32.ln();
+        let hi = 18000.0_f32.ln();
+        let fu = ((erosion_freq.clamp(200.0, 18000.0).ln() - lo) / (hi - lo)).clamp(0.0, 1.0);
+        let fx = inner.min.x + fu * iw;
+        let q_norm = (bias * 0.5 + 0.5).clamp(0.0, 1.0);
+        let bw_u = (0.045 + (1.0 - q_norm) * 0.14) * (0.65 + noise_t * 0.7);
+        let amp_e = (0.28 + drive.clamp(0.0, 1.0) * 0.65 + in_level * 0.18).clamp(0.2, 1.0);
 
-    let sx = in_level.clamp(0.0, 1.0);
-    let sy = sx * (1.0 - m) + eval_furnace_curve(sx, mode, drive, bias).clamp(-1.05, 1.05) * m;
-    let dot = egui::pos2(inner.min.x + (sx * 0.5 + 0.5) * iw, c.y - sy * ih);
-    paint_square_radial_dither(
-        &painter,
-        dot,
-        (7.0 + m * 7.0) * scale,
-        accent_color(accent, (60.0 + m * 120.0) as u8),
-        scale,
-    );
-    painter.circle_filled(dot, 2.8 * scale, palette.text_primary);
+        // Log-frequency axis ticks
+        painter.line_segment(
+            [egui::pos2(inner.min.x, c.y), egui::pos2(inner.max.x, c.y)],
+            Stroke::new(scale.max(0.8), palette.border),
+        );
+        painter.line_segment(
+            [egui::pos2(fx, inner.min.y), egui::pos2(fx, inner.max.y)],
+            Stroke::new(1.2 * scale, accent_color(accent, (185.0 * ero_t) as u8)),
+        );
+
+        // Animated Bayer resonant noise cloud (scales smoothly by `noise_t`)
+        if noise_t > 0.04 {
+            let cell = (2.0 * scale).round().max(2.0);
+            let cols = ((iw / cell).floor() as usize).max(2);
+            let rows = ((inner.height() / cell).floor() as usize).max(2);
+            let tick = (time * 18.0).floor() as usize;
+            let mut nmesh = Mesh::default();
+            for col in 0..cols {
+                let u = col as f32 / (cols - 1) as f32;
+                let du = (u - fu) / bw_u.max(0.02);
+                let env = (-du * du * 2.4).exp() * amp_e * (0.35 + m * 0.65);
+                if env < 0.05 {
+                    continue;
+                }
+                let px = inner.min.x + col as f32 * cell;
+                for r in 0..rows {
+                    let v = (r as f32 / (rows - 1) as f32 - 0.5) * 2.0;
+                    let h = ((col * 37 + r * 17 + tick * 13) % 101) as f32 / 100.0;
+                    let cov = (env * (1.0 - v.abs()) * (0.45 + 0.7 * h)).clamp(0.0, 0.92);
+                    if cov > BAYER_4X4[((r & 3) << 2) + (col & 3)] {
+                        push_solid_quad(
+                            &mut nmesh,
+                            Rect::from_min_size(
+                                egui::pos2(px, inner.min.y + r as f32 * cell),
+                                egui::vec2(cell, cell),
+                            ),
+                            accent_color(accent, (195.0 * ero_t * noise_t) as u8),
+                        );
+                    }
+                }
+            }
+            if !nmesh.indices.is_empty() {
+                painter.add(egui::Shape::mesh(nmesh));
+            }
+        }
+
+        // Animated phase-modulation carrier wave (crisp sine morphing to jittered noise ripple)
+        let segs = 56usize;
+        let mut pts = Vec::with_capacity(segs + 1);
+        let freq_cycles = 2.0 + fu * 12.0;
+        let tick = (time * 24.0).floor() as usize;
+        for i in 0..=segs {
+            let u = i as f32 / segs as f32;
+            let du = (u - fu) / bw_u.max(0.025);
+            let env = (-du * du * 2.0).exp() * amp_e * (0.25 + m * 0.75);
+            let sine_w = (u * TAU * freq_cycles - time * (6.0 + fu * 14.0)).sin();
+            let noise_w = (((i * 53 + tick * 19) % 97) as f32 / 48.0 - 1.0) * 0.95;
+            let wv = sine_w * (1.0 - noise_t * 0.72) + noise_w * (noise_t * 0.72);
+            pts.push(egui::pos2(inner.min.x + u * iw, c.y - wv * ih * env));
+        }
+        painter.add(egui::Shape::line(
+            pts,
+            Stroke::new(
+                1.9 * scale,
+                accent_color(accent, ((130.0 + m * 125.0) * ero_t) as u8),
+            ),
+        ));
+
+        let lbl = if erosion_freq >= 1000.0 {
+            format!("{:.1}kHz", erosion_freq / 1000.0)
+        } else {
+            format!("{:.0}Hz", erosion_freq)
+        };
+        painter.text(
+            egui::pos2((fx + 4.0 * scale).min(inner.max.x - 36.0 * scale), inner.min.y + 1.0 * scale),
+            egui::Align2::LEFT_TOP,
+            lbl,
+            font_micro(scale * 0.76),
+            Color32::from_rgba_unmultiplied(
+                palette.text_primary.r(),
+                palette.text_primary.g(),
+                palette.text_primary.b(),
+                (235.0 * ero_t) as u8,
+            ),
+        );
+        if !is_reduce_motion(ui.ctx()) {
+            ui.ctx().request_repaint();
+        }
+    }
 }
 
 /// 2. Delay visual window: bright original grain on the left + trailing echoes scaled by `mix`.
@@ -741,7 +884,7 @@ pub fn draw_shaper_unified_editor(
                 ui.ctx().set_cursor_icon(CursorIcon::Crosshair);
                 set_hover_hint(
                     ui.ctx(),
-                    if edit_vol { "VOLUME SHAPER" } else { "TIME SHAPER" },
+                    if edit_vol { "GLITCHER · VOL" } else { "GLITCHER · TIME" },
                     tr_ctx(ui.ctx(), "Left-drag to draw curve, right-click to flatten point", "Arrastra para dibujar curva, clic derecho para aplanar"),
                 );
             }
@@ -1579,7 +1722,7 @@ pub fn draw_morph_filter_visual(
     if resp.hovered() {
         set_hover_hint(
             ui.ctx(),
-            "MORPH FILTER",
+            "MORPH",
             tr_ctx(
                 ui.ctx(),
                 "Live filter curve with envelope & LFO modulated cutoff tracker",
@@ -2074,46 +2217,157 @@ pub fn draw_vocoder_visual(
     changed
 }
 
-/// 9. 3-Band LR4 Dynamics bidirectional upward-lift / downward-squash Bayer meters.
+/// 9. Interactive 3-Band LR4 Dynamics visualizer with draggable LOW / MID / HIGH
+/// upward/downward threshold handles and vertical band-gain drag.
+/// Returns `(any_changed, gain_changed)`.
 #[allow(clippy::too_many_arguments)]
 pub fn draw_dynamics_visual(
     ui: &mut egui::Ui,
+    id: egui::Id,
+    p: &mut DynamicsParams,
     telemetry: &UiTelemetry,
     mix: f32,
     accent: [f32; 3],
     palette: &ThemePalette,
     size: egui::Vec2,
     scale: f32,
-) {
+) -> (bool, bool) {
+    let mut changed = false;
+    let mut gain_changed = false;
     let (rect, resp) = ui.allocate_exact_size(size, Sense::hover());
     if resp.hovered() {
         set_hover_hint(
             ui.ctx(),
-            "3-BAND DYNAMICS",
+            "DYNAMICS BANDS",
             tr_ctx(
                 ui.ctx(),
-                "LR4 88.3 Hz / 2.5 kHz bidirectional upward lift (+) and downward reduction (-)",
-                "LR4 88.3 Hz / 2.5 kHz expansión ascendente (+) y compresión descendente (-)",
+                "Drag left/right edges for Up/Down thresholds · Drag center up/down for band dB · Dbl-click resets",
+                "Arrastra bordes izq/der para umbrales Subida/Bajada · Centro arriba/abajo para dB · Doble clic reinicia",
             ),
         );
     }
     let painter = ui.painter_at(rect);
     painter.rect_filled(rect, 3.0 * scale, palette.well_fill);
-    let inner = rect.shrink2(egui::vec2(8.0 * scale, 5.0 * scale));
+    let inner = rect.shrink2(egui::vec2(7.0 * scale, 4.0 * scale));
     let m = mix.clamp(0.0, 1.0);
-    let labels = ["LOW  88Hz", "MID", "HIGH  2.5k"];
+    let labels = ["LOW", "MID", "HIGH"];
+    let def_dn = default_dyn_dn_thresh();
+    let def_up = default_dyn_up_thresh();
+    let def_g = [2.0_f32, 1.5, 2.5];
     let row_h = (inner.height() - 4.0 * scale) / 3.0;
     let cell = (2.0 * scale).round().max(2.0);
+    let label_w = 34.0 * scale;
+    let gain_w = 38.0 * scale;
+    let meter_x0 = inner.min.x + label_w;
+    let meter_w = (inner.max.x - meter_x0 - gain_w - 4.0 * scale).max(48.0 * scale);
     let mut mesh = Mesh::default();
+
+    // Drag target state: 0 = up_thresh, 1 = dn_thresh, 2 = gain
+    let drag_key = id.with("dyn_drag_mode");
 
     for b in 0..3 {
         let ry = inner.min.y + b as f32 * (row_h + 2.0 * scale);
-        let meter_x0 = inner.min.x + 56.0 * scale;
-        let meter_w = (inner.max.x - meter_x0).max(40.0 * scale);
-        let mid_x = meter_x0 + meter_w * 0.5;
+        let track_rect = Rect::from_min_size(
+            egui::pos2(meter_x0, ry + 1.5 * scale),
+            egui::vec2(meter_w, (row_h - 3.0 * scale).max(8.0 * scale)),
+        );
+        let bresp = ui.interact(
+            track_rect.expand2(egui::vec2(3.0 * scale, 1.0 * scale)),
+            id.with(("dyn_band", b)),
+            Sense::click_and_drag(),
+        );
+        let up_u = ((p.band_up_thresh[b].clamp(-60.0, -3.0) + 60.0) / 60.0).clamp(0.0, 1.0);
+        let dn_u = ((p.band_dn_thresh[b].clamp(-48.0, 0.0) + 60.0) / 60.0).clamp(0.0, 1.0);
+        let up_x = track_rect.min.x + up_u * meter_w;
+        let dn_x = track_rect.min.x + dn_u * meter_w;
+
+        if bresp.double_clicked() {
+            p.band_up_thresh[b] = def_up[b];
+            p.band_dn_thresh[b] = def_dn[b];
+            match b {
+                0 => p.low_gain = def_g[0],
+                1 => p.mid_gain = def_g[1],
+                _ => p.high_gain = def_g[2],
+            }
+            changed = true;
+            gain_changed = true;
+        }
+        if bresp.drag_started() {
+            if let Some(pos) = bresp.interact_pointer_pos() {
+                let d_up = (pos.x - up_x).abs();
+                let d_dn = (pos.x - dn_x).abs();
+                let mode = if d_up <= 10.0 * scale && d_up <= d_dn {
+                    0u8
+                } else if d_dn <= 10.0 * scale {
+                    1u8
+                } else {
+                    2u8
+                };
+                ui.data_mut(|d| d.insert_temp(drag_key.with(b), mode));
+            }
+        }
+        if bresp.dragged() {
+            let mode: u8 = ui.data(|d| d.get_temp(drag_key.with(b)).unwrap_or(2));
+            let fine = ui.input(|i| i.modifiers.shift);
+            if mode == 0 || mode == 1 {
+                ui.ctx().set_cursor_icon(CursorIcon::ResizeHorizontal);
+                if let Some(pos) = bresp.interact_pointer_pos() {
+                    let db = (((pos.x - track_rect.min.x) / meter_w).clamp(0.0, 1.0) * 60.0) - 60.0;
+                    if mode == 0 {
+                        p.band_up_thresh[b] = db.clamp(-60.0, (p.band_dn_thresh[b] - 3.0).max(-60.0));
+                    } else {
+                        p.band_dn_thresh[b] = db.clamp((p.band_up_thresh[b] + 3.0).min(0.0), 0.0);
+                    }
+                    changed = true;
+                }
+            } else {
+                ui.ctx().set_cursor_icon(CursorIcon::ResizeVertical);
+                let dy = bresp.drag_delta().y;
+                if dy.abs() > 0.0 {
+                    let sens = if fine { 0.05 } else { 0.16 };
+                    let g = match b {
+                        0 => &mut p.low_gain,
+                        1 => &mut p.mid_gain,
+                        _ => &mut p.high_gain,
+                    };
+                    *g = (*g - dy * sens).clamp(-12.0, 12.0);
+                    changed = true;
+                    gain_changed = true;
+                }
+            }
+        } else if bresp.hovered() {
+            if let Some(pos) = ui.input(|i| i.pointer.hover_pos()) {
+                if (pos.x - up_x).abs() <= 8.0 * scale || (pos.x - dn_x).abs() <= 8.0 * scale {
+                    ui.ctx().set_cursor_icon(CursorIcon::ResizeHorizontal);
+                } else {
+                    ui.ctx().set_cursor_icon(CursorIcon::ResizeVertical);
+                }
+            }
+            set_hover_hint(
+                ui.ctx(),
+                &format!("{} BAND", labels[b]),
+                &format!(
+                    "Up {:+.0}dB · Dn {:+.0}dB · Gain {:+.1}dB",
+                    p.band_up_thresh[b],
+                    p.band_dn_thresh[b],
+                    match b {
+                        0 => p.low_gain,
+                        1 => p.mid_gain,
+                        _ => p.high_gain,
+                    }
+                ),
+            );
+        }
+
+        let in_raw = telemetry.load_dyn_band_in(b);
+        let in_lvl = ui.ctx().animate_value_with_time(
+            id.with(("dyn_in_a", b)),
+            in_raw,
+            anim_time(ui.ctx(), 0.06),
+        );
         let gr_raw = telemetry.load_dyn_band_gr(b);
         let gr = ui.ctx().animate_value_with_time(
-            egui::Id::new(("dyn_gr_anim", b)),
+            id.with(("dyn_gr_a", b)),
             gr_raw,
             anim_time(ui.ctx(), 0.08),
         );
@@ -2122,51 +2376,114 @@ pub fn draw_dynamics_visual(
             egui::pos2(inner.min.x, ry + row_h * 0.5),
             egui::Align2::LEFT_CENTER,
             labels[b],
-            font_micro(scale * 0.80),
+            font_micro(scale * 0.78),
             palette.text_secondary,
         );
-        painter.rect_filled(
-            Rect::from_min_size(
-                egui::pos2(meter_x0, ry + 2.0 * scale),
-                egui::vec2(meter_w, (row_h - 4.0 * scale).max(6.0 * scale)),
-            ),
-            1.5 * scale,
-            palette.card_bg,
-        );
-        painter.line_segment(
-            [egui::pos2(mid_x, ry + 1.0 * scale), egui::pos2(mid_x, ry + row_h - 1.0 * scale)],
-            Stroke::new(scale.max(0.8), palette.border_strong),
-        );
+        painter.rect_filled(track_rect, 1.5 * scale, palette.card_bg);
 
-        let bar_w = (gr.abs() * meter_w * 0.48 * (0.35 + m * 0.65)).max(0.0);
-        if bar_w > 1.0 {
-            let x0 = if gr >= 0.0 { mid_x } else { mid_x - bar_w };
-            let col = if gr >= 0.0 {
-                Color32::from_rgba_unmultiplied(108, 224, 168, (150.0 + m * 105.0) as u8)
-            } else {
-                accent_color(accent, (150.0 + m * 105.0) as u8)
-            };
-            let cols_b = (bar_w / cell).floor() as usize;
-            let rows_b = (((row_h - 6.0 * scale).max(4.0)) / cell).floor() as usize;
-            for rr in 0..rows_b {
-                for cc in 0..cols_b {
-                    if 0.78 > BAYER_4X4[((rr & 3) << 2) + (cc & 3)] {
+        // Live Bayer-dithered signal level fill across -60..0 dBFS
+        let in_w = (in_lvl * meter_w).clamp(0.0, meter_w);
+        if in_w > 1.0 {
+            let cols_i = (in_w / cell).floor() as usize;
+            let rows_i = ((track_rect.height() - 2.0 * scale).max(4.0) / cell).floor() as usize;
+            let sig_col = Color32::from_rgba_unmultiplied(
+                palette.text_muted.r(),
+                palette.text_muted.g(),
+                palette.text_muted.b(),
+                (70.0 + m * 50.0) as u8,
+            );
+            for rr in 0..rows_i {
+                for cc in 0..cols_i {
+                    if 0.62 > BAYER_4X4[((rr & 3) << 2) + (cc & 3)] {
                         push_solid_quad(
                             &mut mesh,
                             Rect::from_min_size(
-                                egui::pos2(x0 + cc as f32 * cell, ry + 3.0 * scale + rr as f32 * cell),
+                                egui::pos2(track_rect.min.x + cc as f32 * cell, track_rect.min.y + scale + rr as f32 * cell),
                                 egui::vec2(cell, cell),
                             ),
-                            col,
+                            sig_col,
                         );
                     }
                 }
             }
         }
+
+        // Active threshold bracket fill + GR/Lift bar
+        let win_rect = Rect::from_min_max(
+            egui::pos2(up_x, track_rect.min.y + scale),
+            egui::pos2(dn_x.max(up_x + 2.0), track_rect.max.y - scale),
+        );
+        let win_col = if gr >= 0.02 {
+            Color32::from_rgba_unmultiplied(108, 224, 168, (35.0 + gr.abs() * 140.0 * (0.35 + m * 0.65)) as u8)
+        } else if gr <= -0.02 {
+            accent_color(accent, (35.0 + gr.abs() * 155.0 * (0.35 + m * 0.65)) as u8)
+        } else {
+            accent_color(accent, (26.0 + m * 36.0) as u8)
+        };
+        painter.rect_filled(win_rect, 1.0 * scale, win_col);
+
+        // Live GR/Lift edge strip attached to the active threshold side
+        if gr.abs() > 0.02 {
+            let gw = (gr.abs() * meter_w * 0.28 * (0.4 + m * 0.6)).max(1.5 * scale);
+            let gx0 = if gr >= 0.0 {
+                up_x
+            } else {
+                (dn_x - gw).max(track_rect.min.x)
+            };
+            let gcol = if gr >= 0.0 {
+                Color32::from_rgba_unmultiplied(108, 224, 168, 225)
+            } else {
+                accent_color(accent, 235)
+            };
+            painter.rect_filled(
+                Rect::from_min_size(
+                    egui::pos2(gx0, track_rect.min.y + 1.5 * scale),
+                    egui::vec2(gw.min(track_rect.max.x - gx0), (track_rect.height() - 3.0 * scale).max(4.0)),
+                ),
+                0.5 * scale,
+                gcol,
+            );
+        }
+
+        // Draggable Up & Down vertical threshold handles
+        painter.rect_filled(
+            Rect::from_center_size(
+                egui::pos2(up_x, track_rect.center().y),
+                egui::vec2(3.0 * scale, track_rect.height()),
+            ),
+            scale,
+            Color32::from_rgba_unmultiplied(108, 224, 168, 240),
+        );
+        painter.rect_filled(
+            Rect::from_center_size(
+                egui::pos2(dn_x, track_rect.center().y),
+                egui::vec2(3.0 * scale, track_rect.height()),
+            ),
+            scale,
+            accent_color(accent, 248),
+        );
+
+        let bg_db = match b {
+            0 => p.low_gain,
+            1 => p.mid_gain,
+            _ => p.high_gain,
+        };
+        painter.text(
+            egui::pos2(inner.max.x, ry + row_h * 0.5),
+            egui::Align2::RIGHT_CENTER,
+            format!("{:+.1}", bg_db),
+            font_micro(scale * 0.74),
+            if bg_db.abs() > 0.05 {
+                accent_color(accent, 245)
+            } else {
+                palette.text_muted
+            },
+        );
     }
     if !mesh.indices.is_empty() {
         painter.add(egui::Shape::mesh(mesh));
     }
+    (changed, gain_changed)
 }
 
 /// 10. Unified Voice / Freq visual: formant curve + Hilbert ring + clickable LINK pill + MIDI badge.
@@ -2188,7 +2505,7 @@ pub fn draw_pitch_freq_visual(
     if resp.hovered() {
         set_hover_hint(
             ui.ctx(),
-            "VOICE / FREQ",
+            "SHIFTER",
             tr_ctx(
                 ui.ctx(),
                 "Formant shift curve & Hilbert SSB / Ring Mod phase orbit",
