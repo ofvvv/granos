@@ -12,6 +12,8 @@
 
 **[Downloads (Windows & macOS)](https://github.com/ofvvv/granos/releases/tag/v0.2.0)** · **[User Manual](MANUAL.md)** · **[Screenshots](#screenshots)**
 
+**English** · [Español](README.es.md)
+
 </div>
 
 ---
@@ -119,6 +121,14 @@ bash packaging/macos/build_installer.sh
 ```
 
 Built plugins appear in `target/bundled/granos.vst3` and `target/bundled/granos.clap`.
+
+---
+
+## Disclaimer
+
+The source code for **granos by ofv** was not written manually by the author — it was generated and developed with **AI assistance**. Creative direction, design choices, feature ideas, curation, and real-world testing were led by **ofv**.
+
+Because this project is shared openly "as is", please back up your sessions before trying new builds and report any bugs or suggestions via GitHub Issues.
 
 ---
 

@@ -1,5 +1,7 @@
 # granos by ofv — User Manual
 
+**English** · [Español](MANUAL.es.md)
+
 Welcome to **granos by ofv** (`v0.2.0`), a real-time granular processor, spectral time-stretcher, and modular effects rack. This guide covers everything you need to start shaping sounds quickly and dive deep into modulation, resampling, and sound design.
 
 ---
