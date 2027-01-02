@@ -2,7 +2,7 @@
 
 [English](MANUAL.md) · **Español**
 
-Bienvenido a **granos by ofv** (`v0.2.0`), un procesador granular en tiempo real, estiramiento espectral y rack modular de efectos. Esta guía explica cómo empezar rápido y aprovechar la modulación, el resampling y el diseño sonoro al máximo.
+Bienvenido a **granos by ofv** (`v0.3.0`), un procesador granular en tiempo real, estiramiento espectral y rack modular de efectos. Esta guía explica cómo empezar rápido y aprovechar la modulación, el resampling y el diseño sonoro al máximo.
 
 ---
 
@@ -111,11 +111,11 @@ Pulsa **`+ AÑADIR FX`** para apilar tantos efectos como necesites en serie.
 ### Cómo usar las tarjetas
 - **Reordenar** — Arrastra el **agarre de 4 puntos** junto al nombre del efecto hacia cualquier otra posición.
 - **Desplazar** — Usa la rueda del mouse sobre la cadena para moverte horizontalmente cuando hay muchas tarjetas.
-- **Mezcla (`Mix`)** — Cada efecto inicia en `50%` (`0%` = completamente seco y gris; `100%` = totalmente mojado).
+- **Mezcla (`Mix`)** — Cada efecto inicia al `100%` wet al añadirlo (`0%` = completamente seco y gris; `100%` = totalmente mojado).
 - **Presets por efecto** — Cada tarjeta incluye su lista de presets y botón **`GUARDAR`**.
 - **Duplicar / Eliminar** — Pulsa el icono de copiar para duplicar un efecto con todos sus ajustes, o `x` para quitarlo.
 - **EQ de 5 bandas integrado** — Cada tarjeta termina con un EQ plano (pasa-altos, 3 picos, pasa-bajos). Arrastra los puntos y usa la **rueda del mouse** sobre un punto para cambiar su **Q (ancho)**.
-- **Bypass** — Pulsa el interruptor **`FX`** sobre la cadena para comparar la señal con y sin efectos.
+- **Bypass** — Pulsa el interruptor **`FX`** sobre la cadena para comparar la señal con y sin efectos. Al desactivarlo, las tarjetas pasan a escala de grises con una sutil distorsión tipo onda de calor dejando libre el botón **`FX`**.
 - **Automatización** — Hasta 8 ranuras exponen sus controles directamente al DAW para automatizarlos.
 
 ### Los 12 efectos
@@ -123,17 +123,17 @@ Pulsa **`+ AÑADIR FX`** para apilar tantos efectos como necesites en serie.
 | Efecto | Qué hace |
 | :--- | :--- |
 | **Databend** | Pinta directamente sobre una rejilla de frecuencias 2D para cortar, alterar o crear fallos por banda. Incluye filtro de telecomunicaciones, pérdida de paquetes, decimación, bitcrush, bitrot y corrupción de tono. |
-| **Furnace** | 12 modos de saturación y distorsión (tubo, cinta, fuzz, fold, phase warp, diodo, hard clip) aplicables a `Full`, `Graves`, `Medios` o `Agudos`. |
-| **Shaper** | 11 modos rítmicos y de modulación sincronizados al tempo: half-time, reversa, tape stop, bombeo de volumen, panorama, ancho estéreo y filtros con curva editable de 16 puntos. |
+| **Furnace** | 14 modos de saturación y distorsión (tubo, cinta, fuzz, fold, phase warp, diodo, hard clip, más **Erosion Sine y Erosion Noise** con frecuencia arrastrable directamente sobre el gráfico) aplicables a `Full`, `Graves`, `Medios` o `Agudos`. |
+| **Glitcher** | 11 modos rítmicos y de glitch sincronizados al tempo: half-time (por defecto), reversa, tape stop, stretch, pitch down, bombeo de volumen, panorama, ancho estéreo y filtros. Arrastra sobre 2 o más casillas para unirlas en un bloque continuo o edita la curva de 16 puntos. |
 | **Reverb** | Reverb estéreo amplia con tamaño, cola, amortiguación, shimmer, modulación, pre-delay y corte grave. |
 | **Delay** | Delay estéreo/ping-pong sincronizado al tempo o en **Hz**, con wow, amortiguación y ducking. |
 | **Grain Delay** | Convierte los ecos en micro-granos con cambio de tono, dispersión y reversa en modo sync o **Hz**. |
-| **Mod / Space** | Chorus, ensemble, flanger, phaser y ensanchador estéreo Haas. |
+| **Spacer** | Chorus, ensemble, flanger, phaser y ensanchador estéreo Haas. |
 | **Vocoder** | Divide el sonido en 8–40 bandas resonantes en modos **Spectral**, **Whisper** o **Self-Robot**. Activa **`MIDI`** / sidechain y elige **`MOD`** (modulador) y **`CAR`** (portadora) entre la entrada principal o hasta 4 buses estéreo auxiliares. |
 | **Resonator** | Une un dispersor de fase multietapa con un resonador de acordes de 4 voces y banco modal inarmónico. |
-| **Morph Filter** | Transforma entre pasa-bajos/pasa-banda/pasa-altos, formantes vocales, pico dual y comb-notch con seguidor de envolvente y LFO sincronizado. |
-| **Dynamics** | Compresor de 3 bandas ascendente/descendente con modos glue, pegada de transitorios y compresión intensa. |
-| **Pitch / Freq** | Transposición con formantes, afinación cromática, modo robot, frequency shifter estéreo y ring modulator. |
+| **Morph** | Transforma entre pasa-bajos/pasa-banda/pasa-altos, formantes vocales, pico dual y comb-notch con seguidor de envolvente y LFO sincronizado. |
+| **Dynamics** | Compresor de 3 bandas ascendente/descendente con modo **Opto** óptico cálido, glue, pegada de transitorios y controles interactivos de umbral Low/Mid/High en el gráfico. |
+| **Shifter** | Transposición con formantes, afinación cromática, modo robot, frequency shifter estéreo y ring modulator. |
 
 ---
 
@@ -150,7 +150,7 @@ En el panel inferior izquierdo tienes 4 knobs macro (`M1–M4`) capaces de modul
 
 ## 7. Presets, favoritos y Undo/Redo
 
-Pulsa el nombre del preset en la cabecera para abrir el **Navegador de presets**:
+Pulsa el nombre del preset en la cabecera para transformar la interfaz en el **Navegador de presets** integrado a pantalla completa (pulsa **`<- VOLVER`** para regresar):
 
 - **Busca** al instante por nombre o descripción.
 - **Filtra** por **Motor** (`Cloud`, `Quantic`, `Stretch`), **Propósito** (Pads, Glitch, Textura, Lo-Fi, Espacio, Tono, Freeze) o **Instrumento** (Leads, Acordes, Batería, Hi-Hats, Snares, Bajos, Voces, etc.).

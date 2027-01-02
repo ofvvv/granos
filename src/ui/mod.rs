@@ -2345,7 +2345,7 @@ mod tests {
         unsafe fn raw_end_set_parameter(&self, _param: ParamPtr) {}
         fn get_state(&self) -> PluginState {
             PluginState {
-                version: "0.2.0".to_string(),
+                version: "0.3.0".to_string(),
                 params: BTreeMap::new(),
                 fields: BTreeMap::new(),
             }

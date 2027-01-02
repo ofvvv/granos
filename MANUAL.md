@@ -2,7 +2,7 @@
 
 **English** · [Español](MANUAL.es.md)
 
-Welcome to **granos by ofv** (`v0.2.0`), a real-time granular processor, spectral time-stretcher, and modular effects rack. This guide covers everything you need to start shaping sounds quickly and dive deep into modulation, resampling, and sound design.
+Welcome to **granos by ofv** (`v0.3.0`), a real-time granular processor, spectral time-stretcher, and modular effects rack. This guide covers everything you need to start shaping sounds quickly and dive deep into modulation, resampling, and sound design.
 
 ---
 
@@ -111,11 +111,11 @@ Click **`+ ADD FX`** to stack as many effects as you want in series.
 ### Working with FX Cards
 - **Reorder** — Drag the **4-dot grip** next to an effect's name and drop it anywhere in the chain.
 - **Scroll** — Use the mouse wheel over the FX area to pan horizontally when you have many cards.
-- **Mix** — Every card starts at `50%` mix (`0%` = completely dry and desaturated gray, `100%` = fully wet).
+- **Mix** — Every card defaults to `100%` wet when added (`0%` = completely dry and desaturated gray, `100%` = fully wet).
 - **Per-FX Presets** — Each card has its own preset dropdown and **`SAVE`** button for storing your favorite single-effect settings.
 - **Duplicate / Delete** — Click the copy icon in the card header to duplicate an effect with all its settings, or `x` to remove it.
 - **Built-in 5-Band EQ** — Every card ends with a flat 5-band EQ (High-Pass, 3 Peaking bands, Low-Pass). Drag nodes to shape tone and scroll the **mouse wheel** over a node to adjust its **Q (width)**.
-- **Bypass** — Click the **`FX`** toggle above the chain to compare processed vs unprocessed rack output.
+- **Bypass** — Click the **`FX`** toggle above the chain to compare processed vs unprocessed rack output. While bypassed, FX cards turn grayscale with a subtle rising heat-haze distortion while keeping the **`FX`** button completely unobstructed.
 - **DAW Automation** — Up to 8 FX slots automatically expose their controls to your host for automation lanes.
 
 ### The 12 Effects
@@ -123,17 +123,17 @@ Click **`+ ADD FX`** to stack as many effects as you want in series.
 | Effect | What It Does |
 | :--- | :--- |
 | **Databend** | Paint directly across a 2D frequency grid to drop out, glitch, or reshape bands. Includes telecom bandwidth filtering, packet loss, decimation, bitcrush, bitrot, and pitch corruption. |
-| **Furnace** | 12 saturation and distortion flavors (tube, tape, fuzz, fold, phase warp, diode, hard clip) that can target `Full`, `Lows`, `Mids`, or `Highs`. |
-| **Shaper** | 11 tempo-synced rhythmic and modulation modes including half-time, reverse, tape stop, volume pumping, pan, stereo width, and filters with an editable 16-point curve. |
+| **Furnace** | 14 saturation and distortion flavors (tube, tape, fuzz, fold, phase warp, diode, hard clip, plus **Erosion Sine & Erosion Noise** with draggable frequency directly on the visualizer) that can target `Full`, `Lows`, `Mids`, or `Highs`. |
+| **Glitcher** | 11 tempo-synced rhythmic and glitch modes including half-time (default), reverse, tape stop, stretch, pitch down, volume pumping, pan, stereo width, and filters. Drag across 2+ sequencer tiles to merge them into one continuous block, or shape the editable 16-point curve. |
 | **Reverb** | Spacious stereo tank with size, decay, damping, shimmer pitch shift, modulation, pre-delay, and low-cut. |
 | **Delay** | Clean or warm stereo/ping-pong delay with tempo sync or free **Hz** rate control, wow wobble, damping, and input ducking. |
 | **Grain Delay** | Breaks delay echoes into pitched, scattered, and reversible micro-grains with sync or **Hz** rate control. |
-| **Mod / Space** | Chorus, ensemble, flanger, phaser, and Haas stereo widener. |
+| **Spacer** | Chorus, ensemble, flanger, phaser, and Haas stereo widener. |
 | **Vocoder** | Separates sound into 8–40 resonant bands in **Spectral**, **Whisper**, or **Self-Robot** modes. Toggle **`MIDI`** / sidechain and pick **`MOD`** (modulator) and **`CAR`** (carrier) across your DAW's main input or up to 4 aux stereo buses. |
 | **Resonator** | Combines a 32-stage all-pass phase disperser with a tuned 4-voice chord resonator and inharmonic modal bank. |
-| **Morph Filter** | Smoothly morphs between low-pass/band-pass/high-pass, vocal formant vowels, dual-peak, and comb-notch shapes driven by an envelope follower and synced LFO. |
-| **Dynamics** | 3-band upward/downward compressor with glue, transient punch, and hyper-compression modes. |
-| **Pitch / Freq** | Formant-preserving pitch transpose, chromatic hard tune, robot tuning, stereo Hilbert frequency shift, and ring modulation. |
+| **Morph** | Smoothly morphs between low-pass/band-pass/high-pass, vocal formant vowels, dual-peak, and comb-notch shapes driven by an envelope follower and synced LFO. |
+| **Dynamics** | 3-band upward/downward compressor with **Opto** warm optical leveling, glue, transient punch, and interactive Low/Mid/High threshold sliders directly inside the display. |
+| **Shifter** | Formant-preserving pitch transpose, chromatic hard tune, robot tuning, stereo Hilbert frequency shift, and ring modulation. |
 
 ---
 
@@ -150,7 +150,7 @@ The bottom-left **MACROS** panel gives you 4 global macro knobs (`M1–M4`) that
 
 ## 7. Presets, Favorites & Undo/Redo
 
-Click the preset name in the header to open the **Preset Browser**:
+Click the preset name in the header to transform the workspace into the integrated full-canvas **Preset Browser** (click **`<- SYNTH`** to return):
 
 - **Search** instantly by preset name or description.
 - **Filter** by **Engine** (`Cloud`, `Quantic`, `Stretch`), **Purpose** (Pads, Glitch, Texture, Lo-Fi, Space, Pitch, Freeze), or **Instrument** (Leads, Chords, Drums, Hats, Snares, Bass, Vocals, etc.).
