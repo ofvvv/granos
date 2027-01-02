@@ -7,9 +7,9 @@ use crate::dsp::fx_extra::{
     PitchFreqParams, ResonatorParams, VocoderParams,
 };
 use crate::dsp::post::{
-    eval_furnace_curve, shaper_slot_preset, DelayParams, GrainDelayParams, ModSpaceParams,
-    ReverbParams, ShaperParams, STEP_CRUSH, STEP_HALF, STEP_MUTE, STEP_PASS, STEP_RETRIG,
-    STEP_REV, STEP_SCRATCH, STEP_TAPE,
+    eval_furnace_curve, shaper_block_bounds, shaper_slot_preset, DelayParams, GrainDelayParams,
+    ModSpaceParams, ReverbParams, ShaperParams, STEP_CRUSH, STEP_HALF, STEP_MUTE, STEP_PASS,
+    STEP_PITCH_DN, STEP_RETRIG, STEP_REV, STEP_SCRATCH, STEP_STRETCH, STEP_TAPE,
 };
 use crate::params::{
     FurnaceMode, ModMode, MorphFilterType, PitchFreqMode, ResonatorChord, ResonatorMode, SyncDiv,
@@ -94,34 +94,91 @@ fn fmt_freq(f: f32) -> String {
     }
 }
 
-/// 1. Furnace transfer curve & animated Erosion Sine/Noise carrier visualizer.
+/// 1. Furnace transfer curve & interactive Erosion Sine/Noise carrier visualizer.
+/// In Erosion modes, drag horizontally for Frequency (`200 Hz–18 kHz`), vertically for Drive,
+/// and double-click to reset Frequency (`2.8 kHz`).
 #[allow(clippy::too_many_arguments)]
 pub fn draw_furnace_visual(
     ui: &mut egui::Ui,
     id: egui::Id,
     mode: FurnaceMode,
-    drive: f32,
+    drive: &mut f32,
     bias: f32,
-    erosion_freq: f32,
+    erosion_freq: &mut f32,
     in_level: f32,
     mix: f32,
     accent: [f32; 3],
     palette: &ThemePalette,
     size: egui::Vec2,
     scale: f32,
-) {
+) -> bool {
+    let mut changed = false;
     let is_ero = matches!(mode, FurnaceMode::ErosionSine | FurnaceMode::ErosionNoise);
     let is_ero_noise = mode == FurnaceMode::ErosionNoise;
-    let (rect, resp) = ui.allocate_exact_size(size, Sense::hover());
-    if resp.hovered() {
+    let (rect, resp) = ui.allocate_exact_size(
+        size,
         if is_ero {
+            Sense::click_and_drag()
+        } else {
+            Sense::hover()
+        },
+    );
+    let inner = rect.shrink2(egui::vec2(6.0 * scale, 5.0 * scale));
+    let iw = inner.width().max(1.0);
+    let ih = inner.height() * 0.46;
+
+    if is_ero {
+        let lo = 200.0_f32.ln();
+        let hi = 18000.0_f32.ln();
+        if resp.double_clicked() {
+            *erosion_freq = 2800.0;
+            changed = true;
+        }
+        if resp.clicked() || resp.dragged() {
+            if let Some(pos) = resp.interact_pointer_pos() {
+                let u = ((pos.x - inner.min.x) / iw).clamp(0.0, 1.0);
+                let next_f = (lo + u * (hi - lo)).exp().clamp(200.0, 18000.0);
+                if (*erosion_freq - next_f).abs() > 0.5 {
+                    *erosion_freq = next_f;
+                    changed = true;
+                }
+            }
+            if resp.dragged() {
+                let dy = resp.drag_delta().y;
+                if dy.abs() > 0.0 {
+                    let fine = ui.input(|i| i.modifiers.shift);
+                    let sens = if fine { 0.002 } else { 0.006 };
+                    *drive = (*drive - dy * sens).clamp(0.0, 1.0);
+                    changed = true;
+                }
+            }
+        }
+        if resp.dragged() {
+            ui.ctx().set_cursor_icon(CursorIcon::Grabbing);
+        } else if resp.hovered() {
+            ui.ctx().set_cursor_icon(CursorIcon::ResizeHorizontal);
+        }
+    }
+
+    if resp.hovered() || resp.dragged() {
+        if is_ero {
+            let fl = if *erosion_freq >= 1000.0 {
+                format!("{:.2} kHz", *erosion_freq / 1000.0)
+            } else {
+                format!("{:.0} Hz", *erosion_freq)
+            };
             set_hover_hint(
                 ui.ctx(),
                 if is_ero_noise { "EROSION NOISE" } else { "EROSION SINE" },
-                tr_ctx(
-                    ui.ctx(),
-                    "Phase-modulation carrier centered at Freq (animated by Drive & Mix)",
-                    "Portador de modulación de fase centrado en Freq (animado por Drive y Mix)",
+                &format!(
+                    "{} · {} ({:.0}%)",
+                    fl,
+                    tr_ctx(
+                        ui.ctx(),
+                        "Drag ←→ Freq · ↑↓ Drive · Dbl-click reset",
+                        "Arrastra ←→ Freq · ↑↓ Drive · Doble clic reinicia"
+                    ),
+                    *drive * 100.0
                 ),
             );
         } else {
@@ -151,9 +208,8 @@ pub fn draw_furnace_visual(
     );
     let m = mix.clamp(0.0, 1.0);
     let c = rect.center();
-    let inner = rect.shrink2(egui::vec2(6.0 * scale, 5.0 * scale));
-    let iw = inner.width();
-    let ih = inner.height() * 0.46;
+    let drive_v = *drive;
+    let ero_freq_v = *erosion_freq;
 
     // Crossfaded waveshaper view
     if ero_t < 0.99 {
@@ -175,7 +231,7 @@ pub fn draw_furnace_visual(
         for col in 0..cols {
             let u = col as f32 / (cols - 1) as f32;
             let x = -1.0 + 2.0 * u;
-            let wet_y = eval_furnace_curve(x, mode, drive, bias).clamp(-1.05, 1.05);
+            let wet_y = eval_furnace_curve(x, mode, drive_v, bias).clamp(-1.05, 1.05);
             let yv = x * (1.0 - m) + wet_y * m;
             let px = inner.min.x + col as f32 * cell;
             let py = c.y - yv * ih;
@@ -198,7 +254,7 @@ pub fn draw_furnace_visual(
         let mut pts = Vec::with_capacity(segs + 1);
         for i in 0..=segs {
             let x = -1.0 + 2.0 * (i as f32 / segs as f32);
-            let wet_y = eval_furnace_curve(x, mode, drive, bias).clamp(-1.05, 1.05);
+            let wet_y = eval_furnace_curve(x, mode, drive_v, bias).clamp(-1.05, 1.05);
             let y = x * (1.0 - m) + wet_y * m;
             pts.push(egui::pos2(inner.min.x + (x * 0.5 + 0.5) * iw, c.y - y * ih));
         }
@@ -208,7 +264,7 @@ pub fn draw_furnace_visual(
         ));
 
         let sx = in_level.clamp(0.0, 1.0);
-        let sy = sx * (1.0 - m) + eval_furnace_curve(sx, mode, drive, bias).clamp(-1.05, 1.05) * m;
+        let sy = sx * (1.0 - m) + eval_furnace_curve(sx, mode, drive_v, bias).clamp(-1.05, 1.05) * m;
         let dot = egui::pos2(inner.min.x + (sx * 0.5 + 0.5) * iw, c.y - sy * ih);
         paint_square_radial_dither(
             &painter,
@@ -229,7 +285,7 @@ pub fn draw_furnace_visual(
         );
     }
 
-    // Animated Erosion Sine / Noise frequency-band & carrier overlay
+    // Animated Erosion Sine / Noise frequency-band & draggable carrier handle
     if ero_t > 0.02 {
         let time = if is_reduce_motion(ui.ctx()) {
             0.0
@@ -238,20 +294,19 @@ pub fn draw_furnace_visual(
         };
         let lo = 200.0_f32.ln();
         let hi = 18000.0_f32.ln();
-        let fu = ((erosion_freq.clamp(200.0, 18000.0).ln() - lo) / (hi - lo)).clamp(0.0, 1.0);
+        let fu = ((ero_freq_v.clamp(200.0, 18000.0).ln() - lo) / (hi - lo)).clamp(0.0, 1.0);
         let fx = inner.min.x + fu * iw;
         let q_norm = (bias * 0.5 + 0.5).clamp(0.0, 1.0);
         let bw_u = (0.045 + (1.0 - q_norm) * 0.14) * (0.65 + noise_t * 0.7);
-        let amp_e = (0.28 + drive.clamp(0.0, 1.0) * 0.65 + in_level * 0.18).clamp(0.2, 1.0);
+        let amp_e = (0.28 + drive_v.clamp(0.0, 1.0) * 0.65 + in_level * 0.18).clamp(0.2, 1.0);
 
-        // Log-frequency axis ticks
         painter.line_segment(
             [egui::pos2(inner.min.x, c.y), egui::pos2(inner.max.x, c.y)],
             Stroke::new(scale.max(0.8), palette.border),
         );
         painter.line_segment(
             [egui::pos2(fx, inner.min.y), egui::pos2(fx, inner.max.y)],
-            Stroke::new(1.2 * scale, accent_color(accent, (185.0 * ero_t) as u8)),
+            Stroke::new(1.3 * scale, accent_color(accent, (195.0 * ero_t) as u8)),
         );
 
         // Animated Bayer resonant noise cloud (scales smoothly by `noise_t`)
@@ -312,13 +367,38 @@ pub fn draw_furnace_visual(
             ),
         ));
 
-        let lbl = if erosion_freq >= 1000.0 {
-            format!("{:.1}kHz", erosion_freq / 1000.0)
+        // Interactive draggable frequency node on the centerline
+        let h_node = ui.ctx().animate_bool_with_time(
+            id.with("furn_ero_h"),
+            resp.hovered() || resp.dragged(),
+            anim_time(ui.ctx(), 0.12),
+        );
+        let handle_pos = egui::pos2(fx, c.y - (drive_v - 0.5) * ih * 1.4);
+        paint_square_radial_dither(
+            &painter,
+            handle_pos,
+            (6.0 + h_node * 6.0) * scale,
+            accent_color(accent, ((85.0 + h_node * 115.0) * ero_t) as u8),
+            scale,
+        );
+        painter.circle_filled(
+            handle_pos,
+            (3.0 + h_node * 1.2) * scale,
+            Color32::from_rgba_unmultiplied(
+                palette.text_primary.r(),
+                palette.text_primary.g(),
+                palette.text_primary.b(),
+                (245.0 * ero_t) as u8,
+            ),
+        );
+
+        let lbl = if ero_freq_v >= 1000.0 {
+            format!("{:.1}kHz", ero_freq_v / 1000.0)
         } else {
-            format!("{:.0}Hz", erosion_freq)
+            format!("{:.0}Hz", ero_freq_v)
         };
         painter.text(
-            egui::pos2((fx + 4.0 * scale).min(inner.max.x - 36.0 * scale), inner.min.y + 1.0 * scale),
+            egui::pos2((fx + 5.0 * scale).min(inner.max.x - 38.0 * scale), inner.min.y + 1.0 * scale),
             egui::Align2::LEFT_TOP,
             lbl,
             font_micro(scale * 0.76),
@@ -333,6 +413,7 @@ pub fn draw_furnace_visual(
             ui.ctx().request_repaint();
         }
     }
+    changed
 }
 
 /// 2. Delay visual window: bright original grain on the left + trailing echoes scaled by `mix`.
@@ -801,7 +882,7 @@ pub fn draw_shaper_unified_editor(
     let safe_phase = if phase.is_finite() { phase.clamp(0.0, 0.9999) } else { 0.0 };
     let cur_step = ((safe_phase * 16.0) as usize).min(15);
 
-    let step_meta: [(u8, &str, [f32; 3]); 8] = [
+    let step_meta: [(u8, &str, [f32; 3]); 10] = [
         (STEP_PASS, "OFF", [110.0, 120.0, 138.0]),
         (STEP_HALF, "1/2", [82.0, 168.0, 248.0]),
         (STEP_TAPE, "STP", [244.0, 134.0, 74.0]),
@@ -809,12 +890,14 @@ pub fn draw_shaper_unified_editor(
         (STEP_RETRIG, "RTG", [82.0, 212.0, 182.0]),
         (STEP_SCRATCH, "SCR", [240.0, 198.0, 76.0]),
         (STEP_CRUSH, "CRS", [238.0, 86.0, 126.0]),
+        (STEP_STRETCH, "STR", [96.0, 198.0, 240.0]),
+        (STEP_PITCH_DN, "PIT", [228.0, 122.0, 212.0]),
         (STEP_MUTE, "MUT", [148.0, 156.0, 174.0]),
     ];
 
     let slot_names: [&str; 8] = ["HALF", "STOP", "REV", "STUT", "SCRT", "GATE", "DUCK", "GLCH"];
 
-    ui.allocate_ui(egui::vec2(width, 110.0 * scale), |ui| {
+    ui.allocate_ui(egui::vec2(width, 116.0 * scale), |ui| {
         ui.set_width(width);
         ui.vertical(|ui| {
             ui.spacing_mut().item_spacing.y = 0.0;
@@ -856,10 +939,11 @@ pub fn draw_shaper_unified_editor(
                         set_hover_hint(ui.ctx(), sname, tr_ctx(ui.ctx(), "Instant time/step performance slot preset", "Slot instantáneo de patrón tiempo/pasos"));
                     }
                     if resp.clicked() {
-                        let (tc, vc, st, td, vd, rr) = shaper_slot_preset(si as u8);
+                        let (tc, vc, st, sl, td, vd, rr) = shaper_slot_preset(si as u8);
                         p.time_curve = tc;
                         p.curve = vc;
                         p.steps = st;
+                        p.step_links = sl;
                         p.time_depth = td;
                         p.vol_depth = vd;
                         p.retrig_rate = rr;
@@ -1000,93 +1084,236 @@ pub fn draw_shaper_unified_editor(
             painter.circle_filled(dot, 2.8 * scale, palette.text_primary);
             ui.add_space(4.0 * scale);
 
-            // Row 3: 16-Step Multi-FX Brush Strip (15*s)
+            // Row 3: 10 Glitch Brushes + RND + CLR (16*s)
             ui.horizontal(|ui| {
-                ui.set_height(15.0 * scale);
-                ui.spacing_mut().item_spacing.x = 2.0 * scale;
-                let bw = ((width - 9.0 * 2.0 * scale) / 10.0).max(24.0 * scale);
+                ui.set_height(16.0 * scale);
+                ui.spacing_mut().item_spacing.x = 1.8 * scale;
+                let bw = ((width - 11.0 * 1.8 * scale) / 12.0).max(21.0 * scale);
                 for &(code, lbl, bcol) in &step_meta {
                     let act = brush == code;
-                    let (r, resp) = ui.allocate_exact_size(egui::vec2(bw, 14.0 * scale), Sense::click());
+                    let (r, resp) = ui.allocate_exact_size(egui::vec2(bw, 15.0 * scale), Sense::click());
+                    if resp.hovered() {
+                        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                        let tip = match code {
+                            STEP_PASS => tr_ctx(ui.ctx(), "Erase step back to dry", "Borra el paso a señal seca"),
+                            STEP_HALF => tr_ctx(ui.ctx(), "Half-speed playback (drag to span multiple steps)", "Reproducción a mitad de velocidad (arrastra para unir pasos)"),
+                            STEP_TAPE => tr_ctx(ui.ctx(), "Smooth vinyl brake across full merged span", "Freno de vinilo continuo sobre el bloque unido"),
+                            STEP_REV => tr_ctx(ui.ctx(), "Reverse audio across full merged span", "Reversa continua sobre el bloque unido"),
+                            STEP_RETRIG => tr_ctx(ui.ctx(), "Stutter slice repeats across merged span", "Repeticiones stutter sobre el bloque unido"),
+                            STEP_SCRATCH => tr_ctx(ui.ctx(), "Turntable scratch swing across merged span", "Scratch rítmico sobre el bloque unido"),
+                            STEP_CRUSH => tr_ctx(ui.ctx(), "Bitcrush & sample-rate hold across span", "Bitcrush y reducción de muestreo sobre el bloque"),
+                            STEP_STRETCH => tr_ctx(ui.ctx(), "Granular time-stretch freeze across span", "Estiramiento granular sobre el bloque unido"),
+                            STEP_PITCH_DN => tr_ctx(ui.ctx(), "Pitch dive / octave drop across span", "Caída de tono / octava sobre el bloque unido"),
+                            _ => tr_ctx(ui.ctx(), "Clean rhythmic mute gate across span", "Puerta de silencio rítmica sobre el bloque unido"),
+                        };
+                        set_hover_hint(ui.ctx(), lbl, tip);
+                    }
                     if resp.clicked() {
                         brush = code;
                     }
                     let t = ui.ctx().animate_bool_with_time(id.with(("br", code)), act, anim_time(ui.ctx(), 0.12));
                     let fill = lerp_color(palette.well_fill, accent_color(bcol, 238), t);
                     ui.painter().rect_filled(r, 2.0 * scale, fill);
-                    ui.painter().text(r.center(), egui::Align2::CENTER_CENTER, lbl, font_micro(scale * 0.72), lerp_color(accent_color(bcol, 220), Color32::WHITE, t));
+                    ui.painter().text(r.center(), egui::Align2::CENTER_CENTER, lbl, font_micro(scale * 0.66), lerp_color(accent_color(bcol, 220), Color32::WHITE, t));
                 }
-                // RND button
-                let (rr, rresp) = ui.allocate_exact_size(egui::vec2(bw, 14.0 * scale), Sense::click());
+                // RND button (generates merged multi-step blocks too!)
+                let (rr, rresp) = ui.allocate_exact_size(egui::vec2(bw, 15.0 * scale), Sense::click());
                 if rresp.hovered() {
                     ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                    set_hover_hint(ui.ctx(), "RANDOM", tr_ctx(ui.ctx(), "Generate random single & merged multi-step glitch blocks", "Genera bloques glitch aleatorios simples y unidos"));
                 }
                 if rresp.clicked() {
                     let seed = (ui.input(|i| i.time) * 1000.0) as u32;
-                    for si in 0..16 {
+                    p.steps = [STEP_PASS; 16];
+                    p.step_links = [false; 16];
+                    let mut si = 0usize;
+                    while si < 16 {
                         let h = bayer_hash(si, seed as usize);
-                        p.steps[si] = if h > 0.62 {
-                            1 + ((bayer_hash(si + 31, seed as usize + 7) * 7.0) as u8).min(6)
+                        if h > 0.60 {
+                            let code = 1 + ((bayer_hash(si + 31, seed as usize + 7) * 9.0) as u8).min(8);
+                            let span = if bayer_hash(si + 13, seed as usize + 3) > 0.52 {
+                                2 + ((bayer_hash(si + 7, seed as usize + 19) * 2.0) as usize)
+                            } else {
+                                1
+                            };
+                            let end = (si + span).min(16);
+                            for k in si..end {
+                                p.steps[k] = code;
+                                p.step_links[k] = k > si;
+                            }
+                            si = end;
                         } else {
-                            STEP_PASS
-                        };
+                            si += 1;
+                        }
                     }
                     changed = true;
                 }
                 let rnd_h = ui.ctx().animate_bool_with_time(id.with("rnd_h"), rresp.hovered(), anim_time(ui.ctx(), 0.12));
                 ui.painter().rect_filled(rr, 2.0 * scale, lerp_color(palette.well_fill, palette.bg_elevated, rnd_h));
-                ui.painter().text(rr.center(), egui::Align2::CENTER_CENTER, "RND", font_micro(scale * 0.72), lerp_color(palette.text_secondary, palette.text_primary, rnd_h));
+                ui.painter().text(rr.center(), egui::Align2::CENTER_CENTER, "RND", font_micro(scale * 0.66), lerp_color(palette.text_secondary, palette.text_primary, rnd_h));
 
                 // CLR button
-                let (cr, cresp) = ui.allocate_exact_size(egui::vec2(bw, 14.0 * scale), Sense::click());
+                let (cr, cresp) = ui.allocate_exact_size(egui::vec2(bw, 15.0 * scale), Sense::click());
                 if cresp.hovered() {
                     ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                    set_hover_hint(ui.ctx(), "CLEAR", tr_ctx(ui.ctx(), "Clear all 16 glitch sequencer steps & merged blocks", "Limpia todos los 16 pasos y bloques unidos"));
                 }
                 if cresp.clicked() {
                     p.steps = [STEP_PASS; 16];
+                    p.step_links = [false; 16];
                     changed = true;
                 }
                 let clr_h = ui.ctx().animate_bool_with_time(id.with("clr_h"), cresp.hovered(), anim_time(ui.ctx(), 0.12));
                 ui.painter().rect_filled(cr, 2.0 * scale, lerp_color(palette.well_fill, palette.bg_elevated, clr_h));
-                ui.painter().text(cr.center(), egui::Align2::CENTER_CENTER, "CLR", font_micro(scale * 0.72), lerp_color(palette.text_muted, palette.text_primary, clr_h));
+                ui.painter().text(cr.center(), egui::Align2::CENTER_CENTER, "CLR", font_micro(scale * 0.66), lerp_color(palette.text_muted, palette.text_primary, clr_h));
             });
             ui.add_space(3.0 * scale);
 
-            // Row 4: 16 Interactive Step Sequencer Tiles (18*s)
-            let (seq_rect, seq_resp) = ui.allocate_exact_size(egui::vec2(width, 18.0 * scale), Sense::click_and_drag());
+            // Row 4: 16 Interactive Drag-to-Merge Multi-Block Step Tiles (23*s)
+            let (seq_rect, seq_resp) = ui.allocate_exact_size(egui::vec2(width, 23.0 * scale), Sense::click_and_drag());
             let tile_gap = 2.0 * scale;
             let tile_w = (width - 15.0 * tile_gap) / 16.0;
+            let anchor_key = id.with("sh_drag_anchor");
             let s_right = ui.input(|i| i.pointer.secondary_down());
             if seq_resp.hovered() || seq_resp.dragged() {
-                set_hover_hint(ui.ctx(), "STEP SEQUENCER", tr_ctx(ui.ctx(), "Paint per-step Half, Tape, Reverse, Retrig, Scratch, Crush, or Mute", "Pinta pasos: 1/2, Tape, Reversa, Stutter, Scratch, Crush o Mute"));
+                ui.ctx().set_cursor_icon(if seq_resp.dragged() {
+                    CursorIcon::ResizeHorizontal
+                } else {
+                    CursorIcon::PointingHand
+                });
+                set_hover_hint(
+                    ui.ctx(),
+                    "MULTI-STEP GLITCHER",
+                    tr_ctx(
+                        ui.ctx(),
+                        "Click to paint · Drag across 2+ steps to MERGE into one continuous block · Right-click erases",
+                        "Clic pinta · Arrastra 2+ cuadros para UNIRLOS en un solo bloque continuo · Clic der. borra",
+                    ),
+                );
             }
-            if seq_resp.clicked() || seq_resp.dragged() || (seq_resp.hovered() && s_right) {
+
+            let step_at = |pos: egui::Pos2| -> usize {
+                (((pos.x - seq_rect.min.x) / (tile_w + tile_gap)) as isize).clamp(0, 15) as usize
+            };
+
+            if s_right && (seq_resp.hovered() || seq_resp.dragged()) {
                 if let Some(pos) = seq_resp.interact_pointer_pos().or_else(|| ui.input(|i| i.pointer.latest_pos())) {
-                    let si = (((pos.x - seq_rect.min.x) / (tile_w + tile_gap)) as isize).clamp(0, 15) as usize;
-                    let next = if s_right { STEP_PASS } else { brush };
-                    if p.steps[si] != next {
-                        p.steps[si] = next;
+                    let si = step_at(pos);
+                    if p.steps[si] != STEP_PASS || p.step_links[si] {
+                        p.steps[si] = STEP_PASS;
+                        p.step_links[si] = false;
+                        if si + 1 < 16 {
+                            p.step_links[si + 1] = false;
+                        }
                         changed = true;
                     }
                 }
+            } else if seq_resp.drag_started() {
+                if let Some(pos) = seq_resp.interact_pointer_pos() {
+                    let si = step_at(pos);
+                    ui.data_mut(|d| d.insert_temp(anchor_key, si));
+                    p.steps[si] = brush;
+                    p.step_links[si] = false;
+                    if si + 1 < 16 {
+                        p.step_links[si + 1] = false;
+                    }
+                    changed = true;
+                }
+            } else if seq_resp.dragged() {
+                if let Some(pos) = seq_resp.interact_pointer_pos() {
+                    let cur_si = step_at(pos);
+                    let anchor: usize = ui.data(|d| d.get_temp(anchor_key).unwrap_or(cur_si));
+                    let lo = anchor.min(cur_si);
+                    let hi = anchor.max(cur_si);
+                    for k in lo..=hi {
+                        let want_link = k > lo && brush != STEP_PASS;
+                        if p.steps[k] != brush || p.step_links[k] != want_link {
+                            p.steps[k] = brush;
+                            p.step_links[k] = want_link;
+                            changed = true;
+                        }
+                    }
+                    if hi + 1 < 16 && p.step_links[hi + 1] && p.steps[hi + 1] == brush {
+                        p.step_links[hi + 1] = false;
+                        changed = true;
+                    }
+                }
+            } else if seq_resp.clicked() {
+                if let Some(pos) = seq_resp.interact_pointer_pos() {
+                    let si = step_at(pos);
+                    p.steps[si] = brush;
+                    p.step_links[si] = false;
+                    if si + 1 < 16 {
+                        p.step_links[si + 1] = false;
+                    }
+                    changed = true;
+                }
+            } else if seq_resp.drag_stopped() {
+                ui.data_mut(|d| d.remove::<usize>(anchor_key));
             }
 
             let sp = ui.painter_at(seq_rect);
-            for si in 0..16 {
+            let mut si = 0usize;
+            while si < 16 {
                 let code = p.steps[si];
-                let (_, lbl, scol) = step_meta.iter().find(|&&(c, _, _)| c == code).copied().unwrap_or(step_meta[0]);
-                let tx = seq_rect.min.x + si as f32 * (tile_w + tile_gap);
-                let trect = Rect::from_min_size(egui::pos2(tx, seq_rect.min.y), egui::vec2(tile_w, seq_rect.height()));
-                let is_now = si == cur_step && !is_reduce_motion(ui.ctx());
-                let active_t = ui.ctx().animate_bool_with_time(id.with(("st", si)), code != STEP_PASS, anim_time(ui.ctx(), 0.12));
-                let now_t = ui.ctx().animate_bool_with_time(id.with(("sn", si)), is_now, anim_time(ui.ctx(), 0.08));
-                let base_col = lerp_color(palette.well_fill, accent_color(scol, (150.0 + m * 100.0) as u8), active_t);
-                let final_col = lerp_color(base_col, palette.text_primary, now_t * if code != STEP_PASS { 0.35 } else { 0.18 });
-                sp.rect_filled(trect, 2.0 * scale, final_col);
-                if code != STEP_PASS {
-                    sp.text(trect.center(), egui::Align2::CENTER_CENTER, lbl, font_micro(scale * 0.62), Color32::WHITE);
-                } else if si % 4 == 0 {
-                    sp.rect_filled(Rect::from_center_size(trect.center(), egui::vec2(2.0 * scale, 2.0 * scale)), 0.0, palette.border_strong);
+                if code == STEP_PASS {
+                    let tx = seq_rect.min.x + si as f32 * (tile_w + tile_gap);
+                    let trect = Rect::from_min_size(egui::pos2(tx, seq_rect.min.y), egui::vec2(tile_w, seq_rect.height()));
+                    let is_now = si == cur_step && !is_reduce_motion(ui.ctx());
+                    let now_t = ui.ctx().animate_bool_with_time(id.with(("sn", si)), is_now, anim_time(ui.ctx(), 0.08));
+                    let col = lerp_color(palette.well_fill, palette.text_primary, now_t * 0.18);
+                    sp.rect_filled(trect, 2.0 * scale, col);
+                    if si % 4 == 0 {
+                        sp.rect_filled(Rect::from_center_size(trect.center(), egui::vec2(2.2 * scale, 2.2 * scale)), 0.0, palette.border_strong);
+                    }
+                    si += 1;
+                } else {
+                    let (start, len) = shaper_block_bounds(&p.steps, &p.step_links, si);
+                    let (_, lbl, scol) = step_meta.iter().find(|&&(c, _, _)| c == code).copied().unwrap_or(step_meta[0]);
+                    let bx0 = seq_rect.min.x + start as f32 * (tile_w + tile_gap);
+                    let bx1 = seq_rect.min.x + (start + len - 1) as f32 * (tile_w + tile_gap) + tile_w;
+                    let brect = Rect::from_min_max(
+                        egui::pos2(bx0, seq_rect.min.y),
+                        egui::pos2(bx1, seq_rect.max.y),
+                    );
+                    let block_active = cur_step >= start && cur_step < start + len && !is_reduce_motion(ui.ctx());
+                    let now_t = ui.ctx().animate_bool_with_time(id.with(("bn", start)), block_active, anim_time(ui.ctx(), 0.08));
+                    let base_col = accent_color(scol, (165.0 + m * 90.0) as u8);
+                    let fill_col = lerp_color(base_col, Color32::WHITE, now_t * 0.22);
+                    sp.rect_filled(brect, 2.5 * scale, fill_col);
+
+                    // Subtle internal step division ticks on merged spans
+                    for k in 1..len {
+                        let tx = seq_rect.min.x + (start + k) as f32 * (tile_w + tile_gap) - tile_gap * 0.5;
+                        sp.line_segment(
+                            [egui::pos2(tx, brect.min.y + 3.0 * scale), egui::pos2(tx, brect.max.y - 3.0 * scale)],
+                            Stroke::new(1.0 * scale, Color32::from_rgba_unmultiplied(255, 255, 255, 65)),
+                        );
+                    }
+
+                    // Live sweep hairline across the merged block while playing inside it
+                    if block_active {
+                        let local_u = ((safe_phase * 16.0 - start as f32) / len as f32).clamp(0.0, 1.0);
+                        let px = brect.min.x + local_u * brect.width();
+                        sp.line_segment(
+                            [egui::pos2(px, brect.min.y), egui::pos2(px, brect.max.y)],
+                            Stroke::new(2.0 * scale, Color32::from_rgba_unmultiplied(255, 255, 255, 215)),
+                        );
+                    }
+
+                    let txt = if len >= 2 {
+                        format!("{lbl} · {len}")
+                    } else {
+                        lbl.to_string()
+                    };
+                    sp.text(
+                        brect.center(),
+                        egui::Align2::CENTER_CENTER,
+                        txt,
+                        font_micro(scale * if len >= 2 { 0.72 } else { 0.62 }),
+                        Color32::WHITE,
+                    );
+                    si = start + len;
                 }
             }
         });

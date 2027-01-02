@@ -153,6 +153,7 @@ fn fmt_int(v: f32) -> String {
 pub struct RackFrameReport {
     pub halos: Vec<FxHaloSpec>,
     pub trigger_pulses: Vec<CardRippleSpawn>,
+    pub cards_rect: Rect,
 }
 
 fn card_width(kind: FxKind, scale: f32) -> f32 {
@@ -655,6 +656,7 @@ pub fn draw_fx_card_rack(
     dither_surface: &mut DitherSurfacePainter,
     last_pulse_seqs: &mut HashMap<u64, u32>,
     rack_height: f32,
+    rack_bypass_t: f32,
     fallback_accent: [f32; 3],
     palette: &ThemePalette,
     scale: f32,
@@ -892,7 +894,8 @@ pub fn draw_fx_card_rack(
                         raw_color_mix,
                         anim_time(ui.ctx(), 0.16),
                     );
-                    let live_accent = desaturate_accent(full_accent, color_mix, palette.is_dark);
+                    let eff_cmix = color_mix * (1.0 - rack_bypass_t.clamp(0.0, 1.0) * 0.96);
+                    let live_accent = desaturate_accent(full_accent, eff_cmix, palette.is_dark);
 
                     let (outer_rect, _card_resp) = ui.allocate_exact_size(
                         egui::vec2(cw * (0.4 + 0.6 * spawn_t), card_h),
@@ -1302,20 +1305,22 @@ pub fn draw_fx_card_rack(
                                 p.mode,
                                 FurnaceMode::ErosionSine | FurnaceMode::ErosionNoise
                             );
-                            draw_furnace_visual(
+                            if draw_furnace_visual(
                                 &mut card_ui,
                                 id_base.with("fvis"),
                                 p.mode,
-                                p.drive,
+                                &mut p.drive,
                                 p.bias,
-                                p.erosion_freq,
+                                &mut p.erosion_freq,
                                 lvl,
                                 vis_mix,
                                 live_accent,
                                 palette,
                                 egui::vec2(inner_w, 56.0 * scale),
                                 scale,
-                            );
+                            ) {
+                                slot_changed = true;
+                            }
                             card_ui.add_space(10.0 * scale);
                             card_ui.horizontal(|ui| {
                                 ui.spacing_mut().item_spacing.x = 6.0 * scale;
@@ -2222,5 +2227,6 @@ pub fn draw_fx_card_rack(
     RackFrameReport {
         halos,
         trigger_pulses,
+        cards_rect: scroll_out.inner_rect,
     }
 }

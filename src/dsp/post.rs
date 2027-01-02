@@ -90,19 +90,51 @@ pub const STEP_RETRIG: u8 = 4;
 pub const STEP_SCRATCH: u8 = 5;
 pub const STEP_CRUSH: u8 = 6;
 pub const STEP_MUTE: u8 = 7;
+pub const STEP_STRETCH: u8 = 8;
+pub const STEP_PITCH_DN: u8 = 9;
 
-/// 8 instant performance slot presets for the unified Time/Step/Volume Shaper.
-/// Returns `(time_curve, vol_curve, steps, time_depth, vol_depth, retrig_rate)`.
+fn default_step_links() -> [bool; SHAPER_POINTS] {
+    [false; SHAPER_POINTS]
+}
+
+/// Returns `(block_start, block_len)` for the merged contiguous step span containing `idx`.
+/// Consecutive steps with the same effect code and `links[i] == true` form a single continuous block.
+#[inline]
+pub fn shaper_block_bounds(
+    steps: &[u8; SHAPER_POINTS],
+    links: &[bool; SHAPER_POINTS],
+    idx: usize,
+) -> (usize, usize) {
+    let i = idx.min(SHAPER_POINTS - 1);
+    let code = steps[i];
+    if code == STEP_PASS {
+        return (i, 1);
+    }
+    let mut start = i;
+    while start > 0 && links[start] && steps[start - 1] == code {
+        start -= 1;
+    }
+    let mut end = i;
+    while end + 1 < SHAPER_POINTS && links[end + 1] && steps[end + 1] == code {
+        end += 1;
+    }
+    (start, end - start + 1)
+}
+
+/// 8 instant performance slot presets for the unified Time/Step/Volume Glitcher.
+/// Returns `(time_curve, vol_curve, steps, step_links, time_depth, vol_depth, retrig_rate)`.
 pub fn shaper_slot_preset(
     slot: u8,
 ) -> (
     [f32; SHAPER_POINTS],
     [f32; SHAPER_POINTS],
     [u8; SHAPER_POINTS],
+    [bool; SHAPER_POINTS],
     f32,
     f32,
     f32,
 ) {
+    let mut links = [false; SHAPER_POINTS];
     match slot % 8 {
         // 0: HALF — Classic linear half-time ramp
         0 => (
@@ -112,64 +144,91 @@ pub fn shaper_slot_preset(
             ],
             [1.0; SHAPER_POINTS],
             [0; SHAPER_POINTS],
+            links,
             0.90,
             0.0,
             0.50,
         ),
-        // 1: STOP — Concave vinyl brake + Tape Stop tail steps
-        1 => (
-            [
-                1.00, 1.00, 1.00, 1.00, 1.00, 1.00, 1.00, 1.00,
-                0.98, 0.92, 0.82, 0.68, 0.50, 0.32, 0.14, 0.02,
-            ],
-            [1.0; SHAPER_POINTS],
-            [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 2, 2, 2],
-            0.88,
-            0.0,
-            0.45,
-        ),
-        // 2: REV — Alternating reverse playhead steps
-        2 => (
-            [1.0; SHAPER_POINTS],
-            [1.0; SHAPER_POINTS],
-            [0, 0, 3, 3, 0, 0, 0, 3, 0, 0, 3, 3, 0, 3, 3, 0],
-            0.70,
-            0.0,
-            0.50,
-        ),
-        // 3: STUT — Rhythmic retrigger stutter fills
-        3 => (
-            [1.0; SHAPER_POINTS],
-            [1.0; SHAPER_POINTS],
-            [0, 0, 0, 4, 0, 0, 0, 4, 0, 0, 4, 0, 0, 4, 4, 4],
-            0.75,
-            0.0,
-            0.62,
-        ),
-        // 4: SCRT — Sinusoidal vinyl scratch time wave + scratch accents
-        4 => (
-            [
-                1.00, 0.72, 0.96, 0.52, 0.88, 0.38, 0.80, 0.25,
-                0.90, 0.50, 0.98, 0.42, 0.82, 0.20, 0.64, 0.08,
-            ],
-            [1.0; SHAPER_POINTS],
-            [0, 5, 0, 5, 0, 0, 5, 5, 0, 5, 0, 0, 5, 5, 2, 0],
-            0.86,
-            0.0,
-            0.58,
-        ),
+        // 1: STOP — Concave vinyl brake + merged 4-step Tape Stop tail
+        1 => {
+            links[13] = true;
+            links[14] = true;
+            links[15] = true;
+            (
+                [
+                    1.00, 1.00, 1.00, 1.00, 1.00, 1.00, 1.00, 1.00,
+                    0.98, 0.92, 0.82, 0.68, 0.50, 0.32, 0.14, 0.02,
+                ],
+                [1.0; SHAPER_POINTS],
+                [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 2, 2, 2],
+                links,
+                0.88,
+                0.0,
+                0.45,
+            )
+        }
+        // 2: REV — Merged 2-step smooth Reverse playhead spans
+        2 => {
+            links[3] = true;
+            links[11] = true;
+            links[14] = true;
+            (
+                [1.0; SHAPER_POINTS],
+                [1.0; SHAPER_POINTS],
+                [0, 0, 3, 3, 0, 0, 0, 3, 0, 0, 3, 3, 0, 3, 3, 0],
+                links,
+                0.70,
+                0.0,
+                0.50,
+            )
+        }
+        // 3: STUT — Rhythmic retrigger stutter fills with 3-step finale roll
+        3 => {
+            links[14] = true;
+            links[15] = true;
+            (
+                [1.0; SHAPER_POINTS],
+                [1.0; SHAPER_POINTS],
+                [0, 0, 0, 4, 0, 0, 0, 4, 0, 0, 4, 0, 0, 4, 4, 4],
+                links,
+                0.75,
+                0.0,
+                0.62,
+            )
+        }
+        // 4: SCRT — Sinusoidal vinyl scratch time wave + merged scratch spans
+        4 => {
+            links[7] = true;
+            links[13] = true;
+            (
+                [
+                    1.00, 0.72, 0.96, 0.52, 0.88, 0.38, 0.80, 0.25,
+                    0.90, 0.50, 0.98, 0.42, 0.82, 0.20, 0.64, 0.08,
+                ],
+                [1.0; SHAPER_POINTS],
+                [0, 5, 0, 5, 0, 0, 5, 5, 0, 5, 0, 0, 5, 5, 2, 0],
+                links,
+                0.86,
+                0.0,
+                0.58,
+            )
+        }
         // 5: GATE — Crisp 16-step volume chopper + rhythmic Mute accents
-        5 => (
-            [1.0; SHAPER_POINTS],
-            [
-                1.0, 1.0, 0.05, 0.05, 1.0, 1.0, 0.95, 0.05,
-                0.05, 1.0, 1.0, 0.05, 1.0, 0.05, 1.0, 0.05,
-            ],
-            [0, 0, 7, 0, 0, 0, 0, 7, 7, 0, 0, 7, 0, 7, 0, 7],
-            0.0,
-            0.92,
-            0.50,
-        ),
+        5 => {
+            links[8] = true;
+            (
+                [1.0; SHAPER_POINTS],
+                [
+                    1.0, 1.0, 0.05, 0.05, 1.0, 1.0, 0.95, 0.05,
+                    0.05, 1.0, 1.0, 0.05, 1.0, 0.05, 1.0, 0.05,
+                ],
+                [0, 0, 7, 0, 0, 0, 0, 7, 7, 0, 0, 7, 0, 7, 0, 7],
+                links,
+                0.0,
+                0.92,
+                0.50,
+            )
+        }
         // 6: DUCK — Smooth sidechain pump volume curve
         6 => (
             [1.0; SHAPER_POINTS],
@@ -178,25 +237,31 @@ pub fn shaper_slot_preset(
                 1.0, 1.0, 1.0, 1.0, 1.0, 0.94, 0.58, 0.16,
             ],
             [0; SHAPER_POINTS],
+            links,
             0.0,
             0.88,
             0.50,
         ),
-        // 7: GLCH — Full multi-FX 16-step sequence combining every glitch processor
-        _ => (
-            [
-                1.00, 0.92, 0.84, 0.76, 1.00, 0.65, 0.45, 0.85,
-                1.00, 0.90, 0.72, 0.50, 0.96, 0.60, 0.28, 0.04,
-            ],
-            [
-                1.0, 1.0, 0.9, 1.0, 0.8, 1.0, 0.3, 1.0,
-                1.0, 0.95, 1.0, 0.4, 1.0, 0.85, 1.0, 0.15,
-            ],
-            [0, 0, 1, 1, 4, 0, 6, 3, 0, 5, 0, 7, 4, 6, 2, 2],
-            0.62,
-            0.25,
-            0.66,
-        ),
+        // 7: GLCH — Full multi-FX sequence combining merged Half, Stretch, Pitch & Tape spans
+        _ => {
+            links[3] = true;
+            links[15] = true;
+            (
+                [
+                    1.00, 0.92, 0.84, 0.76, 1.00, 0.65, 0.45, 0.85,
+                    1.00, 0.90, 0.72, 0.50, 0.96, 0.60, 0.28, 0.04,
+                ],
+                [
+                    1.0, 1.0, 0.9, 1.0, 0.8, 1.0, 0.3, 1.0,
+                    1.0, 0.95, 1.0, 0.4, 1.0, 0.85, 1.0, 0.15,
+                ],
+                [0, 0, 1, 1, 4, 0, 6, 3, 0, 8, 0, 7, 4, 9, 2, 2],
+                links,
+                0.62,
+                0.25,
+                0.66,
+            )
+        }
     }
 }
 
@@ -215,6 +280,8 @@ pub struct ShaperParams {
     pub time_curve: [f32; SHAPER_POINTS],
     #[serde(default = "default_shaper_steps")]
     pub steps: [u8; SHAPER_POINTS],
+    #[serde(default = "default_step_links")]
+    pub step_links: [bool; SHAPER_POINTS],
     #[serde(default = "default_time_depth")]
     pub time_depth: f32,
     #[serde(default)]
@@ -237,6 +304,7 @@ impl Default for ShaperParams {
             res_tone: 0.50,
             time_curve: [1.0; SHAPER_POINTS],
             steps: [0; SHAPER_POINTS],
+            step_links: [false; SHAPER_POINTS],
             time_depth: 0.0,
             vol_depth: 0.0,
             retrig_rate: 0.50,
@@ -644,9 +712,12 @@ pub struct ShaperFx {
     prev_tail_pos: f64,
     tape_pos: f64,
     last_step: usize,
+    block_start_step: usize,
     step_start_idx: usize,
-    step_sample_ctr: usize,
-    step_tape_pos: f64,
+    block_sample_ctr: usize,
+    block_tape_pos: f64,
+    block_pitch_pos: f64,
+    block_stretch_phase: f32,
     step_dec_phase: f32,
     step_dec_l: f32,
     step_dec_r: f32,
@@ -675,9 +746,12 @@ impl ShaperFx {
             prev_tail_pos: 0.0,
             tape_pos: 0.0,
             last_step: 99,
+            block_start_step: 99,
             step_start_idx: 0,
-            step_sample_ctr: 0,
-            step_tape_pos: 0.0,
+            block_sample_ctr: 0,
+            block_tape_pos: 0.0,
+            block_pitch_pos: 0.0,
+            block_stretch_phase: 0.0,
             step_dec_phase: 0.0,
             step_dec_l: 0.0,
             step_dec_r: 0.0,
@@ -709,9 +783,12 @@ impl ShaperFx {
         self.prev_tail_pos = 0.0;
         self.tape_pos = 0.0;
         self.last_step = 99;
+        self.block_start_step = 99;
         self.step_start_idx = 0;
-        self.step_sample_ctr = 0;
-        self.step_tape_pos = 0.0;
+        self.block_sample_ctr = 0;
+        self.block_tape_pos = 0.0;
+        self.block_pitch_pos = 0.0;
+        self.block_stretch_phase = 0.0;
         self.step_dec_phase = 0.0;
         self.step_dec_l = 0.0;
         self.step_dec_r = 0.0;
@@ -811,17 +888,29 @@ impl ShaperFx {
         let step_f = safe_phase * SHAPER_POINTS as f32;
         let step_idx = (step_f as usize).min(SHAPER_POINTS - 1);
         let step_phase = (step_f - step_idx as f32).clamp(0.0, 1.0);
+        let (blk_start, blk_len) = shaper_block_bounds(&p.steps, &p.step_links, step_idx);
         if step_idx != self.last_step {
+            let entering_new_block =
+                blk_start != self.block_start_step || (step_idx == blk_start && self.last_step > step_idx);
             self.last_step = step_idx;
-            self.step_start_idx = self.write_idx;
-            self.step_sample_ctr = 0;
-            self.step_tape_pos = 0.0;
-            if p.steps[step_idx] != STEP_PASS {
-                telemetry.trigger_slot_pulse(slot_idx, 0.85);
+            if entering_new_block {
+                self.block_start_step = blk_start;
+                self.step_start_idx = self.write_idx;
+                self.block_sample_ctr = 0;
+                self.block_tape_pos = 0.0;
+                self.block_pitch_pos = 0.0;
+                self.block_stretch_phase = 0.0;
+                if p.steps[step_idx] != STEP_PASS {
+                    telemetry.trigger_slot_pulse(slot_idx, 0.85);
+                }
+            } else {
+                self.block_sample_ctr = self.block_sample_ctr.saturating_add(1);
             }
         } else {
-            self.step_sample_ctr = self.step_sample_ctr.saturating_add(1);
+            self.block_sample_ctr = self.block_sample_ctr.saturating_add(1);
         }
+        let block_total_samps = (step_len * blk_len as f64).max(48.0);
+        let block_phase = (self.block_sample_ctr as f64 / block_total_samps).clamp(0.0, 1.0) as f32;
 
         let i0 = step_idx;
         let i1 = (i0 + 1) % SHAPER_POINTS;
@@ -962,37 +1051,39 @@ impl ShaperFx {
             (proc_l, proc_r)
         };
 
-        // Stage B: 16-Step Multi-FX Sequencer overlay
+        // Stage B: 16-Step Merged Multi-Block Glitch Sequencer overlay
         let step_fx = p.steps[step_idx];
         if step_fx != STEP_PASS {
-            let edge_w = if step_phase < fade_frac {
-                (step_phase / fade_frac * FRAC_PI_2).sin()
-            } else if step_phase > 1.0 - fade_frac {
-                ((1.0 - step_phase) / fade_frac * FRAC_PI_2).sin()
+            let block_fade = (fade_frac / blk_len as f32).clamp(0.006, 0.18);
+            let edge_w = if block_phase < block_fade {
+                (block_phase / block_fade * FRAC_PI_2).sin()
+            } else if block_phase > 1.0 - block_fade {
+                ((1.0 - block_phase) / block_fade * FRAC_PI_2).sin()
             } else {
                 1.0
             };
 
             let (sl, sr) = match step_fx {
                 STEP_HALF => {
-                    let pos = self.step_start_idx as f64 + self.step_sample_ctr as f64 * 0.5;
+                    let pos = self.step_start_idx as f64 + self.block_sample_ctr as f64 * 0.5;
                     self.read_hermite(pos)
                 }
                 STEP_TAPE => {
-                    let speed = (1.0 - step_phase).clamp(0.0, 1.0).powf(1.2 + res_tone * 1.8);
-                    self.step_tape_pos += speed as f64;
-                    let (tl, tr) = self.read_hermite(self.step_start_idx as f64 + self.step_tape_pos);
+                    let speed = (1.0 - block_phase).clamp(0.0, 1.0).powf(1.15 + res_tone * 2.0);
+                    self.block_tape_pos += speed as f64;
+                    let (tl, tr) = self.read_hermite(self.step_start_idx as f64 + self.block_tape_pos);
                     let env = (speed * 2.4).clamp(0.0, 1.0);
                     (tl * env, tr * env)
                 }
                 STEP_REV => {
-                    let pos = self.step_start_idx as f64 - self.step_sample_ctr as f64;
+                    let pos = self.step_start_idx as f64 - self.block_sample_ctr as f64;
                     self.read_hermite(pos)
                 }
                 STEP_RETRIG => {
-                    let mult = (2.0 + (retrig_rate * 6.0).round()).clamp(2.0, 8.0) as usize;
-                    let slice_len = (step_len as usize / mult).max(48);
-                    let offset = self.step_sample_ctr % slice_len;
+                    let mult = ((2.0 + (retrig_rate * 6.0).round()) * blk_len as f32)
+                        .clamp(2.0, 32.0) as usize;
+                    let slice_len = (block_total_samps as usize / mult).max(48);
+                    let offset = self.block_sample_ctr % slice_len;
                     let mut env = 1.0_f32;
                     if offset < 12 {
                         env = offset as f32 / 12.0;
@@ -1003,9 +1094,9 @@ impl ShaperFx {
                     (rl * env, rr * env)
                 }
                 STEP_SCRATCH => {
-                    let waves = 1.5 + retrig_rate * 3.5;
-                    let swing = (step_phase * waves * TAU).sin() * 0.5 + 0.5;
-                    let delay = swing as f64 * step_len * 0.85;
+                    let waves = (1.2 + retrig_rate * 2.5) * blk_len as f32;
+                    let swing = (block_phase * waves * TAU).sin() * 0.5 + 0.5;
+                    let delay = swing as f64 * (block_total_samps * 0.65).min(step_len * 3.5);
                     self.read_hermite(self.write_idx as f64 - 2.0 - delay)
                 }
                 STEP_CRUSH => {
@@ -1018,6 +1109,29 @@ impl ShaperFx {
                         self.step_dec_r = (or * levels).round() / levels;
                     }
                     (self.step_dec_l, self.step_dec_r)
+                }
+                STEP_STRETCH => {
+                    // Dual-window Hann granular time-stretch at 0.28x across the merged span
+                    let g_len = (self.sample_rate * (0.045 + (1.0 - retrig_rate) * 0.065)).max(256.0);
+                    self.block_stretch_phase = (self.block_stretch_phase + 1.0 / g_len) % 1.0;
+                    let ph_a = self.block_stretch_phase;
+                    let ph_b = (ph_a + 0.5) % 1.0;
+                    let base = self.step_start_idx as f64 + self.block_sample_ctr as f64 * 0.28;
+                    let (al, ar) = self.read_hermite(base + ph_a as f64 * g_len as f64 * 0.5);
+                    let (bl, br) = self.read_hermite(base + ph_b as f64 * g_len as f64 * 0.5);
+                    let wa = hann_window(ph_a);
+                    let wb = hann_window(ph_b);
+                    (al * wa + bl * wb, ar * wa + br * wb)
+                }
+                STEP_PITCH_DN => {
+                    // Smooth pitch dive (tone < 0.5) or stepped octave drop (tone >= 0.5)
+                    let speed = if res_tone < 0.5 {
+                        (1.0 - 0.65 * block_phase).clamp(0.25, 1.0)
+                    } else {
+                        0.5
+                    };
+                    self.block_pitch_pos += speed as f64;
+                    self.read_hermite(self.step_start_idx as f64 + self.block_pitch_pos)
                 }
                 STEP_MUTE => (0.0, 0.0),
                 _ => (ol, or),

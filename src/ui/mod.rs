@@ -28,7 +28,7 @@ use crate::ui::dither_bg::{DitherBackground, FxHaloSpec};
 use crate::ui::editor::{AspectWindowState, BASE_HEIGHT, BASE_WIDTH};
 use crate::ui::history::UndoHistory;
 use crate::ui::i18n::{anim_time, set_reduce_motion, set_ui_lang, tr, UiLang};
-use crate::ui::preset_browser::{draw_preset_browser_overlay, PresetBrowserState};
+use crate::ui::preset_browser::{draw_preset_browser_stage, PresetBrowserState};
 use crate::ui::rack_ui::draw_fx_card_rack;
 use crate::ui::settings_modal::draw_settings_modal;
 use crate::ui::surface::{
@@ -84,6 +84,7 @@ pub struct EditorState {
     pub cached_capture_gen: u64,
     pub drag_status: String,
     pub last_panel_rects: Vec<Rect>,
+    pub last_brand_rect: Option<Rect>,
     pub fx_halos: Vec<FxHaloSpec>,
     pub last_pulse_seqs: std::collections::HashMap<u64, u32>,
     pub undo_history: UndoHistory,
@@ -128,6 +129,7 @@ impl Default for EditorState {
             cached_capture_gen: 0,
             drag_status: String::new(),
             last_panel_rects: Vec::with_capacity(9),
+            last_brand_rect: None,
             fx_halos: Vec::with_capacity(8),
             last_pulse_seqs: std::collections::HashMap::new(),
             undo_history: UndoHistory::new(),
@@ -485,11 +487,45 @@ pub fn draw_ui(
     let content_rect = stage_rect.shrink(margin);
     let cw = content_rect.width();
 
-    let mut new_panel_rects = Vec::with_capacity(8);
+    let mut new_panel_rects = Vec::with_capacity(9);
+    let mut new_brand_rect: Option<Rect> = None;
 
     egui::CentralPanel::default()
         .frame(Frame::NONE)
         .show(ctx, |ui| {
+            let norm_rect_fn = |r: Rect| -> [f32; 4] {
+                let w = full_rect.width().max(1.0);
+                let h = full_rect.height().max(1.0);
+                [
+                    ((r.min.x - full_rect.min.x) / w).clamp(0.0, 1.0),
+                    ((r.min.y - full_rect.min.y) / h).clamp(0.0, 1.0),
+                    ((r.max.x - full_rect.min.x) / w).clamp(0.0, 1.0),
+                    ((r.max.y - full_rect.min.y) / h).clamp(0.0, 1.0),
+                ]
+            };
+            let fx_byp_t = ctx.animate_bool_with_time(
+                egui::Id::new("ofv_fx_rack_byp_vis"),
+                params.fx_rack_bypass.value(),
+                anim_time(ctx, 0.24),
+            );
+            let mut repel_norms: Vec<[f32; 4]> = state
+                .last_panel_rects
+                .iter()
+                .take(9)
+                .map(|r| norm_rect_fn(*r))
+                .collect();
+            if let Some(br) = state.last_brand_rect {
+                repel_norms.push(norm_rect_fn(br));
+            }
+            let heat_haze_rect = if !state.preset_browser.open && fx_byp_t > 0.01 {
+                state
+                    .last_panel_rects
+                    .get(4)
+                    .map(|r| (norm_rect_fn(*r), fx_byp_t))
+            } else {
+                None
+            };
+
             let bg_painter = ui.painter().with_clip_rect(full_rect);
             state.dither_bg.paint(
                 ctx,
@@ -501,12 +537,14 @@ pub fn draw_ui(
                 cloud_acc,
                 quantic_acc,
                 is_recording,
-                state.preset_browser.open || state.settings_open,
+                state.settings_open,
                 state.reduce_motion,
                 bass,
                 mid,
                 treble,
                 &state.fx_halos,
+                &repel_norms,
+                heat_haze_rect,
             );
 
             // Exact feather-safe vertical budget inside BASE_WIDTH x base_h (Morph Triangle sits inline on Row 3!):
@@ -620,37 +658,42 @@ pub fn draw_ui(
                 anim_time(ctx, 0.14),
             );
             if is_dark {
-                // Tight optical white halation hugging the letters (never turns blue on hover)
-                let glow_p = if state.reduce_motion {
-                    0.5
+                // Dynamic breathing white halation drifting with background air (zero glass box)
+                let t = now as f32;
+                let breath = if state.reduce_motion {
+                    0.55
                 } else {
-                    0.5 + 0.5 * (now as f32 * 1.6).sin()
+                    (0.46
+                        + 0.30 * (t * 1.35).sin()
+                        + 0.14 * (t * 3.1 + 0.9).sin()
+                        + 0.08 * (t * 6.7).sin())
+                    .clamp(0.22, 1.0)
                 };
+                let audio_lift = (bass * 0.28 + mid * 0.16).clamp(0.0, 0.38);
+                let (wx, wy) = state.dither_bg.air_wind_offset(now, state.reduce_motion);
+                let wind = egui::vec2(wx * 1.5 * s, wy * 1.0 * s);
                 let c = brand_rect.center();
                 let lp = hdr_ui.painter();
-                let inner_a = (22.0 + brand_h * 26.0 + glow_p * 8.0).clamp(0.0, 96.0) as u8;
-                let outer_a = (9.0 + brand_h * 15.0 + glow_p * 4.0).clamp(0.0, 56.0) as u8;
+                let inner_a =
+                    (11.0 + 16.0 * breath + brand_h * 20.0 + audio_lift * 14.0).clamp(0.0, 74.0) as u8;
+                let outer_a =
+                    (4.0 + 9.0 * breath + brand_h * 11.0 + audio_lift * 8.0).clamp(0.0, 38.0) as u8;
                 let inner_col = Color32::from_rgba_unmultiplied(255, 255, 255, inner_a);
                 let outer_col = Color32::from_rgba_unmultiplied(245, 248, 255, outer_a);
-                let r1 = (1.15 + brand_h * 0.45) * s;
-                let r2 = (2.45 + brand_h * 1.10) * s;
-                lp.rect_filled(
-                    brand_rect.expand2(egui::vec2(2.5 * s, 0.5 * s)),
-                    6.0 * s,
-                    Color32::from_rgba_unmultiplied(255, 255, 255, (7.0 + brand_h * 9.0) as u8),
-                );
+                let r1 = (0.72 + 0.36 * breath + brand_h * 0.38) * s;
+                let r2 = (1.50 + 0.72 * breath + brand_h * 0.85) * s;
                 for k in 0..8 {
                     let ang = k as f32 * std::f32::consts::FRAC_PI_4;
                     let (sa, ca) = ang.sin_cos();
                     lp.text(
-                        egui::pos2(c.x + ca * r2, c.y + sa * r2),
+                        egui::pos2(c.x + ca * r2 + wind.x, c.y + sa * r2 + wind.y),
                         egui::Align2::CENTER_CENTER,
                         "granos",
                         brand_font.clone(),
                         outer_col,
                     );
                     lp.text(
-                        egui::pos2(c.x + ca * r1, c.y + sa * r1),
+                        egui::pos2(c.x + ca * r1 + wind.x * 0.45, c.y + sa * r1 + wind.y * 0.45),
                         egui::Align2::CENTER_CENTER,
                         "granos",
                         brand_font.clone(),
@@ -1292,6 +1335,32 @@ pub fn draw_ui(
                 }
             });
 
+            new_brand_rect = Some(brand_rect);
+
+            // Transform full canvas body seamlessly into the dither-native Preset Browser stage!
+            if state.preset_browser.open {
+                state.fx_halos.clear();
+                let browser_body = Rect::from_min_max(
+                    egui::pos2(x, rect_timeline.min.y),
+                    egui::pos2(x + cw, rect_capture.max.y),
+                );
+                let pb_rects = draw_preset_browser_stage(
+                    ui,
+                    browser_body,
+                    &mut state.preset_browser,
+                    params,
+                    rack_bridge,
+                    mod_bridge,
+                    setter,
+                    &mut state.dither_surface,
+                    accent,
+                    &palette,
+                    s,
+                );
+                new_panel_rects.clear();
+                new_panel_rects.push(rect_header);
+                new_panel_rects.extend(pb_rects);
+            } else {
             // ===== 2. TIMELINE ONLY =====
             let cell_px = (1.25 * s).round().max(1.0);
             let p_tl = ui.painter_at(rect_timeline);
@@ -1569,6 +1638,7 @@ pub fn draw_ui(
                 &mut state.dither_surface,
                 &mut state.last_pulse_seqs,
                 rect_rack.height(),
+                fx_byp_t,
                 post_accent,
                 &palette,
                 s,
@@ -1578,76 +1648,60 @@ pub fn draw_ui(
                 state.dither_bg.spawn_card_border_ripple(sp, now);
             }
 
-            // "Frozen in time" distortion veil strictly over the FX Rack when bypassed
-            let fx_frozen_t = ctx.animate_bool_with_time(
-                egui::Id::new("ofv_fx_rack_frozen_vis"),
-                params.fx_rack_bypass.value(),
-                anim_time(ctx, 0.24),
-            );
-            if fx_frozen_t > 0.01 {
-                let fp = ui.painter_at(rect_rack);
-                let veil_col = if is_dark {
-                    Color32::from_rgba_unmultiplied(18, 30, 44, (fx_frozen_t * 158.0) as u8)
-                } else {
-                    Color32::from_rgba_unmultiplied(192, 212, 232, (fx_frozen_t * 168.0) as u8)
-                };
-                fp.rect_filled(rect_rack, 4.0 * s, veil_col);
-
-                // Frozen crystalline scan-bands + subtle chromatic ice-fringe lines
-                let band_step = (14.0 * s).max(8.0);
-                let mut by = rect_rack.min.y + 24.0 * s;
-                let mut bi = 0u32;
-                while by < rect_rack.max.y - 6.0 * s {
-                    let h_band = (if (bi & 3) == 0 { 2.5 } else { 1.0 }) * s;
-                    let shift = ((bi.wrapping_mul(2654435761) >> 24) as f32 / 255.0 - 0.5) * 18.0 * s;
-                    let band_rect = Rect::from_min_size(
-                        egui::pos2(rect_rack.min.x + shift.max(0.0), by),
-                        egui::vec2((rect_rack.width() - shift.abs()).max(12.0), h_band),
-                    );
-                    let line_a = (fx_frozen_t * if (bi & 2) == 0 { 44.0 } else { 20.0 }) as u8;
-                    let line_col = if (bi & 1) == 0 {
-                        Color32::from_rgba_unmultiplied(146, 218, 252, line_a)
+            // Subtle rising heat-haze distortion strictly over the grayscale FX cards
+            // (leaves the FX header row & `FX OFF` re-enable button 100% uncovered!)
+            if fx_byp_t > 0.01 {
+                let cr = rack_report.cards_rect;
+                if cr.width() > 8.0 && cr.height() > 8.0 {
+                    let hp = ui.painter_at(cr);
+                    // Very subtle neutral veil keeping grayscale cards crisp & readable
+                    let veil_col = if is_dark {
+                        Color32::from_rgba_unmultiplied(18, 22, 28, (fx_byp_t * 32.0) as u8)
                     } else {
-                        Color32::from_rgba_unmultiplied(238, 246, 255, line_a)
+                        Color32::from_rgba_unmultiplied(212, 216, 222, (fx_byp_t * 40.0) as u8)
                     };
-                    fp.rect_filled(band_rect, 0.0, line_col);
-                    by += band_step;
-                    bi += 1;
-                }
+                    hp.rect_filled(cr, 3.0 * s, veil_col);
 
-                // Centered frosted time-freeze badge
-                let badge_lbl = tr(lang, "FX FROZEN", "FX CONGELADOS");
-                let badge_rect = Rect::from_center_size(
-                    egui::pos2(rect_rack.center().x, rect_rack.min.y + rect_rack.height() * 0.52),
-                    egui::vec2(148.0 * s, 28.0 * s),
-                );
-                let badge_bg = if is_dark {
-                    Color32::from_rgba_unmultiplied(22, 34, 48, (fx_frozen_t * 232.0) as u8)
-                } else {
-                    Color32::from_rgba_unmultiplied(232, 242, 252, (fx_frozen_t * 238.0) as u8)
-                };
-                fp.rect_filled(badge_rect, 4.0 * s, badge_bg);
-                fp.rect_stroke(
-                    badge_rect,
-                    4.0 * s,
-                    egui::Stroke::new(
-                        1.2 * s,
-                        Color32::from_rgba_unmultiplied(136, 206, 248, (fx_frozen_t * 210.0) as u8),
-                    ),
-                    egui::StrokeKind::Inside,
-                );
-                let badge_txt = if is_dark {
-                    Color32::from_rgba_unmultiplied(212, 238, 255, (fx_frozen_t * 255.0) as u8)
-                } else {
-                    Color32::from_rgba_unmultiplied(32, 68, 104, (fx_frozen_t * 255.0) as u8)
-                };
-                fp.text(
-                    badge_rect.center(),
-                    egui::Align2::CENTER_CENTER,
-                    badge_lbl,
-                    font_section(s),
-                    badge_txt,
-                );
+                    // Soft rising sinusoidal heat-shimmer waves drifting upward
+                    let t_h = if state.reduce_motion { 0.0 } else { now as f32 };
+                    let num_waves = 11usize;
+                    let segs = 28usize;
+                    for wi in 0..num_waves {
+                        let phase_y = ((wi as f32 / num_waves as f32) - t_h * 0.085).rem_euclid(1.0);
+                        let wy0 = cr.min.y + phase_y * cr.height();
+                        let edge_fade = (phase_y * std::f32::consts::PI).sin().clamp(0.0, 1.0);
+                        let mut pts = Vec::with_capacity(segs + 1);
+                        let freq = 2.4 + (wi % 3) as f32 * 0.7;
+                        let amp = (2.2 + (wi & 1) as f32 * 1.4) * s * fx_byp_t;
+                        for si in 0..=segs {
+                            let u = si as f32 / segs as f32;
+                            let px = cr.min.x + u * cr.width();
+                            let py = wy0
+                                + (u * std::f32::consts::TAU * freq + t_h * 2.8 + wi as f32 * 1.7)
+                                    .sin()
+                                    * amp;
+                            pts.push(egui::pos2(px, py));
+                        }
+                        let w_alpha = (edge_fade * fx_byp_t * if (wi & 1) == 0 { 28.0 } else { 18.0 })
+                            .clamp(0.0, 38.0) as u8;
+                        let w_col = if is_dark {
+                            if (wi & 1) == 0 {
+                                Color32::from_rgba_unmultiplied(242, 232, 218, w_alpha)
+                            } else {
+                                Color32::from_rgba_unmultiplied(208, 224, 240, w_alpha)
+                            }
+                        } else {
+                            Color32::from_rgba_unmultiplied(255, 250, 242, (w_alpha as f32 * 1.25).min(48.0) as u8)
+                        };
+                        hp.add(egui::Shape::line(
+                            pts,
+                            egui::Stroke::new((1.6 + (wi & 1) as f32 * 1.1) * s, w_col),
+                        ));
+                    }
+                    if !state.reduce_motion {
+                        ctx.request_repaint();
+                    }
+                }
             }
 
             // ===== 6. 3-PANEL MASTER ROW: MACROS | METER | MASTER MIX + SOFT CLIP + BYPASS =====
@@ -1962,22 +2016,8 @@ pub fn draw_ui(
                 &palette,
                 s,
             );
+            }
         });
-
-    draw_preset_browser_overlay(
-        ctx,
-        full_rect,
-        stage_rect,
-        &mut state.preset_browser,
-        params,
-        rack_bridge,
-        mod_bridge,
-        setter,
-        &mut state.dither_surface,
-        accent,
-        &palette,
-        s,
-    );
 
     draw_settings_modal(
         ctx,
@@ -2082,6 +2122,7 @@ pub fn draw_ui(
     ofv_aspect_resize_handles(ctx, window_state, accent, &palette, s);
     state.last_hover_hint = get_hover_hint(ctx);
     state.last_panel_rects = new_panel_rects;
+    state.last_brand_rect = new_brand_rect;
 }
 
 #[allow(clippy::too_many_arguments)]

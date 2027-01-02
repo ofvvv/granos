@@ -291,7 +291,7 @@ fn fx_shaper(b: &RackBridge, mix: f32, rate: ShaperRate, target: ShaperTarget, d
 }
 
 fn fx_shaper_slot(b: &RackBridge, mix: f32, rate: ShaperRate, slot_idx: u8, band: FurnaceBand) -> FxSlotConfig {
-    let (tc, vc, st, td, vd, rr) = shaper_slot_preset(slot_idx);
+    let (tc, vc, st, sl, td, vd, rr) = shaper_slot_preset(slot_idx);
     slot(
         b,
         FxKind::Shaper,
@@ -302,6 +302,7 @@ fn fx_shaper_slot(b: &RackBridge, mix: f32, rate: ShaperRate, slot_idx: u8, band
             time_curve: tc,
             curve: vc,
             steps: st,
+            step_links: sl,
             time_depth: td,
             vol_depth: vd,
             retrig_rate: rr,

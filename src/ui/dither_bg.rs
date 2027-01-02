@@ -349,6 +349,22 @@ impl DitherBackground {
         self.sin_lut[((rad * RAD_TO_LUT) as i32 + 256) as usize & LUT_MASK]
     }
 
+    /// Smooth subtle air-current vector synced to the live background wave phase & audio energy.
+    pub fn air_wind_offset(&self, now: f64, reduce_motion: bool) -> (f32, f32) {
+        if reduce_motion {
+            return (0.0, 0.0);
+        }
+        let t = now as f32;
+        let energy = (0.35 + self.smooth_bass * 0.75 + self.smooth_mid * 0.45).clamp(0.25, 1.35);
+        let wx = (self.fast_sin(t * 0.92 + self.phase * 0.45) * 0.7
+            + self.fast_sin(t * 2.15 + 1.1) * 0.3)
+            * energy;
+        let wy = (self.fast_cos(t * 0.78 - self.phase * 0.38) * 0.7
+            + self.fast_sin(t * 1.85 + 2.4) * 0.3)
+            * energy;
+        (wx.clamp(-1.0, 1.0), wy.clamp(-1.0, 1.0))
+    }
+
     fn rand_f32(&mut self) -> f32 {
         self.rng_state = self
             .rng_state
@@ -497,6 +513,8 @@ impl DitherBackground {
         mid: f32,
         treble: f32,
         fx_halos: &[FxHaloSpec],
+        repel_rects: &[[f32; 4]],
+        heat_haze_rect: Option<([f32; 4], f32)>,
     ) {
         let _ = (cloud_accent, quantic_accent);
         let now = ctx.input(|i| i.time);
@@ -706,6 +724,20 @@ impl DitherBackground {
                 active_vortices[vi] = (vx, vy, v.inv_scale, v.twist, v.arms, v_ph, v.weight);
             }
 
+            // Precompute padded air-repel AABBs for the logo & feathered panels (max 10)
+            let repel_pad = 0.055_f32;
+            let repel_pad_x = repel_pad / aspect.max(0.5);
+            let mut repel_arr = [([0.0_f32; 4], [0.0_f32; 4]); 10];
+            let repel_len = repel_rects.len().min(10);
+            for ri in 0..repel_len {
+                let r = repel_rects[ri];
+                repel_arr[ri] = (
+                    r,
+                    [r[0] - repel_pad_x, r[1] - repel_pad, r[2] + repel_pad_x, r[3] + repel_pad],
+                );
+            }
+            let air_strength = 0.018 + self.smooth_bass * 0.032 + self.smooth_mid * 0.020;
+
             for y in 0..BG_H {
                 let ny = y as f32 * inv_h;
                 let b_row = (y & 3) << 2;
@@ -748,6 +780,32 @@ impl DitherBackground {
                     let mut sx = nx;
                     let mut sy = ny;
                     let mut ripple_off = 0.0_f32;
+
+                    // Subtle thermal shimmer behind bypassed FX rack cards
+                    if let Some((hr, ht)) = heat_haze_rect {
+                        if ht > 0.01 && nx >= hr[0] && nx <= hr[2] && ny >= hr[1] && ny <= hr[3] {
+                            sy += self.fast_sin(nx * 42.0 + t_now * 4.2) * 0.008 * ht;
+                            sx += self.fast_sin(ny * 36.0 - t_now * 5.6) * 0.006 * ht;
+                        }
+                    }
+
+                    // Air-repel deflection around the `granos` logo & feathered panel borders
+                    if repel_len > 0 {
+                        for &(r, pad) in &repel_arr[..repel_len] {
+                            if nx < pad[0] || nx > pad[2] || ny < pad[1] || ny > pad[3] {
+                                continue;
+                            }
+                            let (sd, dx, dy) = box_sd_outside(nx, ny, r, aspect);
+                            if sd > 0.0 && sd < repel_pad {
+                                let f = 1.0 - sd / repel_pad;
+                                let f2 = f * f;
+                                let inv_len = 1.0 / (dx * dx + dy * dy).sqrt().max(0.02);
+                                sx += dx * inv_len * (f2 * air_strength / aspect);
+                                sy += dy * inv_len * (f2 * air_strength);
+                                ripple_off += f2 * 0.14 * (0.35 + self.smooth_bass);
+                            }
+                        }
+                    }
 
                     // Procedural multi-vortex swirl field (bounded cutoff skips far pixels for speed)
                     if v_count > 0 {

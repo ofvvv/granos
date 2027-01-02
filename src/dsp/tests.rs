@@ -490,9 +490,9 @@ fn shaper_all_modes_including_halftime_and_bands_are_stable() {
         assert!(energy > 10.0, "Shaper {target:?} produced silent output");
     }
 
-    // Verify all 8 performance slot presets & all 8 step FX types (0..=7)
+    // Verify all 8 performance slot presets & all 10 step FX types (0..=9)
     for slot in 0..8u8 {
-        let (tc, vc, steps, td, vd, rr) = crate::dsp::post::shaper_slot_preset(slot);
+        let (tc, vc, steps, sl, td, vd, rr) = crate::dsp::post::shaper_slot_preset(slot);
         let mut fx = ShaperFx::new(sr);
         let p = ShaperParams {
             rate: ShaperRate::Bar1,
@@ -500,6 +500,7 @@ fn shaper_all_modes_including_halftime_and_bands_are_stable() {
             time_curve: tc,
             curve: vc,
             steps,
+            step_links: sl,
             time_depth: td,
             vol_depth: vd,
             retrig_rate: rr,
@@ -2031,4 +2032,79 @@ fn vocoder_default_is_audible_and_unity_level() {
         out_rms > in_rms * 0.55,
         "Default Vocoder must be clearly audible near unity: in_rms={in_rms:.4}, out_rms={out_rms:.4}"
     );
+}
+
+#[test]
+fn glitcher_merged_multi_step_blocks_span_full_duration() {
+    use crate::dsp::post::{
+        shaper_block_bounds, ShaperFx, ShaperParams, STEP_HALF, STEP_PITCH_DN, STEP_REV,
+        STEP_STRETCH, STEP_TAPE,
+    };
+    use crate::params::{ShaperRate, ShaperTarget};
+
+    let mut steps = [0u8; 16];
+    let mut links = [false; 16];
+    for k in 4..8 {
+        steps[k] = STEP_TAPE;
+        links[k] = k > 4;
+    }
+    for idx in 4..8 {
+        assert_eq!(shaper_block_bounds(&steps, &links, idx), (4, 4));
+    }
+    assert_eq!(shaper_block_bounds(&steps, &links, 3), (3, 1));
+    assert_eq!(shaper_block_bounds(&steps, &links, 8), (8, 1));
+
+    let sr = 44100.0;
+    let tel = UiTelemetry::new();
+    for code in [STEP_HALF, STEP_TAPE, STEP_REV, STEP_STRETCH, STEP_PITCH_DN] {
+        let mut st = [0u8; 16];
+        let mut lk = [false; 16];
+        for k in 0..4 {
+            st[k] = code;
+            lk[k] = k > 0;
+        }
+        let mut fx = ShaperFx::new(sr);
+        let p = ShaperParams {
+            rate: ShaperRate::Bar1,
+            target: ShaperTarget::Volume,
+            steps: st,
+            step_links: lk,
+            time_depth: 0.0,
+            vol_depth: 0.0,
+            ..Default::default()
+        };
+        let mut energy = 0.0_f32;
+        for i in 0..44100 {
+            let x = (TAU * 220.0 * i as f32 / sr).sin() * 0.5;
+            let (l, r) = fx.process_sample(x, -x, &p, 120.0, Some(i as i64), 0, &tel);
+            assert!(l.is_finite() && r.is_finite(), "Merged step {code} non-finite at {i}");
+            assert!(l.abs() < 4.0 && r.abs() < 4.0);
+            energy += l * l + r * r;
+        }
+        assert!(energy > 10.0, "Merged step {code} produced silent output");
+    }
+}
+
+#[test]
+fn glitcher_step_links_serde_backwards_compat() {
+    use crate::dsp::post::ShaperParams;
+
+    let legacy = r#"{
+        "rate":"Bar1",
+        "target":"HalfTime",
+        "depth":1.0,
+        "smooth":0.25,
+        "curve":[1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1],
+        "band":"Full",
+        "res_tone":0.5,
+        "time_curve":[1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1],
+        "steps":[0,0,2,2,0,0,0,0,0,0,0,0,0,0,0,0],
+        "time_depth":0.0,
+        "vol_depth":0.0,
+        "retrig_rate":0.5,
+        "active_slot":0
+    }"#;
+    let parsed: ShaperParams = serde_json::from_str(legacy).expect("legacy ShaperParams JSON");
+    assert_eq!(parsed.step_links, [false; 16]);
+    assert_eq!(parsed.steps[2], 2);
 }
