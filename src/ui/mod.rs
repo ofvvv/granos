@@ -619,6 +619,31 @@ pub fn draw_ui(
                 brand_resp.hovered() || state.settings_open,
                 anim_time(ctx, 0.14),
             );
+            // Subtle breathing dithered glow behind the `granos` logo
+            let glow_p = if state.reduce_motion {
+                0.5
+            } else {
+                0.5 + 0.5 * (now as f32 * 1.6).sin()
+            };
+            let logo_glow_r = (16.0 + brand_h * 7.0 + glow_p * 2.5) * s;
+            let logo_glow_a = ((if is_dark { 64.0 } else { 48.0 }) + brand_h * 54.0 + glow_p * 14.0)
+                .clamp(0.0, 210.0) as u8;
+            let logo_glow_col = accent_color(accent, logo_glow_a);
+            let logo_gp = ui.painter();
+            paint_square_radial_dither(
+                logo_gp,
+                brand_rect.center() + egui::vec2(-13.0 * s, 0.0),
+                logo_glow_r,
+                logo_glow_col,
+                s,
+            );
+            paint_square_radial_dither(
+                logo_gp,
+                brand_rect.center() + egui::vec2(13.0 * s, 0.0),
+                logo_glow_r,
+                logo_glow_col,
+                s,
+            );
             hdr_ui.painter().text(
                 brand_rect.center(),
                 egui::Align2::CENTER_CENTER,
@@ -638,10 +663,23 @@ pub fn draw_ui(
             }
             hdr_ui.add_space(6.0 * s);
 
-            // Bordered Engine Selector group — illuminates each mode strictly by its live Morph weight
-            // (0% = completely monochrome gray; higher % = richer engine color; underline marks viewed tab).
-            let mut active_tab_rect: Option<Rect> = None;
-            for (mode, label, hint, weight) in [
+            // Dither-bordered Engine Selector group:
+            // - Each tab illuminates strictly by its live Morph weight (0% = gray, 100% = full color).
+            // - Unclipped dithered glow scales up behind sounding engines proportional to mix %.
+            // - Adjacent active engines (`CLOUD <-> QUANTIC`, `QUANTIC <-> STRETCH`) smoothly merge
+            //   into one animated gradient bridge across the gap.
+            struct EngineTabDraw<'a> {
+                label: &'a str,
+                weight: f32,
+                wt: f32,
+                mode_col: [f32; 3],
+                draw_rect: Rect,
+                lit_fill: Color32,
+                text_col: Color32,
+                font: egui::FontId,
+            }
+
+            let tab_specs = [
                 (
                     EngineMode::Cloud,
                     "CLOUD",
@@ -672,14 +710,18 @@ pub fn draw_ui(
                     ),
                     w_s,
                 ),
-            ] {
+            ];
+
+            let mut active_tab_rect: Option<Rect> = None;
+            let mut tab_items: Vec<EngineTabDraw<'_>> = Vec::with_capacity(3);
+            for (mode, label, hint, weight) in tab_specs {
                 let active = active_engine == mode;
                 let mode_col = accent_for_theme(engine_to_tab(mode).accent_rgb(), is_dark);
                 let font = font_control(s);
                 let galley = hdr_ui
                     .painter()
                     .layout_no_wrap(label.to_string(), font.clone(), palette.text_primary);
-                let width = (galley.size().x + 16.0 * s).max(26.0 * s);
+                let width = (galley.size().x + 20.0 * s).max(30.0 * s);
                 let (rect, resp) =
                     hdr_ui.allocate_exact_size(egui::vec2(width, 26.0 * s), Sense::click());
 
@@ -707,36 +749,19 @@ pub fn draw_ui(
                     accent_color(lit_rgb, 238),
                     (wt * 0.96).clamp(0.0, 1.0),
                 );
-                let stroke_col = if wt > 0.02 {
-                    lerp_color(palette.border_strong, accent_color(lit_rgb, 255), wt.powf(0.65))
-                } else {
-                    lerp_color(palette.border, palette.border_strong, hover_t.max(if active { 0.7 } else { 0.0 }))
-                };
                 let text_col = if wt > 0.42 {
                     Color32::WHITE
                 } else if wt > 0.02 {
                     lerp_color(palette.text_secondary, Color32::WHITE, wt / 0.42)
                 } else {
-                    lerp_color(palette.text_muted, palette.text_primary, hover_t.max(if active { 0.55 } else { 0.0 }))
+                    lerp_color(
+                        palette.text_muted,
+                        palette.text_primary,
+                        hover_t.max(if active { 0.55 } else { 0.0 }),
+                    )
                 };
 
                 let draw_rect = rect.translate(egui::vec2(0.0, press_t * 0.9 * s));
-                let tp = hdr_ui.painter();
-                tp.rect_filled(draw_rect, 2.5 * s, lit_fill);
-                tp.rect_stroke(
-                    draw_rect,
-                    2.5 * s,
-                    egui::Stroke::new(1.0 * s, stroke_col),
-                    egui::StrokeKind::Inside,
-                );
-                tp.text(
-                    draw_rect.center(),
-                    egui::Align2::CENTER_CENTER,
-                    label,
-                    font,
-                    text_col,
-                );
-
                 if resp.hovered() {
                     let pct = (weight * 100.0).round() as i32;
                     let w_hint = format!("{hint} ({pct}%)");
@@ -750,6 +775,131 @@ pub fn draw_ui(
                     setter.set_parameter(&params.engine, mode);
                     setter.end_set_parameter(&params.engine);
                 }
+                tab_items.push(EngineTabDraw {
+                    label,
+                    weight,
+                    wt,
+                    mode_col,
+                    draw_rect,
+                    lit_fill,
+                    text_col,
+                    font,
+                });
+            }
+
+            let cell_tab = (1.25 * s).round().max(1.0);
+            let glow_p = ui.painter();
+
+            // Layer 1: Mix-proportional dithered glow behind active tabs
+            for item in &tab_items {
+                if item.wt <= 0.01 {
+                    continue;
+                }
+                let pulse = if state.reduce_motion {
+                    0.5
+                } else {
+                    0.5 + 0.5 * (now as f32 * 2.1).sin()
+                };
+                let gr = (14.0 + item.wt * 14.0 + pulse * 1.5 * item.wt) * s;
+                let ga = (item.wt * if is_dark { 108.0 } else { 78.0 } + pulse * 12.0 * item.wt)
+                    .clamp(0.0, 210.0) as u8;
+                let gcol = accent_color(item.mode_col, ga);
+                paint_square_radial_dither(
+                    glow_p,
+                    egui::pos2(
+                        item.draw_rect.min.x + item.draw_rect.width() * 0.30,
+                        item.draw_rect.center().y,
+                    ),
+                    gr,
+                    gcol,
+                    s,
+                );
+                paint_square_radial_dither(
+                    glow_p,
+                    egui::pos2(
+                        item.draw_rect.min.x + item.draw_rect.width() * 0.70,
+                        item.draw_rect.center().y,
+                    ),
+                    gr,
+                    gcol,
+                    s,
+                );
+            }
+
+            // Layer 2: Dynamic animated merging bridge between adjacent sounding tabs
+            let bp = hdr_ui.painter();
+            for pair_idx in 0..2 {
+                let a = &tab_items[pair_idx];
+                let b = &tab_items[pair_idx + 1];
+                let target_b = if a.weight > 0.01 && b.weight > 0.01 {
+                    (a.weight.min(b.weight) * 2.2).clamp(0.32, 1.0)
+                } else {
+                    0.0
+                };
+                let bt = ctx.animate_value_with_time(
+                    egui::Id::new(("tab_bridge", pair_idx)),
+                    target_b,
+                    anim_time(ctx, 0.22),
+                );
+                if bt <= 0.01 {
+                    continue;
+                }
+                let cy = 0.5 * (a.draw_rect.center().y + b.draw_rect.center().y);
+                let bh = a.draw_rect.height() * (0.55 + 0.45 * bt);
+                let bridge_rect = Rect::from_min_max(
+                    egui::pos2(a.draw_rect.max.x - 5.0 * s, cy - bh * 0.5),
+                    egui::pos2(b.draw_rect.min.x + 5.0 * s, cy + bh * 0.5),
+                );
+                let mid_fill = lerp_color(a.lit_fill, b.lit_fill, 0.5);
+                let mid_scaled = Color32::from_rgba_unmultiplied(
+                    mid_fill.r(),
+                    mid_fill.g(),
+                    mid_fill.b(),
+                    (mid_fill.a() as f32 * bt).round().clamp(0.0, 255.0) as u8,
+                );
+                state
+                    .dither_surface
+                    .paint_pill_surface(ctx, bp, bridge_rect, mid_scaled, cell_tab);
+
+                // Smooth horizontal gradient blend bridging the two tab colors seamlessly
+                let grad_rect = bridge_rect.shrink2(egui::vec2(1.0 * s, 3.0 * s));
+                if grad_rect.width() > 2.0 && grad_rect.height() > 2.0 {
+                    let slices = 8usize;
+                    let sw = grad_rect.width() / slices as f32;
+                    for si in 0..slices {
+                        let t = (si as f32 + 0.5) / slices as f32;
+                        let col = lerp_color(a.lit_fill, b.lit_fill, t);
+                        let sc = Color32::from_rgba_unmultiplied(
+                            col.r(),
+                            col.g(),
+                            col.b(),
+                            (col.a() as f32 * bt * 0.92).round().clamp(0.0, 255.0) as u8,
+                        );
+                        bp.rect_filled(
+                            Rect::from_min_size(
+                                egui::pos2(grad_rect.min.x + si as f32 * sw, grad_rect.min.y),
+                                egui::vec2(sw + 0.5, grad_rect.height()),
+                            ),
+                            0.0,
+                            sc,
+                        );
+                    }
+                }
+            }
+
+            // Layer 3: Dither-bordered tab surfaces + crisp centered label text
+            let tp = hdr_ui.painter();
+            for item in &tab_items {
+                state
+                    .dither_surface
+                    .paint_pill_surface(ctx, tp, item.draw_rect, item.lit_fill, cell_tab);
+                tp.text(
+                    item.draw_rect.center(),
+                    egui::Align2::CENTER_CENTER,
+                    item.label,
+                    item.font.clone(),
+                    item.text_col,
+                );
             }
 
             if let Some(ar) = active_tab_rect {
