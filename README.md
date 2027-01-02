@@ -2,7 +2,7 @@
 
 # granos by ofv
 
-**Real-time zero-latency multi-engine granular synthesis, spectral time-stretching, and modular FX rack plugin.**
+**Real-time, zero-latency granular processor, spectral time-stretcher, and modular FX rack.**
 
 ![Version](https://img.shields.io/badge/version-0.2.0-529cf8?style=flat-square)
 ![Formats](https://img.shields.io/badge/formats-VST3%20%7C%20CLAP-ae70f8?style=flat-square)
@@ -10,104 +10,99 @@
 ![Platforms](https://img.shields.io/badge/platforms-Windows%20x64%20%7C%20macOS%20ARM64-ee5662?style=flat-square)
 ![Built with Rust](https://img.shields.io/badge/built%20with-Rust-222?style=flat-square)
 
+**[Downloads (Windows & macOS)](https://github.com/ofvvv/granos/releases/tag/v0.2.0)** · **[User Manual](MANUAL.md)** · **[Screenshots](#screenshots)**
+
 </div>
 
 ---
 
-**granos by ofv** is a real-time audio effect written in Rust for producers, sound designers, and experimental musicians. It runs three independent processing engines in parallel with **zero reported latency** across every mode, morphs seamlessly between them via a 2D Bayer-dithered **Morph Triangle**, and feeds the result into an unlimited, drag-to-reorder modular FX rack — wrapped in a custom tactile **1:1 square-pixel Bayer 4×4 ordered-dither** interface with both Light and Dark themes.
+**granos by ofv** transforms any incoming audio — vocals, chords, drums, guitars, or full mixes — into evolving textures, rhythmic stutters, endless atmospheric pads, and warped sound design in real time.
+
+Every engine runs with **zero reported latency**, can be **frozen independently**, and blends seamlessly into the others. Feed the result into an unlimited chain of 12 stackable effects, shape everything with macros and automation, and record up to **5 minutes** of processed audio straight back into your project timeline.
 
 ---
 
 ## Screenshots
 
 <p align="center">
-  <img src="docs/screenshots/cloud-light.png" alt="granos by ofv — Cloud engine in Light Mode with Databend, Furnace, and Reverb FX cards" width="49%" />
-  <img src="docs/screenshots/morph-dark.png" alt="granos by ofv — Dark Mode with Delay, Grain Delay, and Mod/Space FX cards" width="49%" />
+  <img src="docs/screenshots/cloud-light.png" alt="granos by ofv — Cloud engine in Light Mode with Databend, Furnace, and Reverb effects" width="49%" />
+  <img src="docs/screenshots/morph-dark.png" alt="granos by ofv — Dark Mode with Delay, Grain Delay, and Mod/Space effects" width="49%" />
 </p>
 
 <p align="center">
-  <img src="docs/screenshots/stretch-dark.png" alt="granos by ofv — Dark Mode with Vocoder, Resonator, and Morph Filter FX cards" width="49%" />
-  <img src="docs/screenshots/preset-browser.png" alt="granos by ofv — Full-overlay Preset Browser with filters and favorites" width="49%" />
+  <img src="docs/screenshots/stretch-dark.png" alt="granos by ofv — Dark Mode with Vocoder, Resonator, and Morph Filter effects" width="49%" />
+  <img src="docs/screenshots/preset-browser.png" alt="granos by ofv — Preset Browser with search, filters, and favorites" width="49%" />
 </p>
 
 ---
 
-## What You Can Do With granos
+## What You Can Create
 
-- **Live granular textures at 0.0 ms latency** — Turn vocals, chords, drums, or full mixes into shimmering clouds, reverse swells, micro-rhythmic stutters, and evolving beds in real time.
-- **Independent parked playhead scrubbing** — Freeze or scrub inside a circular audio buffer independently of the live cloud engine, with magnetic speed detents (`-2.0×` to `+2.0×`, locking smoothly to `0`, `±0.25×`, `±0.5×`, `±1.0×`, `±1.5×`, `±2.0×`).
-- **Endless spectral stretching & freezing** — Capture up to **5 minutes** of audio (`12s / 30s / 60s / 2m / 5m`), zoom and drag Start/End loop handles (`S`/`E`), blur harmonics, apply spectral tilt, shimmer, and stereo width with zero host delay compensation.
-- **3-Way Parallel Engine Morphing** — Blend `Cloud`, `Quantic`, and `Stretch` simultaneously on a single 2D **Morph Triangle**. Active engine tabs illuminate in proportion to their mix and smoothly merge into one continuous gradient bridge when combined, while all three playheads animate on the timeline.
-- **Build custom serial FX chains** — Stack unlimited drag-to-reorder effect cards, each featuring its own real-time visualizer, per-effect factory & user presets, mix saturation control, duplicate button, and a 5-band EQ (HP, 3 peaks, LP with mouse-wheel Q control).
-- **Capture & drag 24-bit WAV straight to your DAW** — Record up to **5:00** into an auto-expanding, auto-normalized stereo waveform and drag the finished 24-bit WAV directly onto your project timeline.
-
----
-
-## Core Engines (Parallel · 0.0 ms Latency)
-
-| Engine | Role | Key Controls |
-| :--- | :--- | :--- |
-| **Cloud** | Multi-grain stereo texture generator (up to **64 simultaneous grains**) | Grains (`1–64`), Size (`8–500 ms` + BPM Sync), Position, Spray, Pitch & Scale Quantization, Pitch Spray, Reverse, Spread, Feedback, Tone, Independent Grain Envelope & Volume |
-| **Quantic** | Parked/scrubbable playhead granular engine with magnetic speed detents | Playhead, Speed (`HOLD` + `±0.25 / 0.5 / 1 / 1.5 / 2×` magnet), Size, Density, Jitter, Pitch, Pitch Jitter, Reverse, Spread, Tone, Independent Grain Envelope & Volume |
-| **Stretch** | Real-time `N=16384` overlap-add spectral stretcher & harmonic freeze | Stretch (`1×–100×`), Position, Freq Blur, Spec Shift, Sub/Shimmer, Spec Gate, Spec Tilt, Stereo Width, `12s–5m` buffer, `S`/`E` loop region, timeline zoom & pan, Independent Volume |
-
-Each engine maintains its own independent **Freeze** button and buffer — freezing one mode never locks the others.
+- **Lush granular clouds & shimmer tails** — Scatter up to 64 stereo grains with tempo sync, pitch quantization (octaves, fifths, scales), reverse playback, and feedback.
+- **Glitchy chops & parked playhead textures** — Lock playback onto a single slice of audio, scrub through it manually, or drift forward and backward with magnetic speed stops (`HOLD`, `±0.25×`, `±0.5×`, `±1.0×`, `±1.5×`, `±2.0×`).
+- **Infinite ambient drones & spectral washes** — Capture up to **5 minutes** of audio, loop any start/end region (`S`/`E`), blur frequencies, add harmonic shimmer, and freeze moments indefinitely.
+- **Seamless 3-engine hybrids** — Blend **Cloud**, **Quantic**, and **Stretch** simultaneously with the **Morph Triangle** so all three textures play and crossfade together smoothly.
+- **Deep sound-shaping FX chains** — Stack as many of the **12 modular effects** as you want in any order. Every card includes its own mix knob, live display, presets, duplicate button, and a built-in 5-band EQ.
+- **Instant resampling** — Hit **REC** at the bottom, capture up to **5:00** of audio with an auto-scaling waveform, and drag the finished 24-bit WAV straight into your session.
 
 ---
 
-## 12 Modular FX Cards
+## Quick Start (60 Seconds)
 
-Drag the 4-dot grip to reorder cards, click **`+`** to stack unlimited instances, duplicate with one click, and automate up to 8 rack slots directly from your DAW:
+1. **Load `granos`** on any audio track, instrument, or bus and press play.
+2. **Pick a preset** from the top bar (134 factory presets across pads, leads, drums, vocals, and bass) or drag the **Morph Triangle** to blend the three engines.
+3. **Click `+` in the FX Chain** to add distortion, glitch, reverb, delay, vocoding, filtering, or dynamics. Drag the 4-dot handle on any card to reorder the chain.
+4. **Hit `REC`** at the bottom whenever you hear a texture you love, then drag the exported WAV directly into your track.
 
-1. **Databend** — Paintable 2D spectral matrix, telecom bandwidth & packet loss, decimation, bitcrush, bitrot, and pitch corruption.
-2. **Furnace** — 12-mode multiband waveshaper & saturation suite (tube, tape, fuzz, fold, phase warp, diode, and clip modes) with frequency band targeting.
-3. **Shaper** — 11-mode BPM-synced multiband time & modulation shaper (half-time, reverse, tape stop, volume, pan, width, filters, and editable 16-point curve).
-4. **Reverb** — 8-line FDN stereo tank with shimmer pitch shift, modulation, damping, pre-delay, and low-cut.
-5. **Delay** — Stereo / ping-pong delay with BPM sync or Hz rate mode, tape wow, damping, and ducking.
-6. **Grain Delay** — Pitch-shifted, scattered, and reversible granular echoes with sync/Hz timing.
-7. **Mod / Space** — Stereo chorus, ensemble, flanger, phaser, and Haas widener.
-8. **Vocoder** — Spectral, whisper, and self-robot multi-band vocoder (8–40 bands) with live sidechain/MIDI bus routing (`MOD` / `CAR` selector across 4 aux stereo buses), formant shift, unison, and real-time band display.
-9. **Resonator** — 32-stage all-pass phase disperser combined with a tuned 4-voice comb chord and inharmonic modal bank.
-10. **Morph Filter** — Continuous LP/BP/HP, vocal formant, dual-peak, and comb-notch filter with envelope follower and BPM-synced LFO.
-11. **Dynamics** — 3-band upward/downward dynamics processor with glue, transient shaping, and dense over-the-top hyper-compression modes.
-12. **Pitch / Freq** — Formant-preserving transpose, hard pitch quantization, robot tuning, Hilbert SSB frequency shifter, and stereo ring modulator.
+For a complete walkthrough of every engine, effect, modulation workflow, and shortcut, read the **[User Manual (MANUAL.md)](MANUAL.md)**.
 
 ---
 
-## Workflow & Modulation Features
+## Key Features
 
-- **4 Macro Knobs + Modulation Matrix** — `Alt+Drag` or `Alt+Click` from any Macro knob (`M1–M4`) onto any parameter to create bipolar modulation routes with animated depth rings; right-click any knob for `COPY`, `PASTE`, `RESET`, `TYPE`, `RND`, and route editing.
-- **Tactile Knob Controls** — Double-click the **dial** to reset to default; double-click the **label or number** underneath to type an exact value; `Shift+Drag` for fine precision; `Ctrl+Click` to reset; magnetic integer detents on pitch/formant knobs and musical detents on Quantic Speed.
-- **Full Undo / Redo** — Clickable header buttons plus `Ctrl+Z` / `Ctrl+Shift+Z` / `Ctrl+Y` (`Cmd+Z` / `Cmd+Shift+Z` on macOS).
-- **134 Factory Presets + 305 FX Presets** — Full-overlay Preset Browser with instant search, engine/purpose/instrument filters, custom user preset saving, and persistent **Favorites**.
-- **Master Controls** — Independent `Grain Mix`, `FX Mix`, `Soft Clip`, transparent `Output` gain (no forced limiter), `FX Rack Bypass`, `Master Bypass`, **dBFS peak/RMS meter**, and selectable **Oversampling (`1x / 2x / 4x`)**.
-- **5-Minute Auto-Expanding WAV Capture** — High-resolution auto-normalized waveform with Bayer 4×4 dither overlay, live `MM:SS.t` readout, and native drag-and-drop 24-bit stereo WAV export.
-- **Bilingual & Themeable** — Click the **`granos`** wordmark to open Settings: toggle **English / Español**, **Reduce Animations**, and switch **Light / Dark** themes. Scale window cleanly across fixed 4:3 presets (`85% – 150%`, defaults to `125%`).
+- **3 Parallel Zero-Latency Engines**: `Cloud`, `Quantic`, and `Stretch` — each with independent **Freeze**, volume trim, and grain shaping (`Cloud` & `Quantic`).
+- **12 Stackable Modular FX**:
+  - **Databend** — Spectral band painting, telecom filtering, packet loss, decimation, bitcrush, and pitch corruption.
+  - **Furnace** — 12-mode multiband saturation & distortion (tube, tape, fuzz, wavefold, phase warp, clipping).
+  - **Shaper** — 11-mode tempo-synced multiband shaper (half-time, reverse, tape stop, volume, pan, width, filters, and editable 16-point curve).
+  - **Reverb** — Lush stereo tank with shimmer pitch, modulation, damping, and pre-delay.
+  - **Delay** — Stereo / ping-pong delay with tempo sync or Hz mode, wow, damping, and ducking.
+  - **Grain Delay** — Pitch-shifted, scattered, and reversible granular echoes.
+  - **Mod / Space** — Chorus, ensemble, flanger, phaser, and stereo widener.
+  - **Vocoder** — Spectral, whisper, and self-robot modes (8–40 bands) with external sidechain/MIDI bus routing (`MOD` / `CAR`).
+  - **Resonator** — Multi-stage phase disperser paired with a tuned chord/modal resonator bank.
+  - **Morph Filter** — LP/BP/HP, vocal formant, dual-peak, and comb-notch filter with envelope follower and synced LFO.
+  - **Dynamics** — 3-band upward/downward compression, glue, and transient shaping.
+  - **Pitch / Freq** — Formant-preserving transpose, pitch quantize, robot mode, frequency shifter, and ring modulator.
+- **Modulation & Macros**: 4 macro knobs (`M1–M4`) with drag-to-assign routing (`Alt+Drag` / `Alt+Click`), bipolar depth rings, and right-click parameter actions (`Copy`, `Paste`, `Reset`, `Type`, `Randomize`).
+- **134 Factory Presets + 305 FX Presets**: Searchable browser with filters, custom user preset saving, and persistent favorites.
+- **Flexible Master & Workflow**: Independent `Grain Mix` and `FX Mix`, soft clipper, transparent output gain (no forced limiter), `1x / 2x / 4x` oversampling, bypass toggles, peak/RMS dBFS meter, `INIT` reset, and full **Undo / Redo** (`Ctrl/Cmd+Z`, `Ctrl/Cmd+Shift+Z`).
+- **Clean, Accessible Interface**: Light and Dark themes, crisp retro-styled visuals, bilingual **English / Español** UI, reduced-animation toggle, and scalable 4:3 window sizes (`85% – 150%`).
 
 ---
 
 ## Installation
 
 ### Windows (x64)
-1. Download `granos-by-ofv-v0.2.0-windows-x64-installer.exe` from the [Releases](https://github.com/ofvvv/granos/releases) page.
-2. Close your DAW and run the installer. It automatically installs:
+1. Download **`granos-by-ofv-v0.2.0-windows-x64-installer.exe`** from the [v0.2.0 Release](https://github.com/ofvvv/granos/releases/tag/v0.2.0).
+2. Close your DAW and run the installer. It installs:
    - `C:\Program Files\Common Files\VST3\granos.vst3`
    - `C:\Program Files\Common Files\CLAP\granos.clap`
 3. Rescan plugins in your DAW.
 
 ### macOS (Apple Silicon / ARM64)
-1. Download `granos-by-ofv-v0.2.0-macos-arm64.pkg` from [Releases](https://github.com/ofvvv/granos/releases) (or build locally with `bash packaging/macos/build_installer.sh`).
-2. On first open, if Gatekeeper prompts (ad-hoc signed package), **Right-Click → Open** (or **System Settings → Privacy & Security → Open Anyway**).
+1. Download **`granos-by-ofv-v0.2.0-macos-arm64.pkg`** from the [v0.2.0 Release](https://github.com/ofvvv/granos/releases/tag/v0.2.0).
+2. On first open, if macOS displays a security prompt (the package is ad-hoc signed), **Right-Click → Open** (or **System Settings → Privacy & Security → Open Anyway**).
 3. The installer places:
    - `/Library/Audio/Plug-Ins/VST3/granos.vst3`
    - `/Library/Audio/Plug-Ins/CLAP/granos.clap`
-4. Quarantine attributes are cleared automatically during installation. Rescan plugins in your DAW.
+4. Quarantine flags are cleared automatically during install. Rescan plugins in your DAW.
 
 ---
 
 ## Building from Source
 
-Requires **Rust stable** (`cargo`):
+Requires **Rust stable**:
 
 ```bash
 # Run unit tests
@@ -116,14 +111,14 @@ cargo test --lib
 # Bundle release VST3 and CLAP
 cargo xtask bundle ofv_grain --release
 
-# Windows: bundle and deploy directly to Program Files\Common Files\VST3
+# Windows: bundle and install directly to Program Files\Common Files\VST3
 cargo xtask deploy
 
-# macOS ARM64: build, ad-hoc sign, verify, and package .pkg installer
+# macOS ARM64: build, sign, verify, and package .pkg installer
 bash packaging/macos/build_installer.sh
 ```
 
-Output bundles are placed in `target/bundled/granos.vst3` and `target/bundled/granos.clap`.
+Built plugins appear in `target/bundled/granos.vst3` and `target/bundled/granos.clap`.
 
 ---
 
