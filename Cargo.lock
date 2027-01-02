@@ -1408,7 +1408,7 @@ dependencies = [
 
 [[package]]
 name = "ofv_grain"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "atomic_float 1.1.0",
  "baseview",

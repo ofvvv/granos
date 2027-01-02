@@ -192,7 +192,7 @@ fn main() {
     }
 
     if !elevated && !auto_update {
-        let prompt = "This will install granos by ofv v0.3.0 (VST3 + CLAP) into:\n\
+        let prompt = "This will install granos by ofv v0.3.1 (VST3 + CLAP) into:\n\
             • C:\\Program Files\\Common Files\\VST3\\granos.vst3\n\
             • C:\\Program Files\\Common Files\\CLAP\\granos.clap\n\n\
             Close your DAW before continuing.\n\
@@ -221,9 +221,9 @@ fn main() {
             if !auto_update {
                 msgbox(
                     title,
-                    "granos by ofv v0.3.0 installed successfully!\n\
+                    "granos by ofv v0.3.1 installed successfully!\n\
                     Rescan plugins in your DAW to use it.\n\n\
-                    ¡granos by ofv v0.3.0 instalado correctamente!\n\
+                    ¡granos by ofv v0.3.1 instalado correctamente!\n\
                     Vuelve a escanear plugins en tu DAW.",
                     MB_OK | MB_ICONINFORMATION,
                 );

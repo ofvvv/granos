@@ -2,7 +2,7 @@
 
 **English** · [Español](MANUAL.es.md)
 
-Welcome to **granos by ofv** (`v0.3.0`), a real-time granular processor, spectral time-stretcher, and modular effects rack. This guide covers everything you need to start shaping sounds quickly and dive deep into modulation, resampling, and sound design.
+Welcome to **granos by ofv** (`v0.3.1`), a real-time granular processor, spectral time-stretcher, and modular effects rack. This guide covers everything you need to start shaping sounds quickly and dive deep into modulation, resampling, and sound design.
 
 ---
 
@@ -36,7 +36,7 @@ Notice that **Grain Mix** and **FX Mix** are independent: even if you turn **Gra
 
 ## 2. The Header Bar
 
-- **`granos` wordmark (top-left)** — Click to open **Settings** (switch between **English / Español** and toggle **Reduce Animations**).
+- **`granos` wordmark (top-left)** — Click to open **Settings** (switch between **English / Español**, toggle **Reduce Animations**, and control **Auto-Update** from GitHub).
 - **`CLOUD` / `QUANTIC` / `STRETCH` tabs** — Click a tab to edit that engine's controls.
   - A tab's **underline** shows which engine you are currently *viewing*.
   - A tab's **color** shows whether that engine is actively *sounding*: completely gray means `0%`, and active modes light up proportionally to their mix percentage. When two neighboring modes run together, their tabs smoothly blend into one bridge.

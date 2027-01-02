@@ -4,13 +4,13 @@
 
 **Procesador granular en tiempo real con latencia cero, estiramiento espectral y rack modular de efectos.**
 
-![Versión](https://img.shields.io/badge/version-0.3.0-529cf8?style=flat-square)
+![Versión](https://img.shields.io/badge/version-0.3.1-529cf8?style=flat-square)
 ![Formatos](https://img.shields.io/badge/formats-VST3%20%7C%20CLAP-ae70f8?style=flat-square)
 ![Latencia](https://img.shields.io/badge/latency-0.0%20ms-38b484?style=flat-square)
 ![Plataformas](https://img.shields.io/badge/platforms-Windows%20x64%20%7C%20macOS%20ARM64-ee5662?style=flat-square)
 ![Hecho con Rust](https://img.shields.io/badge/built%20with-Rust-222?style=flat-square)
 
-**[Descargas (Windows y macOS)](https://github.com/ofvvv/granos/releases/tag/v0.3.0)** · **[Manual de usuario](MANUAL.es.md)** · **[Capturas](#capturas)**
+**[Descargas (Windows y macOS)](https://github.com/ofvvv/granos/releases/tag/v0.3.1)** · **[Manual de usuario](MANUAL.es.md)** · **[Capturas](#capturas)**
 
 [English](README.md) · **Español**
 
@@ -79,21 +79,21 @@ Para ver cada motor, efecto, ruta de modulación y atajo con calma, consulta el 
 - **Modulación y macros**: 4 macros (`M1–M4`) asignables arrastrando (`Alt+Arrastrar` / `Alt+Clic`), anillos bipolares de profundidad y menú de clic derecho (`Copiar`, `Pegar`, `Reset`, `Escribir`, `Aleatorio`).
 - **134 presets de fábrica + 309 presets de FX**: Navegador integrado a pantalla completa con búsqueda, filtros, guardado de presets propios y favoritos persistentes.
 - **Sección Master y flujo ágil**: `Grain Mix` y `FX Mix` independientes, soft clipper, ganancia de salida transparente (sin limitador forzado), oversampling `1x / 2x / 4x`, botones bypass, medidor pico/RMS en dBFS, botón `INIT` y **Undo / Redo** completo (`Ctrl/Cmd+Z`, `Ctrl/Cmd+Shift+Z`).
-- **Interfaz clara y bilingüe**: Temas claro y oscuro, estética retro limpia, idioma **English / Español**, opción para reducir animaciones y ventana 4:3 escalable (`85% – 150%`).
+- **Interfaz clara y bilingüe**: Temas claro y oscuro, estética retro limpia, idioma **English / Español**, opción para reducir animaciones, actualización automática desde GitHub (desactivable en Configuración) y ventana 4:3 escalable (`85% – 150%`).
 
 ---
 
 ## Instalación
 
 ### Windows (x64)
-1. Descarga **`granos-by-ofv-v0.3.0-windows-x64-installer.exe`** desde la [Release v0.3.0](https://github.com/ofvvv/granos/releases/tag/v0.3.0).
+1. Descarga **`granos-by-ofv-v0.3.1-windows-x64-installer.exe`** desde la [Release v0.3.1](https://github.com/ofvvv/granos/releases/tag/v0.3.1).
 2. Cierra tu DAW y ejecuta el instalador. Instala automáticamente:
    - `C:\Program Files\Common Files\VST3\granos.vst3`
    - `C:\Program Files\Common Files\CLAP\granos.clap`
 3. Vuelve a escanear plugins en tu DAW.
 
 ### macOS (Apple Silicon / ARM64)
-1. Descarga **`granos-by-ofv-v0.3.0-macos-arm64.pkg`** desde la [Release v0.3.0](https://github.com/ofvvv/granos/releases/tag/v0.3.0).
+1. Descarga **`granos-by-ofv-v0.3.1-macos-arm64.pkg`** desde la [Release v0.3.1](https://github.com/ofvvv/granos/releases/tag/v0.3.1).
 2. Al abrirlo por primera vez, si macOS muestra un aviso de seguridad (el paquete usa firma ad-hoc), haz **clic derecho → Abrir** (o ve a **Ajustes del Sistema → Privacidad y Seguridad → Abrir de todos modos**).
 3. El instalador coloca:
    - `/Library/Audio/Plug-Ins/VST3/granos.vst3`

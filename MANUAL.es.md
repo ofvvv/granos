@@ -2,7 +2,7 @@
 
 [English](MANUAL.md) · **Español**
 
-Bienvenido a **granos by ofv** (`v0.3.0`), un procesador granular en tiempo real, estiramiento espectral y rack modular de efectos. Esta guía explica cómo empezar rápido y aprovechar la modulación, el resampling y el diseño sonoro al máximo.
+Bienvenido a **granos by ofv** (`v0.3.1`), un procesador granular en tiempo real, estiramiento espectral y rack modular de efectos. Esta guía explica cómo empezar rápido y aprovechar la modulación, el resampling y el diseño sonoro al máximo.
 
 ---
 
@@ -36,7 +36,7 @@ Ten en cuenta que **Grain Mix** y **FX Mix** son independientes: aunque bajes **
 
 ## 2. La barra superior
 
-- **Logo `granos` (arriba a la izquierda)** — Haz clic para abrir **Configuración** (cambiar idioma **English / Español** y activar **Reducir animaciones**).
+- **Logo `granos` (arriba a la izquierda)** — Haz clic para abrir **Configuración** (cambiar idioma **English / Español**, activar **Reducir animaciones** y controlar la **Actualización automática** desde GitHub).
 - **Pestañas `CLOUD` / `QUANTIC` / `STRETCH`** — Haz clic para editar los controles de ese motor.
   - La **barra inferior** indica qué motor estás *viendo*.
   - El **color** indica qué motores están *sonando*: completamente gris significa `0%`, y los activos se iluminan según su porcentaje. Si dos motores vecinos suenan a la vez, sus pestañas se unen visualmente en un degradado.

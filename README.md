@@ -4,13 +4,13 @@
 
 **Real-time, zero-latency granular processor, spectral time-stretcher, and modular FX rack.**
 
-![Version](https://img.shields.io/badge/version-0.3.0-529cf8?style=flat-square)
+![Version](https://img.shields.io/badge/version-0.3.1-529cf8?style=flat-square)
 ![Formats](https://img.shields.io/badge/formats-VST3%20%7C%20CLAP-ae70f8?style=flat-square)
 ![Latency](https://img.shields.io/badge/latency-0.0%20ms-38b484?style=flat-square)
 ![Platforms](https://img.shields.io/badge/platforms-Windows%20x64%20%7C%20macOS%20ARM64-ee5662?style=flat-square)
 ![Built with Rust](https://img.shields.io/badge/built%20with-Rust-222?style=flat-square)
 
-**[Downloads (Windows & macOS)](https://github.com/ofvvv/granos/releases/tag/v0.3.0)** · **[User Manual](MANUAL.md)** · **[Screenshots](#screenshots)**
+**[Downloads (Windows & macOS)](https://github.com/ofvvv/granos/releases/tag/v0.3.1)** · **[User Manual](MANUAL.md)** · **[Screenshots](#screenshots)**
 
 **English** · [Español](README.es.md)
 
@@ -79,21 +79,21 @@ For a complete walkthrough of every engine, effect, modulation workflow, and sho
 - **Modulation & Macros**: 4 macro knobs (`M1–M4`) with drag-to-assign routing (`Alt+Drag` / `Alt+Click`), bipolar depth rings, and right-click parameter actions (`Copy`, `Paste`, `Reset`, `Type`, `Randomize`).
 - **134 Factory Presets + 309 FX Presets**: Integrated full-canvas browser with search, filters, custom user preset saving, and persistent favorites.
 - **Flexible Master & Workflow**: Independent `Grain Mix` and `FX Mix`, soft clipper, transparent output gain (no forced limiter), `1x / 2x / 4x` oversampling, bypass toggles, peak/RMS dBFS meter, `INIT` reset, and full **Undo / Redo** (`Ctrl/Cmd+Z`, `Ctrl/Cmd+Shift+Z`).
-- **Clean, Accessible Interface**: Light and Dark themes, crisp retro-styled visuals, bilingual **English / Español** UI, reduced-animation toggle, and scalable 4:3 window sizes (`85% – 150%`).
+- **Clean, Accessible Interface**: Light and Dark themes, crisp retro-styled visuals, bilingual **English / Español** UI, reduced-animation toggle, automatic GitHub updates (toggleable in Settings), and scalable 4:3 window sizes (`85% – 150%`).
 
 ---
 
 ## Installation
 
 ### Windows (x64)
-1. Download **`granos-by-ofv-v0.3.0-windows-x64-installer.exe`** from the [v0.3.0 Release](https://github.com/ofvvv/granos/releases/tag/v0.3.0).
+1. Download **`granos-by-ofv-v0.3.1-windows-x64-installer.exe`** from the [v0.3.1 Release](https://github.com/ofvvv/granos/releases/tag/v0.3.1).
 2. Close your DAW and run the installer. It installs:
    - `C:\Program Files\Common Files\VST3\granos.vst3`
    - `C:\Program Files\Common Files\CLAP\granos.clap`
 3. Rescan plugins in your DAW.
 
 ### macOS (Apple Silicon / ARM64)
-1. Download **`granos-by-ofv-v0.3.0-macos-arm64.pkg`** from the [v0.3.0 Release](https://github.com/ofvvv/granos/releases/tag/v0.3.0).
+1. Download **`granos-by-ofv-v0.3.1-macos-arm64.pkg`** from the [v0.3.1 Release](https://github.com/ofvvv/granos/releases/tag/v0.3.1).
 2. On first open, if macOS displays a security prompt (the package is ad-hoc signed), **Right-Click → Open** (or **System Settings → Privacy & Security → Open Anyway**).
 3. The installer places:
    - `/Library/Audio/Plug-Ins/VST3/granos.vst3`
